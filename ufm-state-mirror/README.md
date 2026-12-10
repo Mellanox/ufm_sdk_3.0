@@ -104,10 +104,15 @@ The same image runs in two roles inside the UFM pod:
   RBAC (`forbidden`) on ConfigMap, or an OOM that a Sentinel failover would
   **not** fix (HLD 8.6.2).
 
-State sharing (classifier `schemaVersion: 2`) adds:
+State sharing (classifier `schemaVersion: 2`) and classifier reload add:
 
 - `state_mirror_publisher_epoch`, `state_mirror_publisher_fenced`,
   `state_mirror_export_revision{export="..."}` — the publisher of an owner.
+- `state_mirror_classifier_reloads_total`,
+  `state_mirror_classifier_reload_failures_total` — classifier changes applied
+  and refused while running.
+- `state_mirror_classifier_reload_failed` — 1 while the classifier file on
+  disk was refused and is not the classifier in use.
 
 The Helm chart ships an optional `ServiceMonitor` + `PrometheusRule`
 (`stateMirror.metrics.*`) that alert on these.
@@ -127,6 +132,23 @@ increase(state_mirror_backend_errors_total{reason="toolarge"}[5m]) > 0
 This alert covers ConfigMap backend object-size failures where StateMirror is
 still running, but newer snapshots are not durable.
 
+## Classifier reload
+
+The sidecar reads its classifier file every `STATE_MIRROR_RELOAD_CHECK_SECONDS`
+and applies a changed file without a restart. The classifier has to be mounted
+as a directory: a ConfigMap mounted with `subPath` is never updated.
+
+- A path that was added is watched and mirrored from the next scan.
+- A path that was removed is no longer mirrored and leaves its export
+  manifest. **The object already stored in the backend is kept.**
+- A file that is not a valid classifier is refused. The sidecar keeps the
+  classifier in use, logs the error once, sets
+  `state_mirror_classifier_reload_failed` to 1 and stays ready. The pod will not
+  start with that file after its next restart, so the
+  `StateMirrorClassifierReloadFailed` alert is critical.
+- A change of `schemaVersion`, `deploymentId` or `owner` is refused in the same
+  way.
+
 ## Configuration (environment)
 
 | Variable | Default | Meaning |
@@ -136,6 +158,7 @@ still running, but newer snapshots are not durable.
 | `STATE_MIRROR_METRICS_PORT` | `9180` | HTTP port. |
 | `STATE_MIRROR_MAX_QUEUE` | `100000` | Max observed-delete queue; drop-oldest on overflow (dropped deletes fall back to backend-wins, D2/HLD 8.2). |
 | `STATE_MIRROR_ALLOW_POLL_ONLY` | `false` | Internal unsupported escape hatch: permit readiness without watchdog after a clean reconcile; emits warnings and metrics. |
+| `STATE_MIRROR_RELOAD_CHECK_SECONDS` | `5` | How often the classifier file is read to find a change. |
 | `STATE_MIRROR_DELETE_GRACE_SECONDS` | `10` | Time between a file leaving its export manifest and the delete of its stored body. |
 | `POD_UID` | `$HOSTNAME` | Written to the publisher record, to tell which pod holds the epoch. |
 | `STATE_MIRROR_BACKEND` | `configmap` | Install-wide storage backend: `configmap` (default, etcd-backed) or `redis` (BYO). Invalid values fail closed at startup. |

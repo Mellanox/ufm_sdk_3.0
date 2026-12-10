@@ -55,3 +55,10 @@ def test_configmap_toolarge_alert_documents_remediation():
     assert "not durable" in description
     assert "BYO" in description
     assert "Redis/Valkey" in description
+
+
+def test_classifier_reload_failed_alert_is_shipped():
+    alert = _alert("StateMirrorClassifierReloadFailed")
+    assert alert["expr"].strip() == "state_mirror_classifier_reload_failed == 1"
+    assert alert["labels"]["severity"] == "critical"
+    assert "next restart" in alert["annotations"]["description"]

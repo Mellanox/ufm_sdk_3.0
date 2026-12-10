@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from state_mirror import keys, wire
-from state_mirror.classifier import Classifier, Export
+from state_mirror.classifier import Classifier, Export, Handler
 from state_mirror.handlers.base import MirrorResult, PublishedFile
 from state_mirror.store import Store
 
@@ -280,6 +280,19 @@ class _ExportState:
     dirty: bool = False
     # Keys of bodies removed from ``files`` since the last manifest write.
     removed_keys: list[str] = field(default_factory=list)
+    # The export left the classifier; its manifest is being written empty.
+    retired: bool = False
+
+
+def _covered(path: str, members) -> bool:
+    """Whether a manifest path belongs to one of ``members`` of its export."""
+    for member in members:
+        if member.handler is not Handler.DIRECTORY:
+            if path == member.path:
+                return True
+        elif member.path == "." or path.startswith(member.path.rstrip("/") + "/"):
+            return True
+    return False
 
 
 class Publisher:
@@ -324,6 +337,9 @@ class Publisher:
             )
             for export in classifier.exports
         }
+        # Exports that a reload removed and whose manifest still lists files.
+        # Their manifest is written once more, with no files, and then forgotten.
+        self._retired: dict[str, _ExportState] = {}
         self._entries = list(classifier.entries)
         self.epoch: Optional[int] = None
         self.fenced = False
@@ -349,8 +365,10 @@ class Publisher:
         loaded = {name: self._load(state) for name, state in self._exports.items()}
         highest = max((m.epoch for m in loaded.values() if m is not None), default=0)
         epoch = self._take_epoch(highest)
+        retired = self._find_retired()
         for name, state in self._exports.items():
             self._stamp_manifest(state, loaded[name], epoch)
+        self._retired = retired
         self.epoch = epoch
         log.info(
             "publisher %s started with epoch %d (%d export(s))",
@@ -358,6 +376,37 @@ class Publisher:
             epoch,
             len(self._exports),
         )
+
+    def _find_retired(self) -> dict[str, _ExportState]:
+        """Manifests of this owner that list files of an export it no longer has.
+
+        An export can be removed from the classifier together with a pod
+        restart, and then no running sidecar saw it go. Its manifest is written
+        once more with no files, so subscribers stop seeing them. The bodies
+        stay in the backend, as after a reload.
+        """
+        prefix = keys.manifest_prefix(self.identity.deployment_id, self.identity.owner)
+        retired: dict[str, _ExportState] = {}
+        for key in self._store.list_keys(prefix):
+            name = key[len(prefix) :]
+            if key.endswith(wire.META_SUFFIX) or name in self._exports:
+                continue
+            state = _ExportState(Export(name, "", "", "", ()), key)
+            manifest = self._load(state)
+            if manifest is None or not manifest.files:
+                continue
+            state.export = Export(name, "", "", manifest.key_prefix, ())
+            state.revision = manifest.revision
+            state.dirty = True
+            state.retired = True
+            retired[name] = state
+            log.warning(
+                "export %s is no longer in the classifier; taking its %d file(s) out of "
+                "its manifest (their stored bodies are kept)",
+                name,
+                len(manifest.files),
+            )
+        return retired
 
     def _load(self, state: _ExportState) -> Optional[Manifest]:
         state.stored = _read(self._store, state.manifest_key)
@@ -413,6 +462,85 @@ class Publisher:
                 return
             manifest = self._load(state)
         raise PublisherError(f"{state.manifest_key}: could not stamp the epoch, it keeps changing")
+
+    # --- reload: a changed classifier while running --------------------------
+
+    def reconfigure(self, classifier: Classifier) -> list[str]:
+        """Switch to the exports of a reloaded classifier; return the removed names.
+
+        A new export gets its manifest stamped with the current epoch before
+        anything is published to it. This is the only step that can fail, and it
+        runs first: on a failure the publisher is unchanged and the caller keeps
+        the previous classifier.
+
+        Files that the new classifier no longer names leave the manifest with the
+        next write, so subscribers stop seeing them. Their bodies stay in the
+        backend: a mistake in a classifier change must not destroy stored state.
+        """
+        if classifier.identity != self.identity:
+            raise PublisherError(
+                f"a reload cannot change the deployment or the owner "
+                f"({self.identity} to {classifier.identity})"
+            )
+        wanted = {export.name: export for export in classifier.exports}
+        added: dict[str, _ExportState] = {}
+        for name, export in wanted.items():
+            if name in self._exports:
+                continue
+            state = self._retired.get(name) or self._new_state(export)
+            if self.started and state.stored is None:
+                manifest = self._load(state)
+                if manifest is not None and manifest.epoch > self.epoch:
+                    self._check_fence()
+                    raise PublisherError(
+                        f"{state.manifest_key}: written with epoch {manifest.epoch}, "
+                        f"this publisher has epoch {self.epoch}"
+                    )
+                self._stamp_manifest(state, manifest, self.epoch)
+            added[name] = state
+
+        removed = [name for name in self._exports if name not in wanted]
+        for name in removed:
+            state = self._exports.pop(name)
+            if state.files or state.dirty:
+                state.files = {}
+                state.removed_keys = []
+                state.dirty = True
+                state.retired = True
+                self._retired[name] = state
+        for name, state in self._exports.items():
+            self._narrow(state, wanted[name])
+        for name, state in added.items():
+            self._retired.pop(name, None)
+            state.retired = False
+            self._narrow(state, wanted[name])
+            self._exports[name] = state
+        self._entries = list(classifier.entries)
+        return removed
+
+    def _new_state(self, export: Export) -> _ExportState:
+        return _ExportState(
+            export,
+            keys.manifest_key(self.identity.deployment_id, self.identity.owner, export.name),
+        )
+
+    @staticmethod
+    def _narrow(state: _ExportState, export: Export) -> None:
+        """Keep in the file list only what an unchanged member of ``export`` covers.
+
+        The files of a member that was removed leave the manifest. The files of a
+        member that changed leave the list too and come back with the scan that
+        follows the reload, in the same manifest write.
+        """
+        unchanged = set(state.export.members) & set(export.members)
+        if state.export.root != export.root:
+            unchanged = set()
+        state.export = export
+        dropped = [path for path in state.files if not _covered(path, unchanged)]
+        for path in dropped:
+            del state.files[path]
+        if dropped:
+            state.dirty = True
 
     # --- Publication, for the handlers -------------------------------------
 
@@ -470,7 +598,7 @@ class Publisher:
         """Write the manifest of every export whose file list changed."""
         writes = 0
         failures: list[BaseException] = []
-        for state in self._exports.values():
+        for state in [*self._exports.values(), *self._retired.values()]:
             if self.fenced:
                 break
             if not state.dirty:
@@ -481,6 +609,8 @@ class Publisher:
             except Exception as exc:
                 log.exception("manifest write failed for export %s", state.export.name)
                 failures.append(exc)
+        for name in [name for name, state in self._retired.items() if not state.dirty]:
+            del self._retired[name]
         return MirrorResult(writes=writes, failures=tuple(failures))
 
     def _commit_export(self, state: _ExportState) -> bool:
@@ -663,5 +793,5 @@ class Publisher:
         return body, meta
 
     def _report_revision(self, state: _ExportState) -> None:
-        if self._on_revision is not None:
+        if self._on_revision is not None and not state.retired:
             self._on_revision(state.export.name, state.revision)
