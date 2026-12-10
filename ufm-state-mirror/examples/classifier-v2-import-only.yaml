@@ -1,0 +1,18 @@
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# Schema version 2 classifier for a plugin pod that publishes nothing and only
+# imports one file of the UFM export "opensm".
+schemaVersion: 2
+deploymentId: cw-fabric-a-ufm-1
+owner:
+  type: plugin
+  name: log-streamer
+viewRoots:
+  - /opt/ufm/files/conf/opensm
+imports:
+  - name: opensm-config
+    owner: {type: ufm}
+    export: opensm
+    destination: /opt/ufm/files/conf/opensm
+    include: [opensm.conf]
+    required: true
