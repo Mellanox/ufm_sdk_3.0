@@ -67,6 +67,25 @@ def content_hash(body: bytes) -> str:
     return "sha256:" + hashlib.sha256(body).hexdigest()
 
 
+# ``schema_version`` of an object that carries the owner fields below.
+SHARING_SCHEMA_VERSION = 2
+
+# Metadata fields added for state sharing. They are written only when set, so an
+# object of a classifier without an owner has byte-identical metadata to before.
+_SHARING_FIELDS = ("deployment_id", "owner", "export", "path", "mode", "epoch", "revision")
+
+
+@dataclass(frozen=True)
+class Identity:
+    """The deployment and the owner an object belongs to.
+
+    ``owner`` is ``ufm`` or ``plugin:<name>``.
+    """
+
+    deployment_id: str
+    owner: str
+
+
 @dataclass
 class Meta:
     """On-the-wire metadata stored next to each body (HLD 5.3.6).
@@ -77,9 +96,14 @@ class Meta:
       :func:`verify_body` refuses an object whose ``format_version`` is newer
       than this code supports (fail-closed, no silent downgrade). Bump it only
       on a breaking change to how the body/meta are laid out.
-    * ``schema_version`` -- a softer **content-schema** marker, reserved for
-      evolving the meaning of existing fields without a layout change. Recorded
-      for forward compatibility; not currently gated on read.
+    * ``schema_version`` -- a softer **content-schema** marker. It is ``2`` when
+      the object carries the owner fields (``deployment_id`` .. ``revision``)
+      and ``1`` otherwise. Not gated on read: a reader ignores fields it does
+      not know, so a release without these fields still restores the object.
+
+    The owner fields say which deployment and owner wrote the object, which
+    export and path (relative to the export root) it is, its permission bits,
+    and the publisher epoch and export revision at the time of the write.
     """
 
     handler: str
@@ -90,6 +114,19 @@ class Meta:
     schema_version: int = 1
     format_version: int = FORMAT_VERSION
     written_at: Optional[str] = None
+    deployment_id: Optional[str] = None
+    owner: Optional[str] = None
+    export: Optional[str] = None
+    path: Optional[str] = None
+    mode: Optional[int] = None
+    epoch: Optional[int] = None
+    revision: Optional[int] = None
+
+    @property
+    def identity(self) -> Optional[Identity]:
+        if self.deployment_id is None or self.owner is None:
+            return None
+        return Identity(self.deployment_id, self.owner)
 
     def to_json(self) -> bytes:
         payload = {
@@ -102,6 +139,10 @@ class Meta:
             "written_at": self.written_at or _utcnow_iso(),
             "written_by": self.written_by,
         }
+        for name in _SHARING_FIELDS:
+            value = getattr(self, name)
+            if value is not None:
+                payload[name] = value
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     @staticmethod
@@ -120,19 +161,94 @@ class Meta:
                 schema_version=int(data.get("schema_version", 1)),
                 format_version=int(data["format_version"]),
                 written_at=data.get("written_at"),
+                deployment_id=_optional(data, "deployment_id", str),
+                owner=_optional(data, "owner", str),
+                export=_optional(data, "export", str),
+                path=_optional(data, "path", str),
+                mode=_optional(data, "mode", int),
+                epoch=_optional(data, "epoch", int),
+                revision=_optional(data, "revision", int),
             )
         except KeyError as exc:
             raise WireError(f"metadata missing required field: {exc}") from exc
+        except (TypeError, ValueError) as exc:
+            raise WireError(f"metadata has a malformed field: {exc}") from exc
 
 
-def build_meta(body: bytes, handler: str, ufm_version: str, written_by: str) -> Meta:
-    return Meta(
+def _optional(data: dict[str, Any], name: str, kind: type) -> Any:
+    value = data.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, kind):
+        raise ValueError(f"'{name}' must be {kind.__name__}, got {value!r}")
+    return value
+
+
+def build_meta(
+    body: bytes,
+    handler: str,
+    ufm_version: str,
+    written_by: str,
+    *,
+    identity: Optional[Identity] = None,
+    export: Optional[str] = None,
+    path: Optional[str] = None,
+    mode: Optional[int] = None,
+    epoch: Optional[int] = None,
+    revision: Optional[int] = None,
+) -> Meta:
+    """Metadata for ``body``. With ``identity`` the object carries the owner fields."""
+    meta = Meta(
         handler=handler,
         content_hash=content_hash(body),
         size_bytes=len(body),
         ufm_version=ufm_version,
         written_by=written_by,
     )
+    if identity is not None:
+        meta.schema_version = SHARING_SCHEMA_VERSION
+        meta.deployment_id = identity.deployment_id
+        meta.owner = identity.owner
+        meta.export = export
+        meta.path = path
+        meta.mode = mode
+        meta.epoch = epoch
+        meta.revision = revision
+    return meta
+
+
+def verify_identity(
+    meta: Meta, key: str, expected: Identity, *, allow_unowned: bool = False
+) -> None:
+    """Refuse an object that belongs to another deployment or another owner.
+
+    A read by key cannot return another owner's object as long as keys are built
+    correctly, so this is the check that catches a wrong key, a copied object or
+    two deployments configured with one ID. ``allow_unowned`` accepts an object
+    without the owner fields: one written before state sharing, which an owner
+    restores once from its old key. A subscriber never passes it.
+    """
+    if meta.identity is None:
+        if allow_unowned:
+            return
+        log.error("%s: stored object has no owner or deployment", key)
+        raise WireError(f"{key}: stored object has no owner or deployment in its metadata")
+    if meta.deployment_id != expected.deployment_id:
+        log.error(
+            "%s belongs to deployment %s, expected %s",
+            key,
+            meta.deployment_id,
+            expected.deployment_id,
+        )
+        raise WireError(
+            f"{key}: object belongs to deployment {meta.deployment_id!r}, "
+            f"expected {expected.deployment_id!r}"
+        )
+    if meta.owner != expected.owner:
+        log.error("%s belongs to owner %s, expected %s", key, meta.owner, expected.owner)
+        raise WireError(
+            f"{key}: object belongs to owner {meta.owner!r}, expected {expected.owner!r}"
+        )
 
 
 def write_pair(client: Any, body_key: str, body: bytes, meta: Meta) -> None:

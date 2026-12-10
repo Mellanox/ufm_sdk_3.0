@@ -38,7 +38,7 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
     restored, bootstrapped = 0, 0
     written_by = _written_by()
     for entry in classifier.entries:
-        handler = make_handler(entry, store, ufm_version, written_by)
+        handler = make_handler(entry, store, ufm_version, written_by, identity=classifier.identity)
         try:
             if handler.restore():
                 restored += 1

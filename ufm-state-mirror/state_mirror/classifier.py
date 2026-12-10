@@ -41,7 +41,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from state_mirror.wire import META_SUFFIX
+from state_mirror.wire import META_SUFFIX, Identity
 
 log = logging.getLogger(__name__)
 
@@ -297,6 +297,13 @@ class Classifier:
         if self.owner is None or self.deployment_id is None:
             return None
         return self.owner.key_prefix(self.deployment_id)
+
+    @property
+    def identity(self) -> Optional[Identity]:
+        """Deployment and owner stamped on every object this classifier writes."""
+        if self.owner is None or self.deployment_id is None:
+            return None
+        return Identity(self.deployment_id, self.owner.label)
 
     @staticmethod
     def from_dict(doc: dict[str, Any]) -> "Classifier":
