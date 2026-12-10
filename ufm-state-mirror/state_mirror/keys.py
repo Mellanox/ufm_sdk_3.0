@@ -56,8 +56,13 @@ def export_prefix(deployment_id: str, owner: str, export: str) -> str:
     return f"{owner_prefix(deployment_id, owner)}{export}:"
 
 
+def manifest_prefix(deployment_id: str, owner: str) -> str:
+    """Prefix of the export manifests of one owner."""
+    return f"{owner_prefix(deployment_id, owner)}{CONTROL_SEGMENT}:manifest:"
+
+
 def manifest_key(deployment_id: str, owner: str, export: str) -> str:
-    return f"{owner_prefix(deployment_id, owner)}{CONTROL_SEGMENT}:manifest:{export}"
+    return f"{manifest_prefix(deployment_id, owner)}{export}"
 
 
 def publisher_key(deployment_id: str, owner: str) -> str:

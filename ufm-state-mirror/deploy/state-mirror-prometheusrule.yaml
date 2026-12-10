@@ -28,3 +28,16 @@ spec:
               a pod restart can restore an older snapshot. Reduce the mirrored
               state size or switch this deployment to the supported BYO
               Redis/Valkey backend.
+        - alert: StateMirrorClassifierReloadFailed
+          expr: state_mirror_classifier_reload_failed == 1
+          for: 5m
+          labels:
+            severity: critical
+            component: state-mirror
+          annotations:
+            summary: "StateMirror refused a changed classifier"
+            description: >-
+              The classifier file was changed and the sidecar refused it (see
+              the sidecar log). The running sidecar keeps the previous
+              classifier, but with an invalid classifier the pod will not
+              start after its next restart. Fix the classifier.

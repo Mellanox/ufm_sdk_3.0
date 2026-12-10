@@ -90,6 +90,11 @@ class HealthState:
         self.publisher_epoch = 0
         self.publisher_fenced = False
         self.export_revisions: dict[str, int] = {}
+        # Classifier reload while running: how many changes were applied, how
+        # many were refused, and whether the file on disk is not the one in use.
+        self.classifier_reloads_total = 0
+        self.classifier_reload_failures_total = 0
+        self.classifier_reload_failed = False
 
     def set_publisher_epoch(self, epoch: int) -> None:
         with self._lock:
@@ -102,6 +107,31 @@ class HealthState:
     def set_export_revision(self, export: str, revision: int) -> None:
         with self._lock:
             self.export_revisions[export] = revision
+
+    def forget_export(self, export: str) -> None:
+        with self._lock:
+            self.export_revisions.pop(export, None)
+
+    def record_classifier_reload(self) -> None:
+        """A changed classifier was applied; the file on disk is the one in use."""
+        with self._lock:
+            self.classifier_reloads_total += 1
+            self.classifier_reload_failed = False
+
+    def record_classifier_reload_failure(self) -> None:
+        """A changed classifier was refused; the previous one stays in use.
+
+        Does not touch readiness: a bad change must not take a running pod out
+        of service.
+        """
+        with self._lock:
+            self.classifier_reload_failures_total += 1
+            self.classifier_reload_failed = True
+
+    def clear_classifier_reload_failure(self) -> None:
+        """The file on disk is again the classifier in use."""
+        with self._lock:
+            self.classifier_reload_failed = False
 
     def mark_watching(
         self, watchdog_active: bool, *, all_required_armed: bool | None = None
@@ -316,6 +346,22 @@ def render_metrics(state: HealthState) -> str:
     lines.append("# TYPE state_mirror_export_revision gauge")
     for export, revision in sorted(snap["export_revisions"].items()):
         lines.append(f'state_mirror_export_revision{{export="{export}"}} {revision}')
+
+    counter(
+        "state_mirror_classifier_reloads_total",
+        "Classifier changes applied while running, without a restart",
+        snap["classifier_reloads_total"],
+    )
+    counter(
+        "state_mirror_classifier_reload_failures_total",
+        "Classifier changes refused while running; the previous classifier stayed in use",
+        snap["classifier_reload_failures_total"],
+    )
+    gauge(
+        "state_mirror_classifier_reload_failed",
+        "1 if the classifier file on disk was refused and is not the classifier in use",
+        int(snap["classifier_reload_failed"]),
+    )
 
     return "\n".join(lines) + "\n"
 
