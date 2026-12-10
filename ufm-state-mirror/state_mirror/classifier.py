@@ -116,6 +116,9 @@ class Entry:
     # path relative to the export root ("." for the root itself).
     export: Optional[str] = None
     export_path: Optional[str] = None
+    # Set only for an export member that an ``entries`` classifier published
+    # before: the key (the key prefix, for a directory) it was stored under.
+    legacy_key: Optional[str] = None
 
     @property
     def is_directory(self) -> bool:
@@ -208,6 +211,9 @@ class Member:
     snapshot_method: Optional[str] = None
     baseline: Baseline = Baseline.SKIP
     baseline_path: Optional[str] = None
+    # Key (key prefix, for a directory) under which an ``entries`` classifier
+    # stored this path. Restore reads it until the export is migrated.
+    legacy_key: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +250,7 @@ class Export:
             poll_interval_ms=member.poll_interval_ms,
             export=self.name,
             export_path=member.path,
+            legacy_key=member.legacy_key,
         )
 
 
@@ -400,6 +407,20 @@ class Classifier:
                         f"generated for {other_key!r}"
                     )
             seen.append((key, e.is_directory))
+        legacy_seen: list[tuple[str, bool]] = []
+        for e in self.entries:
+            if e.legacy_key is None:
+                continue
+            for other_key, other_is_prefix in legacy_seen:
+                if _keys_collide(
+                    e.legacy_key, e.is_directory, other_key, other_is_prefix
+                ) or _metadata_keys_collide(
+                    e.legacy_key, e.is_directory, other_key, other_is_prefix
+                ):
+                    errors.append(
+                        f"legacyKey {e.legacy_key!r} ({e.path}) collides with {other_key!r}"
+                    )
+            legacy_seen.append((e.legacy_key, e.is_directory))
         return errors
 
     def __len__(self) -> int:
@@ -506,6 +527,7 @@ _MEMBER_FIELDS = (
     "snapshotMethod",
     "baseline",
     "baselinePath",
+    "legacyKey",
 )
 _EXPORT_FIELDS = ("name", "root", "sharedRoot", "members")
 # The short form of HLD 10.1: one member written on the export itself.
@@ -756,6 +778,7 @@ class _SharingParser:
         if baseline_path and baseline is not None and baseline is not Baseline.IMAGE:
             self._errors.append(f"{ctx}: 'baselinePath' is only valid with baseline 'image'")
         key = self._member_key(raw.get("key"), path, handler, ctx)
+        legacy_key = self._legacy_key(raw.get("legacyKey"), ctx)
         if handler is not None and handler is not Handler.DIRECTORY and path == ".":
             self._errors.append(
                 f"{ctx}: path '.' is the export root and needs the directory handler"
@@ -772,7 +795,27 @@ class _SharingParser:
             snapshot_method=snapshot_method,
             baseline=baseline,
             baseline_path=baseline_path,
+            legacy_key=legacy_key,
         )
+
+    def _legacy_key(self, raw: Any, ctx: str) -> Optional[str]:
+        """Key of this path in the ``entries`` classifier that the install used before.
+
+        It must lie outside the state-sharing layout: a key under an owner
+        prefix belongs to that owner and is not something to migrate from.
+        """
+        if raw is None:
+            return None
+        if not isinstance(raw, str) or not raw:
+            self._errors.append(f"{ctx}: 'legacyKey' must be a non-empty string")
+            return None
+        if keys.scope_of(raw) is not None:
+            self._errors.append(
+                f"{ctx}: 'legacyKey' {raw!r} is a state-sharing key; it must be the key "
+                f"of an 'entries' classifier"
+            )
+            return None
+        return raw
 
     def _member_path(self, raw: Any, ctx: str) -> Optional[str]:
         if not raw or not isinstance(raw, str):
