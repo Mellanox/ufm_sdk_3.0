@@ -128,7 +128,8 @@ class DirectoryHandler(BaseHandler):
         result = self.store.get(self._key_for_rel(relpath))
         if result is None:
             return False
-        body, _meta = result
+        body, meta = result
+        self._verify_owner(meta, self._key_for_rel(relpath))
         parent_fd, name = self._open_parent(relpath, create=True)
         tmp = name + ".statemirror.tmp"
         prev = None
@@ -187,7 +188,7 @@ class DirectoryHandler(BaseHandler):
                 try:
                     body = self._read_file_nofollow(relpath)
                     key = self._key_for_rel(relpath)
-                    if self._push_if_changed(key, body):
+                    if self._ship(key, body, full, child=relpath):
                         log.info("mirror: shipped %s -> %s", full, key)
                         writes += 1
                     else:
