@@ -92,6 +92,13 @@ class HealthState:
         self.export_revisions: dict[str, int] = {}
         # Classifier reload while running: how many changes were applied, how
         # many were refused, and whether the file on disk is not the one in use.
+        # Ownership claims (the deployment index): exports of this sidecar that
+        # another owner holds, imports that nobody owns, and whether that keeps
+        # the sidecar from being ready.
+        self.claim_conflicts: dict[str, int] = {}
+        self.claim_rejections_total = 0
+        self.imports_unowned: dict[str, int] = {}
+        self.claims_blocking = False
         self.classifier_reloads_total = 0
         self.classifier_reload_failures_total = 0
         self.classifier_reload_failed = False
@@ -107,6 +114,26 @@ class HealthState:
     def set_export_revision(self, export: str, revision: int) -> None:
         with self._lock:
             self.export_revisions[export] = revision
+
+    def set_claims(
+        self, conflicts: set[str], unowned: set[str], blocking: bool, new_rejections: int = 0
+    ) -> None:
+        """Result of the last claim: 1 for each export or import with a problem.
+
+        A name that had a problem before and has none now stays in the output
+        with 0, so an alert on the series resolves.
+        """
+        with self._lock:
+            for name in self.claim_conflicts:
+                self.claim_conflicts[name] = 0
+            for name in conflicts:
+                self.claim_conflicts[name] = 1
+            for name in self.imports_unowned:
+                self.imports_unowned[name] = 0
+            for name in unowned:
+                self.imports_unowned[name] = 1
+            self.claim_rejections_total += new_rejections
+            self.claims_blocking = blocking
 
     def forget_export(self, export: str) -> None:
         with self._lock:
@@ -239,7 +266,7 @@ class HealthState:
 
     def is_ready(self) -> bool:
         with self._lock:
-            return self.readiness_latched and not self.publisher_fenced
+            return self.readiness_latched and not self.publisher_fenced and not self.claims_blocking
 
     def is_alive(self, now: float | None = None, timeout: float = LIVENESS_TIMEOUT_S) -> bool:
         if now is None:
@@ -257,6 +284,8 @@ class HealthState:
             snap["backend_errors"] = dict(self.backend_errors)
             snap["snapshot_durations"] = dict(self.snapshot_durations)
             snap["export_revisions"] = dict(self.export_revisions)
+            snap["claim_conflicts"] = dict(self.claim_conflicts)
+            snap["imports_unowned"] = dict(self.imports_unowned)
         return snap
 
 
@@ -277,7 +306,9 @@ def render_metrics(state: HealthState) -> str:
 
     # Derive readiness from the same snapshot (not a second is_ready() lock) so
     # the gauge is consistent with the rest of this scrape.
-    ready = snap["readiness_latched"] and not snap["publisher_fenced"]
+    ready = (
+        snap["readiness_latched"] and not snap["publisher_fenced"] and not snap["claims_blocking"]
+    )
     gauge("state_mirror_ready", "1 if the sidecar is ready", int(ready))
     gauge(
         "state_mirror_poll_only_enabled",
@@ -347,6 +378,24 @@ def render_metrics(state: HealthState) -> str:
     for export, revision in sorted(snap["export_revisions"].items()):
         lines.append(f'state_mirror_export_revision{{export="{export}"}} {revision}')
 
+    lines.append(
+        "# HELP state_mirror_claim_conflict "
+        "1 if another owner holds a shared path of this export, so it is not published"
+    )
+    lines.append("# TYPE state_mirror_claim_conflict gauge")
+    for export, value in sorted(snap["claim_conflicts"].items()):
+        lines.append(f'state_mirror_claim_conflict{{export="{export}"}} {value}')
+    counter(
+        "state_mirror_claim_rejections_total",
+        "Ownership claims of this sidecar that were rejected",
+        snap["claim_rejections_total"],
+    )
+    lines.append(
+        "# HELP state_mirror_import_unowned 1 if no owner has claimed the export of this import"
+    )
+    lines.append("# TYPE state_mirror_import_unowned gauge")
+    for name, value in sorted(snap["imports_unowned"].items()):
+        lines.append(f'state_mirror_import_unowned{{import="{name}"}} {value}')
     counter(
         "state_mirror_classifier_reloads_total",
         "Classifier changes applied while running, without a restart",
