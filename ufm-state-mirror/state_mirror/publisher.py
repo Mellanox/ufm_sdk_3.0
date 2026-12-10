@@ -133,6 +133,9 @@ class Manifest:
     state_mirror_version: str
     updated_at: Optional[str] = None
     files: dict[str, ManifestFile] = field(default_factory=dict)
+    # True once the export was published completely under these keys; restore
+    # then stops reading the keys of the ``entries`` classifier it came from.
+    legacy_migrated: bool = False
 
     def key_of(self, path: str) -> str:
         """Backend key of the body of ``path``."""
@@ -162,6 +165,7 @@ class Manifest:
                 "state_mirror_version": self.state_mirror_version,
                 "key_prefix": self.key_prefix,
                 "files": files,
+                **({"legacy_migrated": True} if self.legacy_migrated else {}),
             }
         )
 
@@ -196,6 +200,7 @@ class Manifest:
             state_mirror_version=data.get("state_mirror_version") or "unknown",
             updated_at=data.get("updated_at"),
             files=files,
+            legacy_migrated=data.get("legacy_migrated") is True,
         )
 
 
@@ -282,6 +287,16 @@ class _ExportState:
     removed_keys: list[str] = field(default_factory=list)
     # The export left the classifier; its manifest is being written empty.
     retired: bool = False
+    # The export was published completely under its own keys at least once, so
+    # restore no longer reads the keys of the ``entries`` classifier (1.3).
+    legacy_migrated: bool = False
+    # The stored manifest carries the mark. ``legacy_migrated`` alone is the
+    # intention: it is set before the manifest write, which can fail.
+    migrated_stored: bool = False
+
+    @property
+    def has_legacy_keys(self) -> bool:
+        return any(member.legacy_key for member in self.export.members)
 
 
 def _covered(path: str, members) -> bool:
@@ -340,6 +355,10 @@ class Publisher:
         # Exports that a reload removed and whose manifest still lists files.
         # Their manifest is written once more, with no files, and then forgotten.
         self._retired: dict[str, _ExportState] = {}
+        # Exports this pod was started with: restore read their old keys. An
+        # export that a reload adds later was not restored, so its migration
+        # cannot be completed by this pod (see ``complete_migration``).
+        self._at_start = frozenset(self._exports)
         self._entries = list(classifier.entries)
         self.epoch: Optional[int] = None
         self.fenced = False
@@ -397,6 +416,7 @@ class Publisher:
                 continue
             state.export = Export(name, "", "", manifest.key_prefix, ())
             state.revision = manifest.revision
+            state.legacy_migrated = manifest.legacy_migrated
             state.dirty = True
             state.retired = True
             retired[name] = state
@@ -463,11 +483,13 @@ class Publisher:
             if manifest is not None:
                 state.files = dict(manifest.files)
                 state.revision = manifest.revision
+                state.legacy_migrated = manifest.legacy_migrated
             body = self._manifest(state, epoch, state.revision).to_body()
             written = self._put_control(state.manifest_key, state.stored, body, MANIFEST_HANDLER)
             if written is not None:
                 state.stored = written
                 state.dirty = False
+                state.migrated_stored = state.legacy_migrated
                 self._report_revision(state)
                 return
             manifest = self._load(state)
@@ -525,6 +547,12 @@ class Publisher:
             state.retired = False
             self._narrow(state, wanted[name])
             self._exports[name] = state
+            if name not in self._at_start and state.has_legacy_keys and not state.legacy_migrated:
+                log.warning(
+                    "export %s was added while running and names old keys (legacyKey); they "
+                    "are read at the next pod start, and its migration completes after that",
+                    name,
+                )
         self._entries = list(classifier.entries)
         return removed
 
@@ -602,6 +630,42 @@ class Publisher:
             waiting.update(state.removed_keys)
         return waiting
 
+    # --- migration from the keys of an ``entries`` classifier ---------------
+
+    def migration_pending(self) -> list[str]:
+        """Exports that restore still reads from the old keys.
+
+        An export counts until the manifest that carries its mark is stored.
+        """
+        return sorted(
+            name
+            for name, state in self._exports.items()
+            if state.has_legacy_keys and not state.migrated_stored
+        )
+
+    def complete_migration(self) -> list[str]:
+        """Mark every export as migrated; the next manifest write records it.
+
+        Called after a full scan in which every body was written. From the
+        manifest that carries the mark on, restore reads only this owner's own
+        keys. The old keys are left as they are, for a rollback.
+
+        An export that a reload added while running is left out. Its old keys
+        were not restored into this pod, so a file that exists only there is
+        not local and was not copied. It stays pending until the next pod
+        start, where restore reads the old keys first.
+        """
+        marked = []
+        for name, state in sorted(self._exports.items()):
+            if not state.has_legacy_keys or state.legacy_migrated:
+                continue
+            if name not in self._at_start:
+                continue
+            state.legacy_migrated = True
+            state.dirty = True
+            marked.append(name)
+        return marked
+
     # --- commit: write the manifests ---------------------------------------
 
     def commit(self) -> MirrorResult:
@@ -640,6 +704,7 @@ class Publisher:
         state.stored = written
         state.revision = revision
         state.dirty = False
+        state.migrated_stored = state.legacy_migrated
         due = self._monotonic() + self._delete_grace_s
         for key in state.removed_keys:
             self._garbage[key] = due
@@ -792,6 +857,7 @@ class Publisher:
             state_mirror_version=self._written_by,
             updated_at=wire.utcnow_iso(),
             files=dict(sorted(state.files.items())),
+            legacy_migrated=state.legacy_migrated,
         )
 
     def _put_control(
