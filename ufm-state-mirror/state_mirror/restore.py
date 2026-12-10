@@ -22,21 +22,26 @@ incomplete state.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import sys
+from typing import Optional
 
-from state_mirror.classifier import Classifier
+from state_mirror.classifier import Classifier, Entry
 from state_mirror.handlers import make_handler
 from state_mirror.publisher import read_manifest
 from state_mirror.store import Store
 
 log = logging.getLogger("state_mirror.restore")
 
+_OWN_KEYS = "own keys"
+_OLD_KEYS = "old keys"
+
 
 def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
     """Restore every entry from the install-wide ``store`` (HLD 5.2.3, 5.3.6)."""
     log.info("restore: %d classifier entries", len(classifier))
-    restored, bootstrapped, absent = 0, 0, 0
+    restored, bootstrapped, absent, from_legacy = 0, 0, 0, 0
     written_by = _written_by()
     try:
         manifests = _manifests(classifier, store)
@@ -45,9 +50,23 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
         return 1
     for entry in classifier.entries:
         handler = make_handler(entry, store, ufm_version, written_by, identity=classifier.identity)
-        handler.manifest = manifests.get(entry.export)
+        manifest = manifests.get(entry.export)
+        legacy = None
+        if entry.legacy_key is not None and not _migrated(manifest):
+            legacy = make_handler(_legacy_entry(entry), store, ufm_version, written_by)
+        # While an entry is still restored from its old key, the manifest is not
+        # a complete list yet: the publisher writes it empty at its start and
+        # fills it at the end of its first scan. A body already stored under the
+        # new key was taken from the running pod and must win over the old key,
+        # listed or not. (A file deleted in that time comes back from the old
+        # key in any case.) After the migration the manifest decides.
+        handler.manifest = None if legacy is not None else manifest
         try:
-            if handler.restore():
+            source = _restore_entry(handler, legacy)
+            if source == _OLD_KEYS:
+                from_legacy += 1
+                log.info("restored %s from its old key %s", entry.path, entry.legacy_key)
+            elif source == _OWN_KEYS:
                 restored += 1
                 log.info("restored %s", entry.path)
             elif handler.deleted_by_owner():
@@ -61,12 +80,55 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
             log.exception("restore failed for entry %s; failing closed", entry.path)
             return 1
     log.info(
-        "restore complete: %d restored, %d bootstrapped, %d left deleted",
+        "restore complete: %d restored, %d restored from old keys, %d bootstrapped, "
+        "%d left deleted",
         restored,
+        from_legacy,
         bootstrapped,
         absent,
     )
     return 0
+
+
+def _legacy_entry(entry: Entry) -> Entry:
+    """The entry as the ``entries`` classifier had it: same path, the old key."""
+    return dataclasses.replace(
+        entry,
+        redis_key=None if entry.is_directory else entry.legacy_key,
+        redis_key_prefix=entry.legacy_key if entry.is_directory else None,
+        export=None,
+        export_path=None,
+        legacy_key=None,
+    )
+
+
+def _restore_entry(handler, legacy) -> Optional[str]:
+    """Restore one entry; say where it came from, or ``None`` if nothing is stored.
+
+    ``legacy`` is given while the entry's export is not migrated. Until the
+    export was published completely under its own keys, the old keys hold the
+    state. A run that stopped halfway may already have written some bodies under
+    the new keys: those were taken from the running pod, so they are at least as
+    new as the old ones and win. A directory therefore gets its old children
+    first and its new children on top; a single file gets the new body if there
+    is one, else the old.
+    """
+    if legacy is None:
+        return _OWN_KEYS if handler.restore() else None
+    if legacy.entry.is_directory:
+        used_old = legacy.restore()
+        used_new = handler.restore()
+        if used_old:
+            return _OLD_KEYS
+        return _OWN_KEYS if used_new else None
+    if handler.restore():
+        return _OWN_KEYS
+    return _OLD_KEYS if legacy.restore() else None
+
+
+def _migrated(manifest) -> bool:
+    """Whether the export was published completely under its own keys."""
+    return manifest is not None and manifest.legacy_migrated
 
 
 def _manifests(classifier: Classifier, store: Store) -> dict:

@@ -99,6 +99,9 @@ class HealthState:
         self.claim_rejections_total = 0
         self.imports_unowned: dict[str, int] = {}
         self.claims_blocking = False
+        # Exports that restore still reads from the keys of the ``entries``
+        # classifier, because they were not yet published completely (1.3).
+        self.legacy_migration_pending = 0
         self.classifier_reloads_total = 0
         self.classifier_reload_failures_total = 0
         self.classifier_reload_failed = False
@@ -110,6 +113,10 @@ class HealthState:
     def mark_publisher_fenced(self) -> None:
         with self._lock:
             self.publisher_fenced = True
+
+    def set_legacy_migration_pending(self, exports: int) -> None:
+        with self._lock:
+            self.legacy_migration_pending = exports
 
     def set_export_revision(self, export: str, revision: int) -> None:
         with self._lock:
@@ -396,6 +403,11 @@ def render_metrics(state: HealthState) -> str:
     lines.append("# TYPE state_mirror_import_unowned gauge")
     for name, value in sorted(snap["imports_unowned"].items()):
         lines.append(f'state_mirror_import_unowned{{import="{name}"}} {value}')
+    gauge(
+        "state_mirror_legacy_migration_pending",
+        "Exports whose restore still reads the keys of the entries classifier",
+        snap["legacy_migration_pending"],
+    )
     counter(
         "state_mirror_classifier_reloads_total",
         "Classifier changes applied while running, without a restart",

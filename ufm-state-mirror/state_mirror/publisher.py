@@ -137,6 +137,9 @@ class Manifest:
     # does not seed these from their baseline: an absent path that is not named
     # here was never published (a first install, or a member added later).
     deleted: tuple[str, ...] = ()
+    # True once the export was published completely under these keys; restore
+    # then stops reading the keys of the ``entries`` classifier it came from.
+    legacy_migrated: bool = False
     # The ownership claim of the export is rejected: it is not published, and
     # ``files`` is kept only so that restore finds the state of the owner again.
     withheld: bool = False
@@ -180,6 +183,7 @@ class Manifest:
                 "state_mirror_version": self.state_mirror_version,
                 "key_prefix": self.key_prefix,
                 "files": files,
+                **({"legacy_migrated": True} if self.legacy_migrated else {}),
             }
         )
 
@@ -222,6 +226,7 @@ class Manifest:
             files=files,
             deleted=tuple(deleted),
             withheld=withheld,
+            legacy_migrated=data.get("legacy_migrated") is True,
         )
 
 
@@ -323,6 +328,16 @@ class _ExportState:
     # with its files and ``withheld`` when its ownership claim is rejected.
     retired: bool = False
     withheld: bool = False
+    # The export was published completely under its own keys at least once, so
+    # restore no longer reads the keys of the ``entries`` classifier (1.3).
+    legacy_migrated: bool = False
+    # The stored manifest carries the mark. ``legacy_migrated`` alone is the
+    # intention: it is set before the manifest write, which can fail.
+    migrated_stored: bool = False
+
+    @property
+    def has_legacy_keys(self) -> bool:
+        return any(member.legacy_key for member in self.export.members)
 
 
 def _covered(path: str, members) -> bool:
@@ -385,6 +400,10 @@ class Publisher:
         self._suspended: set[str] = set()
         # Exports of the classifier whose ownership claim is rejected.
         self._rejected: frozenset[str] = frozenset()
+        # Exports this pod was started with: restore read their old keys. An
+        # export that a reload adds later was not restored, so its migration
+        # cannot be completed by this pod (see ``complete_migration``).
+        self._at_start = frozenset(self._exports)
         self._entries = list(classifier.entries)
         for state in self._exports.values():
             state.member_paths = _member_paths(classifier, state.export.name)
@@ -444,6 +463,7 @@ class Publisher:
                 continue
             state.export = Export(name, "", "", manifest.key_prefix, ())
             state.revision = manifest.revision
+            state.legacy_migrated = manifest.legacy_migrated
             state.dirty = True
             state.retired = True
             if name in self._rejected:
@@ -527,11 +547,13 @@ class Publisher:
                 state.files = dict(manifest.files)
                 state.revision = manifest.revision
                 state.deleted = set(manifest.deleted) & state.member_paths
+                state.legacy_migrated = manifest.legacy_migrated
             body = self._manifest(state, epoch, state.revision).to_body()
             written = self._put_control(state.manifest_key, state.stored, body, MANIFEST_HANDLER)
             if written is not None:
                 state.stored = written
                 state.dirty = False
+                state.migrated_stored = state.legacy_migrated
                 self._report_revision(state)
                 return
             manifest = self._load(state)
@@ -608,6 +630,12 @@ class Publisher:
                 state.dirty = True
             self._narrow(state, wanted[name])
             self._exports[name] = state
+            if name not in self._at_start and state.has_legacy_keys and not state.legacy_migrated:
+                log.warning(
+                    "export %s was added while running and names old keys (legacyKey); they "
+                    "are read at the next pod start, and its migration completes after that",
+                    name,
+                )
         self._entries = list(classifier.entries)
         for name, state in self._exports.items():
             # A member added here is recorded when it is deleted later; the
@@ -719,6 +747,42 @@ class Publisher:
             waiting.update(state.removed_keys)
         return waiting
 
+    # --- migration from the keys of an ``entries`` classifier ---------------
+
+    def migration_pending(self) -> list[str]:
+        """Exports that restore still reads from the old keys.
+
+        An export counts until the manifest that carries its mark is stored.
+        """
+        return sorted(
+            name
+            for name, state in self._exports.items()
+            if state.has_legacy_keys and not state.migrated_stored
+        )
+
+    def complete_migration(self) -> list[str]:
+        """Mark every export as migrated; the next manifest write records it.
+
+        Called after a full scan in which every body was written. From the
+        manifest that carries the mark on, restore reads only this owner's own
+        keys. The old keys are left as they are, for a rollback.
+
+        An export that a reload added while running is left out. Its old keys
+        were not restored into this pod, so a file that exists only there is
+        not local and was not copied. It stays pending until the next pod
+        start, where restore reads the old keys first.
+        """
+        marked = []
+        for name, state in sorted(self._exports.items()):
+            if not state.has_legacy_keys or state.legacy_migrated:
+                continue
+            if name not in self._at_start:
+                continue
+            state.legacy_migrated = True
+            state.dirty = True
+            marked.append(name)
+        return marked
+
     # --- commit: write the manifests ---------------------------------------
 
     def commit(self) -> MirrorResult:
@@ -767,6 +831,7 @@ class Publisher:
         state.stored = written
         state.revision = revision
         state.dirty = False
+        state.migrated_stored = state.legacy_migrated
         due = self._monotonic() + self._delete_grace_s
         for key in state.removed_keys:
             self._garbage[key] = due
@@ -921,6 +986,7 @@ class Publisher:
             files=dict(sorted(state.files.items())),
             deleted=tuple(sorted(state.deleted)),
             withheld=state.withheld,
+            legacy_migrated=state.legacy_migrated,
         )
 
     def _put_control(
