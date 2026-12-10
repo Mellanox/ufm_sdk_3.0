@@ -16,6 +16,8 @@ import fnmatch
 
 import pytest
 
+from state_mirror.store import ConfigMapStore, RedisStore
+
 
 class _Pipe:
     def __init__(self, store):
@@ -91,3 +93,97 @@ class FakeRedis:
 @pytest.fixture
 def fake_redis():
     return FakeRedis()
+
+
+class FakeConfigMapApi:
+    """In-memory CoreV1-ish ConfigMap API for unit tests."""
+
+    def __init__(self):
+        self.objs: dict[str, dict] = {}
+        self.next_resource_version = 1
+        self.before_cas = None
+        self.list_selectors = []
+
+    def read_cm(self, name):
+        obj = self.objs.get(name)
+        if obj is None:
+            return None
+        return {
+            "name": name,
+            "resource_version": obj["resource_version"],
+            "annotations": dict(obj["annotations"]),
+            "data": dict(obj["data"]),
+            "binary_data": dict(obj["binary_data"]),
+        }
+
+    def write_cm(self, name, *, labels, annotations, data, binary_data):
+        self.objs[name] = {
+            "resource_version": str(self.next_resource_version),
+            "labels": dict(labels),
+            "annotations": dict(annotations),
+            "data": dict(data),
+            "binary_data": dict(binary_data),
+        }
+        self.next_resource_version += 1
+
+    def write_cm_cas(
+        self,
+        name,
+        *,
+        expected_resource_version,
+        labels,
+        annotations,
+        data,
+        binary_data,
+    ):
+        if self.before_cas is not None:
+            hook, self.before_cas = self.before_cas, None
+            hook(self)
+        current = self.objs.get(name)
+        current_version = current["resource_version"] if current is not None else None
+        if current_version != expected_resource_version:
+            return False
+        self.write_cm(
+            name,
+            labels=labels,
+            annotations=annotations,
+            data=data,
+            binary_data=binary_data,
+        )
+        return True
+
+    def delete_cm(self, name):
+        self.objs.pop(name, None)
+
+    def list_cms(self, label_selector):
+        wanted = dict(term.split("=", 1) for term in label_selector.split(",") if term)
+        self.list_selectors.append(label_selector)
+        out = []
+        for name, obj in self.objs.items():
+            if all(obj["labels"].get(label) == value for label, value in wanted.items()):
+                out.append(
+                    {
+                        "name": name,
+                        "resource_version": obj["resource_version"],
+                        "annotations": dict(obj["annotations"]),
+                        "data": dict(obj["data"]),
+                        "binary_data": dict(obj["binary_data"]),
+                    }
+                )
+        return out
+
+
+@pytest.fixture
+def cm_api():
+    return FakeConfigMapApi()
+
+
+@pytest.fixture
+def cm_store(cm_api):
+    return ConfigMapStore(cm_api)
+
+
+@pytest.fixture(params=["redis", "configmap"])
+def any_store(request, fake_redis, cm_api):
+    """The same test against both backends."""
+    return RedisStore(fake_redis) if request.param == "redis" else ConfigMapStore(cm_api)

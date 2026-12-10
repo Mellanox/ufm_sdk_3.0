@@ -25,8 +25,6 @@ from state_mirror.k8s_client import K8sConfigMapApi
 from state_mirror.store import (
     BODY_FIELD,
     KEY_ANNOTATION,
-    MANAGED_BY_LABEL,
-    MANAGED_BY_VALUE,
     ConfigMapStore,
     configmap_name,
 )
@@ -85,91 +83,6 @@ class _VersionedCoreV1:
             raise _ApiException(409)
         body.metadata.resource_version = "3"
         self.current = body
-
-
-class FakeConfigMapApi:
-    """In-memory CoreV1-ish ConfigMap API for unit tests."""
-
-    def __init__(self):
-        self.objs: dict[str, dict] = {}
-        self.next_resource_version = 1
-        self.before_cas = None
-
-    def read_cm(self, name):
-        obj = self.objs.get(name)
-        if obj is None:
-            return None
-        return {
-            "name": name,
-            "resource_version": obj["resource_version"],
-            "annotations": dict(obj["annotations"]),
-            "data": dict(obj["data"]),
-            "binary_data": dict(obj["binary_data"]),
-        }
-
-    def write_cm(self, name, *, labels, annotations, data, binary_data):
-        self.objs[name] = {
-            "resource_version": str(self.next_resource_version),
-            "labels": dict(labels),
-            "annotations": dict(annotations),
-            "data": dict(data),
-            "binary_data": dict(binary_data),
-        }
-        self.next_resource_version += 1
-
-    def write_cm_cas(
-        self,
-        name,
-        *,
-        expected_resource_version,
-        labels,
-        annotations,
-        data,
-        binary_data,
-    ):
-        if self.before_cas is not None:
-            hook, self.before_cas = self.before_cas, None
-            hook(self)
-        current = self.objs.get(name)
-        current_version = current["resource_version"] if current is not None else None
-        if current_version != expected_resource_version:
-            return False
-        self.write_cm(
-            name,
-            labels=labels,
-            annotations=annotations,
-            data=data,
-            binary_data=binary_data,
-        )
-        return True
-
-    def delete_cm(self, name):
-        self.objs.pop(name, None)
-
-    def list_cms(self, label_selector):
-        out = []
-        for name, obj in self.objs.items():
-            if obj["labels"].get(MANAGED_BY_LABEL) == MANAGED_BY_VALUE:
-                out.append(
-                    {
-                        "name": name,
-                        "resource_version": obj["resource_version"],
-                        "annotations": dict(obj["annotations"]),
-                        "data": dict(obj["data"]),
-                        "binary_data": dict(obj["binary_data"]),
-                    }
-                )
-        return out
-
-
-@pytest.fixture
-def cm_api():
-    return FakeConfigMapApi()
-
-
-@pytest.fixture
-def cm_store(cm_api):
-    return ConfigMapStore(cm_api)
 
 
 def _put(store, key, body, handler="blob", ufm_version="7.0.1"):
