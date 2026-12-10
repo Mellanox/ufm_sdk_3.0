@@ -176,7 +176,7 @@ class SqliteHandler(BaseHandler):
         if sig == self._last_shipped_sig:
             return MirrorResult()
         body = self.snapshot_bytes()
-        sent = self._push_if_changed(self.entry.redis_key, body)
+        sent = self._ship(self.entry.redis_key, body, self.entry.path)
         # The snapshot at this signature is now persisted (or byte-identical to
         # what the backend already holds), so don't snapshot again until it moves.
         self._last_shipped_sig = sig
@@ -205,7 +205,8 @@ class SqliteHandler(BaseHandler):
         if result is None:
             log.debug("restore: no stored object for %s", self.entry.path)
             return False
-        body, _meta = result
+        body, meta = result
+        self._verify_owner(meta, self.entry.redis_key)
         self._verify_snapshot(body)
         self._write_file(self.entry.path, body)
         log.info(
