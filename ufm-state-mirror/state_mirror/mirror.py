@@ -31,13 +31,19 @@ import time
 from collections import OrderedDict
 from contextlib import suppress
 
-from state_mirror.classifier import Classifier, Entry, Handler
+from state_mirror.classifier import Classifier, ClassifierError, Entry, Handler
 from state_mirror.handlers import MirrorResult, make_handler
 from state_mirror.handlers.base import path_exists
 from state_mirror.handlers.sqlite import SqliteHandler
 from state_mirror.health import DEFAULT_PORT, HealthServer, HealthState
 from state_mirror.publisher import DEFAULT_DELETE_GRACE_S, Publisher
 from state_mirror.redis_errors import LOCAL_IO_REASON, classify_redis_error
+from state_mirror.reload import (
+    DEFAULT_CHECK_INTERVAL_S,
+    ClassifierChange,
+    ClassifierFile,
+    ReloadRejected,
+)
 from state_mirror.watcher import MirrorEventHandler, PathResolver, build_observer
 
 log = logging.getLogger("state_mirror.mirror")
@@ -69,13 +75,25 @@ class Mirror:
         state: HealthState | None = None,
         max_queue: int = DEFAULT_MAX_QUEUE,
         publisher: Publisher | None = None,
+        classifier_file: ClassifierFile | None = None,
+        reload_check_interval_s: float = DEFAULT_CHECK_INTERVAL_S,
     ):
         self.store = store
         self.state = state or HealthState()
+        self._ufm_version = ufm_version
+        self._written_by = written_by
         # Set for a version 2 classifier with exports. It owns the epoch and the
         # export manifests; without it the mirror behaves exactly as before.
         self._publisher = publisher
         self._swept_unlisted = False
+        self._classifier = classifier
+        # Set by the sidecar to pick up a changed classifier without a restart.
+        self._classifier_file = classifier_file
+        self._reload_check_interval_s = reload_check_interval_s
+        self._last_reload_check: float | None = None
+        # Digest of the last file content that was refused, so one bad file is
+        # logged and counted once, not on every check.
+        self._refused_digest: str | None = None
         self._handlers = [
             make_handler(e, store, ufm_version, written_by, publication=publisher)
             for e in classifier.entries
@@ -522,28 +540,169 @@ class Mirror:
 
     def start_watching(self) -> bool:
         """Arm every required watchdog watch; return whether strict setup passed."""
+        observer = self._arm(self._resolver, self._event_handler)
+        self._observer = observer
+        self.state.mark_watching(observer is not None, all_required_armed=observer is not None)
+        return observer is not None
+
+    def _arm(self, resolver: PathResolver, event_handler: MirrorEventHandler):
+        """Start an observer for ``resolver``; ``None`` if a required watch failed."""
         try:
-            setup = build_observer(self._resolver, self._event_handler)
+            setup = build_observer(resolver, event_handler)
             if not setup.complete:
                 for exc in setup.failures:
                     log.error("required watchdog setup failed: %s", exc)
-                self.state.mark_watching(False, all_required_armed=False)
-                return False
+                return None
             observer = setup.observer
             observer.start()
             if not self._observer_healthy(observer):
                 raise RuntimeError("watchdog observer or required emitter did not become active")
-            self._observer = observer
             log.info("watchdog observer started")
-            self.state.mark_watching(True, all_required_armed=True)
-            return True
+            return observer
         except Exception:
             log.exception("watchdog observer failed to start")
             if "observer" in locals():
                 self._cleanup_observer(observer)
-            self._observer = None
-            self.state.mark_watching(False, all_required_armed=False)
+            return None
+
+    # --- classifier reload ---------------------------------------------------
+
+    def check_classifier(self, now: float | None = None) -> bool:
+        """Apply a changed classifier file; return whether one was applied.
+
+        A file that cannot be read, is not a valid classifier, or cannot be
+        applied to a running sidecar is refused: the previous classifier stays
+        in use, the error is logged and shown in ``/metrics``, and readiness is
+        not touched. A failure of the backend is retried on the next check.
+        """
+        if self._classifier_file is None or self._fenced():
             return False
+        now = time.monotonic() if now is None else now
+        if (
+            self._last_reload_check is not None
+            and now - self._last_reload_check < self._reload_check_interval_s
+        ):
+            return False
+        self._last_reload_check = now
+        try:
+            change = self._classifier_file.poll()
+        except OSError as exc:
+            self._refuse(None, f"cannot read {self._classifier_file.path}: {exc}")
+            return False
+        if change is None:
+            if self._refused_digest is not None or self.state.classifier_reload_failed:
+                log.info("classifier file is again the classifier in use")
+                self._refused_digest = None
+                self.state.clear_classifier_reload_failure()
+            return False
+        if change.digest == self._refused_digest:
+            return False
+        try:
+            classifier = change.parse()
+            self.reload(classifier)
+        except (ClassifierError, ReloadRejected) as exc:
+            self._refuse(change, str(exc))
+            return False
+        except Exception as exc:
+            # Backend or local I/O failure while applying: nothing was switched.
+            # Count it once for this file, and try again on the next check.
+            reason = _reason(exc)
+            self.state.record_error(
+                reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
+            )
+            if not self.state.classifier_reload_failed:
+                self.state.record_classifier_reload_failure()
+            log.exception("classifier reload failed [%s]; will retry", reason)
+            return False
+        self._classifier_file.applied(change)
+        self._refused_digest = None
+        self.state.record_classifier_reload()
+        log.info(
+            "classifier reloaded (sha256 %s): %d entries, %d export(s)",
+            change.digest[:12],
+            len(classifier),
+            len(classifier.exports),
+        )
+        # Publish what the change added now, not at the next periodic scan.
+        self.full_scan()
+        return True
+
+    def _refuse(self, change: ClassifierChange | None, why: str) -> None:
+        self._refused_digest = None if change is None else change.digest
+        if change is None and self.state.classifier_reload_failed:
+            return
+        self.state.record_classifier_reload_failure()
+        log.error(
+            "classifier change refused, keeping the classifier in use%s: %s",
+            "" if change is None else f" (refused file sha256 {change.digest[:12]})",
+            why,
+        )
+
+    def reload(self, classifier: Classifier) -> None:
+        """Switch a running mirror to ``classifier``.
+
+        Raises :class:`ReloadRejected` when the change needs a restart, and any
+        backend error from preparing a new export. In both cases nothing was
+        switched. After it returns, new entries are watched and published and
+        removed entries are not. Nothing is deleted from the backend.
+        """
+        current = self._classifier
+        if (classifier.schema_version, classifier.identity) != (
+            current.schema_version,
+            current.identity,
+        ):
+            raise ReloadRejected(
+                "the schema version, the deployment and the owner cannot change while "
+                "running; restart the pod to apply this classifier"
+            )
+        if classifier.exports and self._publisher is None:
+            raise ReloadRejected(
+                "this sidecar started without exports; restart the pod to publish exports"
+            )
+        resolver = PathResolver(classifier.entries)
+        event_handler = MirrorEventHandler(resolver, self._mark_dirty, self._mark_delete)
+        # The new observer runs before the old one stops, so no event is lost.
+        observer = self._arm(resolver, event_handler)
+        if observer is None and self._observer is not None:
+            raise ReloadRejected("cannot watch every path of the new classifier")
+        retired: list[str] = []
+        if self._publisher is not None:
+            try:
+                retired = self._publisher.reconfigure(classifier)
+            except Exception:
+                if observer is not None:
+                    self._cleanup_observer(observer)
+                raise
+        kept = {handler.entry: handler for handler in self._handlers}
+        handlers = [
+            kept.get(entry)
+            or make_handler(
+                entry,
+                self.store,
+                self._ufm_version,
+                self._written_by,
+                publication=self._publisher,
+            )
+            for entry in classifier.entries
+        ]
+        previous = self._observer
+        with self._lock:
+            self._handlers = handlers
+            self._by_path = {h.entry.path: h for h in handlers}
+            self._resolver = resolver
+            self._event_handler = event_handler
+            self._observer = observer
+            self._classifier = classifier
+            paths = set(self._by_path)
+            self._dirty &= paths
+            self._last_ship = {p: t for p, t in self._last_ship.items() if p in paths}
+            self._sql_last_poll = {p: t for p, t in self._sql_last_poll.items() if p in paths}
+        if previous is not None:
+            self._cleanup_observer(previous)
+        elif observer is not None:
+            self.state.mark_watching(True, all_required_armed=True)
+        for name in retired:
+            self.state.forget_export(name)
 
     def startup_once(self) -> bool:
         """Attempt watcher setup plus one fail-closed startup reconcile.
@@ -653,6 +812,7 @@ class Mirror:
                 self._wakeup.wait(timeout=poll_interval_s)
                 self._wakeup.clear()
                 now = time.monotonic()
+                self.check_classifier(now=now)
                 self.drain_once(now=now)
                 # poll_sqlite enforces each DB's own poll_interval_ms internally.
                 self.poll_sqlite(now=now)
@@ -689,7 +849,7 @@ def main() -> int:
     state = HealthState(allow_poll_only=allow_poll_only)
     HealthServer(state, port=port).start()
     try:
-        classifier = Classifier.load_file(classifier_path)
+        classifier_file, classifier = ClassifierFile.load(classifier_path)
         store = build_store(backend_from_env())
         publisher = None
         if classifier.exports:
@@ -714,6 +874,10 @@ def main() -> int:
             state=state,
             max_queue=max_queue,
             publisher=publisher,
+            classifier_file=classifier_file,
+            reload_check_interval_s=float(
+                os.environ.get("STATE_MIRROR_RELOAD_CHECK_SECONDS", DEFAULT_CHECK_INTERVAL_S)
+            ),
         )
     except Exception:
         log.exception("state-mirror sidecar failed to initialize")
