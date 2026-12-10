@@ -1,0 +1,686 @@
+#
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# This software product is a proprietary product of Nvidia Corporation and its affiliates
+# (the "Company") and all right, title, and interest in and to the software
+# product, including all associated intellectual property rights, are and
+# shall remain exclusively with the Company.
+#
+# This software product is governed by the End User License Agreement
+# provided with the software product.
+#
+
+"""Export manifests, the publisher epoch and fencing, on both backends.
+
+Every test that takes ``any_store`` runs against the Redis store (with the fake
+Redis) and against the ConfigMap store (with the fake API).
+"""
+
+import json
+import os
+
+import pytest
+
+from state_mirror import keys, restore, wire
+from state_mirror.classifier import Classifier
+from state_mirror.health import HealthState, handle_request, render_metrics
+from state_mirror.mirror import Mirror
+from state_mirror.publisher import (
+    Manifest,
+    Publisher,
+    PublisherError,
+    PublisherRecord,
+    read_manifest,
+)
+from state_mirror.store import KIND_LABEL, ConfigMapStore, RedisStore, configmap_name
+
+UFM_VERSION = "7.0.1"
+WRITTEN_BY = "state-mirror:test"
+UFM = wire.Identity("fabric-a", "ufm")
+PREFIX = "ufm:fabric-a:owner:ufm:"
+MANIFEST_KEY = keys.manifest_key("fabric-a", "ufm", "conf")
+RECORD_KEY = keys.publisher_key("fabric-a", "ufm")
+
+
+def _classifier(root):
+    return Classifier.from_dict(
+        {
+            "schemaVersion": 2,
+            "deploymentId": "fabric-a",
+            "owner": {"type": "ufm"},
+            "exports": [
+                {
+                    "name": "conf",
+                    "root": str(root),
+                    "sharedRoot": "/opt/ufm/files/conf",
+                    "members": [
+                        {"path": "a.conf", "handler": "blob"},
+                        {"path": "tree", "handler": "directory", "recursive": True},
+                    ],
+                }
+            ],
+        }
+    )
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class Sidecar:
+    """One publisher pod: its files, health state, publisher and mirror loop."""
+
+    def __init__(self, root, store, pod_uid="pod-1", grace=0.0):
+        self.root = root
+        self.store = store
+        self.state = HealthState(allow_poll_only=True)
+        self.clock = Clock()
+        self.classifier = _classifier(root)
+        self.publisher = Publisher(
+            self.classifier,
+            store,
+            ufm_version=UFM_VERSION,
+            written_by=WRITTEN_BY,
+            claimant="ns/release/ufm",
+            pod_uid=pod_uid,
+            delete_grace_s=grace,
+            on_fenced=lambda _epoch, _pod: self.state.mark_publisher_fenced(),
+            on_revision=self.state.set_export_revision,
+            monotonic=self.clock,
+        )
+        self.mirror = Mirror(
+            self.classifier,
+            store,
+            UFM_VERSION,
+            WRITTEN_BY,
+            state=self.state,
+            publisher=self.publisher,
+        )
+
+    def start(self):
+        assert self.mirror._start_publisher()
+        result = self.mirror.full_scan()
+        assert result.succeeded, result.failures
+        self.state.mark_initial_reconcile(True)
+        return self
+
+    def manifest(self):
+        return read_manifest(self.store, UFM, "conf")
+
+    def record(self):
+        body, _meta = self.store.get(RECORD_KEY)
+        return PublisherRecord.from_body(body, RECORD_KEY)
+
+    def delete(self, relpath):
+        """Remove a local file as the watcher would report it."""
+        path = self.root / relpath
+        path.unlink()
+        entry = self.mirror._resolver.resolve(str(path))
+        self.mirror._mark_delete(entry, str(path))
+
+    def ready(self):
+        return handle_request("/ready", self.state)[0]
+
+
+@pytest.fixture
+def tree(tmp_path):
+    (tmp_path / "a.conf").write_bytes(b"one")
+    os.chmod(tmp_path / "a.conf", 0o640)
+    (tmp_path / "tree" / "sub").mkdir(parents=True)
+    (tmp_path / "tree" / "x").write_bytes(b"xx")
+    (tmp_path / "tree" / "sub" / "y").write_bytes(b"yyy")
+    return tmp_path
+
+
+class TestManifest:
+    def test_lists_every_file_with_path_hash_size_and_mode(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        manifest = sidecar.manifest()
+
+        assert (manifest.deployment_id, manifest.owner, manifest.export) == (
+            "fabric-a",
+            "ufm",
+            "conf",
+        )
+        assert manifest.epoch == 1
+        assert manifest.revision == 1
+        assert manifest.key_prefix == PREFIX + "conf:"
+        assert manifest.state_mirror_version == WRITTEN_BY
+        assert sorted(manifest.files) == ["a.conf", "tree/sub/y", "tree/x"]
+        a = manifest.files["a.conf"]
+        assert (a.hash, a.size, a.mode, a.revision, a.key) == (
+            wire.content_hash(b"one"),
+            3,
+            0o640,
+            1,
+            None,
+        )
+        # The default key of every body is the manifest's key_prefix + path.
+        for path in manifest.files:
+            body, meta = any_store.get(manifest.key_of(path))
+            assert wire.content_hash(body) == manifest.files[path].hash
+            assert (meta.export, meta.path, meta.epoch, meta.revision) == ("conf", path, 1, 1)
+
+    def test_body_is_canonical_json(self, any_store, tree):
+        Sidecar(tree, any_store).start()
+        body, meta = any_store.get(MANIFEST_KEY)
+        assert meta.handler == "export_manifest"
+        assert meta.identity == UFM
+        assert body == json.dumps(json.loads(body), sort_keys=True, separators=(",", ":")).encode()
+        assert Manifest.from_body(body, MANIFEST_KEY).to_body() == body
+
+    def test_bodies_are_written_before_the_manifest_that_lists_them(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store)
+        assert sidecar.mirror._start_publisher()
+        seen = []
+        real = any_store.put_if_unchanged
+
+        def spy(key, expected, body, meta, **kwargs):
+            if key == MANIFEST_KEY:
+                for path in Manifest.from_body(body, key).files:
+                    seen.append(any_store.get(PREFIX + "conf:" + path) is not None)
+            return real(key, expected, body, meta, **kwargs)
+
+        any_store.put_if_unchanged = spy
+        assert sidecar.mirror.full_scan().succeeded
+        assert seen == [True, True, True]
+
+    def test_change_raises_the_revision_of_that_file_only(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        (tree / "tree" / "x").write_bytes(b"changed")
+        assert sidecar.mirror.full_scan().succeeded
+
+        manifest = sidecar.manifest()
+        assert manifest.revision == 2
+        assert manifest.files["tree/x"].revision == 2
+        assert manifest.files["tree/x"].hash == wire.content_hash(b"changed")
+        assert manifest.files["a.conf"].revision == 1
+        assert sidecar.state.export_revisions == {"conf": 2}
+
+    def test_mode_change_alone_is_published_without_rewriting_the_body(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        before = any_store.get(PREFIX + "conf:a.conf")[1].to_json()
+        os.chmod(tree / "a.conf", 0o600)
+        assert sidecar.mirror.full_scan().succeeded
+
+        assert sidecar.manifest().files["a.conf"].mode == 0o600
+        assert sidecar.manifest().revision == 2
+        assert any_store.get(PREFIX + "conf:a.conf")[1].to_json() == before
+
+    def test_explicit_member_key_is_recorded_in_the_manifest(self, any_store, tmp_path):
+        (tmp_path / "a.conf").write_bytes(b"one")
+        classifier = Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": {"type": "ufm"},
+                "exports": [
+                    {
+                        "name": "conf",
+                        "root": str(tmp_path),
+                        "sharedRoot": "/opt/ufm/files/conf",
+                        "members": [{"path": "a.conf", "handler": "blob", "key": "renamed"}],
+                    }
+                ],
+            }
+        )
+        publisher = Publisher(classifier, any_store, ufm_version=UFM_VERSION, written_by="t")
+        mirror = Mirror(classifier, any_store, UFM_VERSION, "t", publisher=publisher)
+        assert mirror._start_publisher()
+        assert mirror.full_scan().succeeded
+        manifest = read_manifest(any_store, UFM, "conf")
+        assert manifest.files["a.conf"].key == PREFIX + "conf:renamed"
+        assert manifest.key_of("a.conf") == PREFIX + "conf:renamed"
+
+    def test_unchanged_files_cause_no_backend_write(self, fake_redis, cm_api, tree):
+        for store, counter in (
+            (RedisStore(_CountingRedis.wrap(fake_redis)), lambda s: s._client.writes),
+            (ConfigMapStore(cm_api), lambda s: s._api.next_resource_version),
+        ):
+            sidecar = Sidecar(tree, store).start()
+            before = counter(store)
+            assert sidecar.mirror.drain_once(now=0.0) == 0
+            sidecar.mirror._mark_dirty(sidecar.classifier.entries[0])
+            assert sidecar.mirror.drain_once(now=0.0, rate_limited=False) == 0
+            assert counter(store) == before
+            assert sidecar.manifest().revision == 1
+
+    def test_full_scan_of_unchanged_files_writes_only_the_heartbeat(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        manifest_before = any_store.get(MANIFEST_KEY)[0]
+        bodies_before = {p: any_store.get(PREFIX + "conf:" + p)[1].to_json() for p in ("a.conf",)}
+        result = sidecar.mirror.full_scan()
+        assert result.writes == 1  # the publisher record
+        assert any_store.get(MANIFEST_KEY)[0] == manifest_before
+        assert any_store.get(PREFIX + "conf:a.conf")[1].to_json() == bodies_before["a.conf"]
+
+    def test_manifest_configmap_carries_the_kind_label(self, cm_api, tree):
+        Sidecar(tree, ConfigMapStore(cm_api)).start()
+        labels = cm_api.objs[configmap_name(MANIFEST_KEY)]["labels"]
+        assert labels[KIND_LABEL] == "manifest"
+        assert labels["state-mirror.nvidia.com/deployment"] == "fabric-a"
+
+
+class _CountingRedis:
+    """Counts writes on a FakeRedis without changing its behaviour."""
+
+    @staticmethod
+    def wrap(client):
+        client.writes = 0
+        real_eval, real_pipeline = client.eval, client.pipeline
+
+        def counting_eval(*args, **kwargs):
+            result = real_eval(*args, **kwargs)
+            client.writes += int(bool(result))
+            return result
+
+        def counting_pipeline(*args, **kwargs):
+            client.writes += 1
+            return real_pipeline(*args, **kwargs)
+
+        client.eval, client.pipeline = counting_eval, counting_pipeline
+        return client
+
+
+class TestEpoch:
+    def test_first_start_takes_epoch_1_and_writes_the_record(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, pod_uid="pod-1").start()
+        record = sidecar.record()
+        assert record.epoch == 1
+        assert (record.claimant, record.pod_uid) == ("ns/release/ufm", "pod-1")
+        assert record.started_at
+        assert record.state_mirror_version == WRITTEN_BY
+        assert sidecar.state.publisher_epoch == 1
+        assert "state_mirror_publisher_epoch 1" in render_metrics(sidecar.state)
+
+    def test_each_start_raises_the_epoch_and_keeps_files_and_revision(self, any_store, tree):
+        first = Sidecar(tree, any_store).start()
+        files = first.manifest().files
+        second = Sidecar(tree, any_store, pod_uid="pod-2")
+        second.publisher.start()
+
+        manifest = second.manifest()
+        assert second.publisher.epoch == 2
+        assert manifest.epoch == 2
+        assert manifest.revision == 1
+        assert manifest.files == files
+
+    def test_start_writes_an_empty_manifest_for_a_new_export(self, any_store, tmp_path):
+        sidecar = Sidecar(tmp_path, any_store)
+        sidecar.publisher.start()
+        manifest = sidecar.manifest()
+        assert (manifest.epoch, manifest.revision, manifest.files) == (1, 0, {})
+
+    def test_two_publishers_starting_together_get_different_epochs(self, any_store, tree):
+        first = Sidecar(tree, any_store, pod_uid="pod-1")
+        second = Sidecar(tree, any_store, pod_uid="pod-2")
+        real = any_store.put_if_unchanged
+        raced = []
+
+        def racing(key, expected, body, meta, **kwargs):
+            # The second publisher takes its epoch between the first one's read
+            # of the record and its conditional write.
+            if key == RECORD_KEY and not raced:
+                raced.append(True)
+                second.publisher.start()
+            return real(key, expected, body, meta, **kwargs)
+
+        any_store.put_if_unchanged = racing
+        first.publisher.start()
+        assert second.publisher.epoch == 1
+        assert first.publisher.epoch == 2
+        assert first.record().pod_uid == "pod-1"
+
+    def test_epoch_stays_above_the_manifests_when_the_record_is_lost(self, any_store, tree):
+        first = Sidecar(tree, any_store).start()
+        Sidecar(tree, any_store).publisher.start()  # epoch 2
+        any_store.delete(RECORD_KEY)
+        third = Sidecar(tree, any_store)
+        third.publisher.start()
+        assert third.publisher.epoch == 3
+        assert first.manifest().epoch == 3
+
+    def test_heartbeat_is_rewritten_by_a_full_scan(self, any_store, tree, monkeypatch):
+        sidecar = Sidecar(tree, any_store).start()
+        monkeypatch.setattr(wire, "utcnow_iso", lambda: "2030-01-01T00:00:00Z")
+        assert sidecar.mirror.full_scan().succeeded
+        record = sidecar.record()
+        assert record.heartbeat_at == "2030-01-01T00:00:00Z"
+        assert record.started_at != record.heartbeat_at
+        assert record.epoch == 1
+
+    def test_backend_failure_at_start_is_retried(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store)
+        real = any_store.put_if_unchanged
+
+        def down(*args, **kwargs):
+            raise wire.WireError("backend down", reason="timeout")
+
+        any_store.put_if_unchanged = down
+        assert sidecar.mirror._start_publisher() is False
+        assert not sidecar.publisher.started
+        any_store.put_if_unchanged = real
+        assert sidecar.mirror._start_publisher() is True
+        assert sidecar.publisher.epoch == 1
+
+
+class TestStalePublisher:
+    def test_first_publisher_is_fenced_by_a_second_one(self, any_store, tree, tmp_path):
+        old = Sidecar(tree, any_store, pod_uid="pod-old").start()
+        assert old.ready() == 200
+
+        new = Sidecar(tree, any_store, pod_uid="pod-new").start()
+        assert new.publisher.epoch == 2
+
+        # The old publisher's next publish: the body may still be written, the
+        # manifest write is refused, and it finds the higher epoch.
+        (tree / "a.conf").write_bytes(b"stale")
+        old.mirror._mark_dirty(old.classifier.entries[0])
+        old.mirror.drain_once(now=0.0)
+
+        assert old.publisher.fenced is True
+        assert old.ready() == 503
+        assert handle_request("/healthz", old.state)[0] == 200
+        metrics = render_metrics(old.state)
+        assert "state_mirror_publisher_fenced 1" in metrics
+        assert "state_mirror_ready 0" in metrics
+        manifest = new.manifest()
+        assert manifest.epoch == 2
+        assert manifest.files["a.conf"].hash == wire.content_hash(b"one")
+
+    def test_fenced_publisher_stops_every_backend_write(self, any_store, tree):
+        old = Sidecar(tree, any_store, pod_uid="pod-old").start()
+        Sidecar(tree, any_store, pod_uid="pod-new").start()
+        (tree / "a.conf").write_bytes(b"stale")
+        old.mirror._mark_dirty(old.classifier.entries[0])
+        old.mirror.drain_once(now=0.0)
+        assert old.publisher.fenced
+
+        snapshot = _dump(any_store)
+        (tree / "a.conf").write_bytes(b"more")
+        (tree / "tree" / "new").write_bytes(b"n")
+        old.mirror._mark_dirty(old.classifier.entries[0])
+        old.delete("tree/x")
+        assert old.mirror.drain_once(now=1.0) == 0
+        assert old.mirror.full_scan().writes == 0
+        assert old.mirror.poll_sqlite(now=2.0) == 0
+        assert _dump(any_store) == snapshot
+        # It does not try to take the epoch back.
+        assert old.record().pod_uid == "pod-new"
+        assert old.ready() == 503
+
+    def test_new_publisher_repairs_a_body_the_stale_one_overwrote(self, any_store, tree):
+        old = Sidecar(tree, any_store, pod_uid="pod-old").start()
+        new = Sidecar(tree, any_store, pod_uid="pod-new").start()
+        # Bodies are written without a condition, so the stale publisher gets one
+        # old body in before its manifest write is refused.
+        key = PREFIX + "conf:a.conf"
+        stale_body = b"written by the stale pod"
+        any_store.put(key, stale_body, wire.build_meta(stale_body, "blob", UFM_VERSION, "old"))
+        assert new.manifest().files["a.conf"].hash != wire.content_hash(stale_body)
+
+        assert new.mirror.full_scan().succeeded
+        assert any_store.get(key)[0] == b"one"
+        assert old.publisher.epoch == 1
+
+    def test_idle_stale_publisher_is_fenced_by_its_heartbeat(self, any_store, tree):
+        old = Sidecar(tree, any_store, pod_uid="pod-old").start()
+        Sidecar(tree, any_store, pod_uid="pod-new").start()
+        # Nothing changed locally, so no manifest write would reveal the takeover.
+        old.mirror.full_scan()
+        assert old.publisher.fenced is True
+        assert old.ready() == 503
+
+    def test_refused_write_with_the_current_epoch_is_retried(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        # The stored manifest is not the one the publisher last saw, while it
+        # still holds the newest epoch.
+        body, meta = any_store.get(MANIFEST_KEY)
+        other = Manifest.from_body(body, MANIFEST_KEY)
+        other.revision = 5
+        again = wire.build_meta(other.to_body(), "export_manifest", UFM_VERSION, "t", identity=UFM)
+        any_store.put(MANIFEST_KEY, other.to_body(), again)
+
+        (tree / "a.conf").write_bytes(b"two")
+        sidecar.mirror._mark_dirty(sidecar.classifier.entries[0])
+        sidecar.mirror.drain_once(now=0.0)
+        assert sidecar.publisher.fenced is False
+        assert sidecar.manifest().revision == 5
+
+        sidecar.mirror.drain_once(now=1.0)
+        manifest = sidecar.manifest()
+        assert manifest.revision == 6
+        assert manifest.files["a.conf"].hash == wire.content_hash(b"two")
+        assert sidecar.ready() == 200
+
+
+def _dump(store):
+    if isinstance(store, RedisStore):
+        return dict(store._client.store)
+    return {name: dict(obj) for name, obj in store._api.objs.items()}
+
+
+class TestRedisEvent:
+    def test_manifest_write_announces_the_revision_on_the_owners_channel(self, fake_redis, tree):
+        sidecar = Sidecar(tree, RedisStore(fake_redis)).start()
+        channel = keys.events_channel("fabric-a", "ufm")
+        assert fake_redis.published == [
+            (channel, b'{"epoch":1,"export":"conf","revision":1}'),
+        ]
+        (tree / "a.conf").write_bytes(b"two")
+        sidecar.mirror.full_scan()
+        assert fake_redis.published[-1] == (channel, b'{"epoch":1,"export":"conf","revision":2}')
+
+    def test_refused_write_announces_nothing(self, fake_redis, tree):
+        old = Sidecar(tree, RedisStore(fake_redis)).start()
+        Sidecar(tree, RedisStore(fake_redis)).start()
+        announced = list(fake_redis.published)
+        (tree / "a.conf").write_bytes(b"stale")
+        old.mirror._mark_dirty(old.classifier.entries[0])
+        old.mirror.drain_once(now=0.0)
+        assert old.publisher.fenced
+        assert fake_redis.published == announced
+
+
+class TestDeletesAndRenames:
+    def test_observed_delete_leaves_the_next_manifest(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, grace=30.0).start()
+        sidecar.delete("tree/x")
+        sidecar.mirror.drain_once(now=0.0)
+
+        manifest = sidecar.manifest()
+        assert manifest.revision == 2
+        assert sorted(manifest.files) == ["a.conf", "tree/sub/y"]
+
+    def test_body_is_deleted_only_after_the_grace_period(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, grace=30.0).start()
+        key = PREFIX + "conf:tree/x"
+        sidecar.delete("tree/x")
+        sidecar.mirror.drain_once(now=0.0)
+        assert any_store.get(key) is not None
+
+        sidecar.clock.now += 29.0
+        sidecar.mirror.drain_once(now=1.0)
+        assert any_store.get(key) is not None
+
+        sidecar.clock.now += 2.0
+        sidecar.mirror.drain_once(now=2.0)
+        assert any_store.get(key) is None
+        assert any_store.get_meta(key) is None
+
+    def test_body_is_not_deleted_before_the_manifest_is_written(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, grace=0.0).start()
+        real = any_store.put_if_unchanged
+
+        def down(key, *args, **kwargs):
+            if key == MANIFEST_KEY:
+                raise wire.WireError("backend down", reason="timeout")
+            return real(key, *args, **kwargs)
+
+        any_store.put_if_unchanged = down
+        sidecar.delete("tree/x")
+        sidecar.mirror.drain_once(now=0.0)
+        assert any_store.get(PREFIX + "conf:tree/x") is not None
+        assert "tree/x" in sidecar.manifest().files
+
+        any_store.put_if_unchanged = real
+        sidecar.mirror.drain_once(now=1.0)
+        assert "tree/x" not in sidecar.manifest().files
+        assert any_store.get(PREFIX + "conf:tree/x") is None
+
+    def test_rename_is_one_manifest_revision(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        os.rename(tree / "tree" / "x", tree / "tree" / "renamed")
+        # The watcher reports a move as a change of the new path and a delete of
+        # the old one.
+        entry = sidecar.classifier.entries[1]
+        sidecar.mirror._mark_dirty(entry)
+        sidecar.mirror._mark_delete(entry, str(tree / "tree" / "x"))
+        sidecar.mirror.drain_once(now=0.0)
+
+        manifest = sidecar.manifest()
+        assert manifest.revision == 2
+        assert "tree/x" not in manifest.files
+        assert manifest.files["tree/renamed"].hash == wire.content_hash(b"xx")
+        assert manifest.files["tree/renamed"].revision == 2
+
+    def test_file_missing_without_an_observed_delete_stays_and_is_drift(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        (tree / "tree" / "x").unlink()  # the watcher saw nothing
+        assert sidecar.mirror.full_scan().succeeded
+
+        manifest = sidecar.manifest()
+        assert "tree/x" in manifest.files
+        assert manifest.revision == 1
+        assert any_store.get(PREFIX + "conf:tree/x") is not None
+        assert sidecar.state.unexpected_deletes_total == 1
+
+    def test_body_waiting_for_deletion_is_not_reported_as_drift(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, grace=30.0).start()
+        sidecar.delete("tree/x")
+        sidecar.mirror.drain_once(now=0.0)
+        assert sidecar.mirror.full_scan().succeeded
+        assert sidecar.state.unexpected_deletes_total == 0
+
+    def test_file_that_comes_back_is_listed_again_and_keeps_its_body(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, grace=30.0).start()
+        sidecar.delete("tree/x")
+        sidecar.mirror.drain_once(now=0.0)
+        (tree / "tree" / "x").write_bytes(b"xx")
+        sidecar.mirror.full_scan()
+        sidecar.clock.now += 60.0
+        sidecar.mirror.full_scan()
+
+        manifest = sidecar.manifest()
+        assert manifest.files["tree/x"].revision == 3
+        assert any_store.get(PREFIX + "conf:tree/x")[0] == b"xx"
+
+    def test_removed_directory_takes_all_its_files_out_in_one_revision(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        (tree / "tree" / "sub" / "y").unlink()
+        (tree / "tree" / "sub").rmdir()
+        sidecar.mirror._mark_delete(sidecar.classifier.entries[1], str(tree / "tree" / "sub"))
+        sidecar.mirror.drain_once(now=0.0)
+        manifest = sidecar.manifest()
+        assert sorted(manifest.files) == ["a.conf", "tree/x"]
+        assert manifest.revision == 2
+
+    def test_delete_of_a_single_file_member(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        sidecar.delete("a.conf")
+        sidecar.mirror.drain_once(now=0.0)
+        assert "a.conf" not in sidecar.manifest().files
+        assert any_store.get(PREFIX + "conf:a.conf") is None
+
+
+class TestRestoreFollowsTheManifest:
+    def test_restore_brings_back_what_the_manifest_lists(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        for rel in ("a.conf", "tree/x", "tree/sub/y"):
+            (tree / rel).unlink()
+        assert restore.run(sidecar.classifier, any_store, UFM_VERSION) == 0
+        assert (tree / "a.conf").read_bytes() == b"one"
+        assert (tree / "tree" / "sub" / "y").read_bytes() == b"yyy"
+
+    def test_deleted_file_does_not_come_back_during_the_grace_period(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, grace=3600.0).start()
+        sidecar.delete("tree/x")
+        sidecar.delete("a.conf")
+        sidecar.mirror.drain_once(now=0.0)
+        assert any_store.get(PREFIX + "conf:tree/x") is not None  # body still stored
+
+        assert restore.run(sidecar.classifier, any_store, UFM_VERSION) == 0
+        assert not (tree / "tree" / "x").exists()
+        assert not (tree / "a.conf").exists()
+        assert (tree / "tree" / "sub" / "y").exists()
+
+    def test_next_run_deletes_the_bodies_an_earlier_run_left(self, any_store, tree):
+        first = Sidecar(tree, any_store, grace=3600.0).start()
+        first.delete("tree/x")
+        first.mirror.drain_once(now=0.0)
+        key = PREFIX + "conf:tree/x"
+        assert any_store.get(key) is not None
+
+        # The pod is replaced before the grace period is over.
+        second = Sidecar(tree, any_store, pod_uid="pod-2", grace=0.0)
+        assert second.mirror.startup_once()
+        second.mirror.drain_once(now=0.0)
+        assert any_store.get(key) is None
+        assert sorted(second.manifest().files) == ["a.conf", "tree/sub/y"]
+
+    def test_corrupt_manifest_fails_restore_closed(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        body = b"not json"
+        meta = wire.build_meta(body, "export_manifest", UFM_VERSION, "t", identity=UFM)
+        any_store.put(MANIFEST_KEY, body, meta)
+        assert restore.run(sidecar.classifier, any_store, UFM_VERSION) == 1
+
+
+class TestReadManifest:
+    def test_absent(self, any_store):
+        assert read_manifest(any_store, UFM, "conf") is None
+
+    def test_manifest_of_another_owner_is_rejected(self, any_store, tree):
+        Sidecar(tree, any_store).start()
+        body, _meta = any_store.get(MANIFEST_KEY)
+        other = wire.Identity("fabric-a", "plugin:ndt")
+        key = keys.manifest_key("fabric-a", "plugin:ndt", "conf")
+        any_store.put(key, body, wire.build_meta(body, "export_manifest", "v", "t", identity=other))
+        with pytest.raises(PublisherError, match="manifest is for ufm/conf"):
+            read_manifest(any_store, other, "conf")
+
+    def test_newer_schema_is_rejected(self, any_store):
+        body = b'{"schema_version":2}'
+        meta = wire.build_meta(body, "export_manifest", "v", "t", identity=UFM)
+        any_store.put(MANIFEST_KEY, body, meta)
+        with pytest.raises(PublisherError, match="newer than supported"):
+            read_manifest(any_store, UFM, "conf")
+
+    @pytest.mark.parametrize(
+        "body",
+        [b"[]", b'{"schema_version":1}', b'{"schema_version":1,"files":{"a":{"hash":""}}}'],
+    )
+    def test_malformed_manifest_is_rejected(self, any_store, body):
+        meta = wire.build_meta(body, "export_manifest", "v", "t", identity=UFM)
+        any_store.put(MANIFEST_KEY, body, meta)
+        with pytest.raises(PublisherError):
+            read_manifest(any_store, UFM, "conf")
+
+
+class TestEntriesClassifierHasNoPublisher:
+    def test_mirror_without_a_publisher_writes_no_control_objects(self, fake_redis, tmp_path):
+        target = tmp_path / "a.json"
+        target.write_bytes(b"{}")
+        classifier = Classifier.from_dict(
+            {"entries": [{"path": str(target), "handler": "blob", "redis_key": "ufm:state:a"}]}
+        )
+        state = HealthState(allow_poll_only=True)
+        mirror = Mirror(classifier, RedisStore(fake_redis), UFM_VERSION, WRITTEN_BY, state=state)
+        assert mirror.full_scan().succeeded
+        assert sorted(fake_redis.store) == ["ufm:state:a", "ufm:state:a:meta"]
+        assert state.publisher_epoch == 0
+        assert state.export_revisions == {}
