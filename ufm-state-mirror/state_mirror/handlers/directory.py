@@ -79,7 +79,7 @@ class DirectoryHandler(BaseHandler):
         already have been written before the entry fails closed.
         """
         count = 0
-        children = list(self._iter_redis_relpaths())
+        children = [rel for rel in self._iter_redis_relpaths() if self.is_listed(rel)]
         for relpath in children:
             self._validate_relpath(relpath)
         os.makedirs(self.entry.path, exist_ok=True)
