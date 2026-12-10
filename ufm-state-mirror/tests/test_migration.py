@@ -1,0 +1,454 @@
+#
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# This software product is a proprietary product of Nvidia Corporation and its affiliates
+# (the "Company") and all right, title, and interest in and to the software
+# product, including all associated intellectual property rights, are and
+# shall remain exclusively with the Company.
+#
+# This software product is governed by the End User License Agreement
+# provided with the software product.
+#
+
+"""Moving an install from an ``entries`` classifier to a version 2 classifier.
+
+The old release stored every file under the key its classifier named. The new
+classifier names that key as ``legacyKey``; restore reads it until the export
+was published completely under its own keys. The old keys are never written or
+deleted, so a rolled-back release still finds its state.
+
+Every test that takes ``any_store`` runs against the Redis store (with the fake
+Redis) and against the ConfigMap store (with the fake API).
+"""
+
+import hashlib
+import shutil
+
+import pytest
+
+from state_mirror import restore, upgrade, wire
+from state_mirror.classifier import Classifier, ClassifierError
+from state_mirror.handlers import make_handler
+from state_mirror.health import HealthState, render_metrics
+from state_mirror.mirror import Mirror
+from state_mirror.publisher import Manifest, Publisher, read_manifest
+
+OLD_VERSION = "6.9.0"
+NEW_VERSION = "7.0.1"
+WRITTEN_BY = "state-mirror:test"
+UFM = wire.Identity("fabric-a", "ufm")
+NEW = "ufm:fabric-a:owner:ufm:"
+OLD_KEYS = ("ufm:cfg:a.conf", "ufm:cfg:b.conf", "ufm:tree:x", "ufm:tree:sub/y")
+
+
+def old_doc(root):
+    return {
+        "entries": [
+            {"path": f"{root}/conf/a.conf", "handler": "blob", "redis_key": "ufm:cfg:a.conf"},
+            {"path": f"{root}/conf/b.conf", "handler": "blob", "redis_key": "ufm:cfg:b.conf"},
+            {
+                "path": f"{root}/tree",
+                "handler": "directory",
+                "redis_key_prefix": "ufm:tree:",
+                "recursive": True,
+            },
+        ]
+    }
+
+
+def new_doc(root, legacy=True):
+    def old(key):
+        return {"legacyKey": key} if legacy else {}
+
+    return {
+        "schemaVersion": 2,
+        "deploymentId": "fabric-a",
+        "owner": {"type": "ufm"},
+        "exports": [
+            {
+                "name": "conf",
+                "root": f"{root}/conf",
+                "sharedRoot": "/opt/ufm/files/conf",
+                "members": [
+                    {"path": "a.conf", "handler": "blob", **old("ufm:cfg:a.conf")},
+                    {"path": "b.conf", "handler": "blob", **old("ufm:cfg:b.conf")},
+                ],
+            },
+            {
+                "name": "tree",
+                "source": f"{root}/tree",
+                "sharedRoot": "/opt/ufm/files/tree",
+                "handler": "directory",
+                "recursive": True,
+                **old("ufm:tree:"),
+            },
+        ],
+    }
+
+
+def write_state(root, files):
+    for name, body in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+
+
+def checksums(root):
+    """Checksum of every file below ``root``, by relative path."""
+    return {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def lose_pod(root):
+    """The pod is gone and its emptyDir with it."""
+    for name in ("conf", "tree"):
+        shutil.rmtree(root / name, ignore_errors=True)
+
+
+def run_old_release(store, root):
+    """What the old sidecar left in the backend."""
+    for entry in Classifier.from_dict(old_doc(root)).entries:
+        assert make_handler(entry, store, OLD_VERSION, WRITTEN_BY).mirror().succeeded
+
+
+def old_objects(store):
+    return {key: store.get(key) for key in OLD_KEYS}
+
+
+class FailingStore:
+    """A store on which every write of the keys in ``broken`` fails."""
+
+    def __init__(self, store, broken):
+        self._store = store
+        self.broken = set(broken)
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    def put(self, key, body, meta, *args, **kwargs):
+        if key in self.broken:
+            raise ConnectionError(f"backend refused {key}")
+        return self._store.put(key, body, meta, *args, **kwargs)
+
+
+class Pod:
+    """One start of the new release: restore, then the sidecar."""
+
+    def __init__(self, store, root, doc=None):
+        self.store = store
+        self.classifier = Classifier.from_dict(doc or new_doc(root))
+        self.state = HealthState(allow_poll_only=True)
+        self.publisher = None
+        self.mirror = None
+
+    def restore(self):
+        assert restore.run(self.classifier, self.store, NEW_VERSION) == 0
+        return self
+
+    def start_sidecar(self):
+        self.publisher = Publisher(
+            self.classifier,
+            self.store,
+            ufm_version=NEW_VERSION,
+            written_by=WRITTEN_BY,
+            delete_grace_s=0.0,
+        )
+        self.mirror = Mirror(
+            self.classifier,
+            self.store,
+            NEW_VERSION,
+            WRITTEN_BY,
+            state=self.state,
+            publisher=self.publisher,
+        )
+        assert self.mirror._start_publisher()
+        return self
+
+    def scan(self):
+        return self.mirror.full_scan()
+
+    def run(self):
+        self.restore().start_sidecar()
+        result = self.scan()
+        assert result.succeeded, result.failures
+        return self
+
+    def manifest(self, export):
+        return read_manifest(self.store, UFM, export)
+
+    def pending(self):
+        for line in render_metrics(self.state).splitlines():
+            if line.startswith("state_mirror_legacy_migration_pending "):
+                return int(line.split()[1])
+        raise AssertionError("state_mirror_legacy_migration_pending is not in /metrics")
+
+
+STATE = {
+    "conf/a.conf": b"alpha",
+    "conf/b.conf": b"beta",
+    "tree/x": b"xx",
+    "tree/sub/y": b"yy",
+}
+
+
+@pytest.fixture
+def installed(any_store, tmp_path):
+    """An install of the old release with state in the backend and no pod."""
+    write_state(tmp_path, STATE)
+    run_old_release(any_store, tmp_path)
+    before = checksums(tmp_path)
+    lose_pod(tmp_path)
+    return any_store, tmp_path, before
+
+
+class TestCleanMigration:
+    def test_files_are_identical_after_the_upgrade(self, installed):
+        store, root, before = installed
+        Pod(store, root).run()
+        assert checksums(root) == before
+
+    def test_state_is_republished_under_the_new_keys(self, installed):
+        store, root, _before = installed
+        pod = Pod(store, root).run()
+        assert store.get(NEW + "conf:a.conf")[0] == b"alpha"
+        assert store.get(NEW + "conf:b.conf")[0] == b"beta"
+        assert store.get(NEW + "tree:x")[0] == b"xx"
+        assert store.get(NEW + "tree:sub/y")[0] == b"yy"
+        assert sorted(pod.manifest("conf").files) == ["a.conf", "b.conf"]
+        assert sorted(pod.manifest("tree").files) == ["sub/y", "x"]
+
+    def test_republished_bodies_carry_the_owner(self, installed):
+        store, root, _before = installed
+        Pod(store, root).run()
+        old_meta = store.get("ufm:cfg:a.conf")[1]
+        new_meta = store.get(NEW + "conf:a.conf")[1]
+        assert (old_meta.deployment_id, old_meta.owner) == (None, None)
+        assert (new_meta.deployment_id, new_meta.owner) == ("fabric-a", "ufm")
+        assert new_meta.ufm_version == NEW_VERSION
+
+    def test_old_keys_are_kept_untouched(self, installed):
+        store, root, _before = installed
+        kept = old_objects(store)
+        pod = Pod(store, root).run()
+        pod.scan()
+        assert old_objects(store) == kept
+
+    def test_exports_are_marked_migrated_after_the_first_complete_scan(self, installed):
+        store, root, _before = installed
+        pod = Pod(store, root).restore().start_sidecar()
+        assert pod.manifest("conf").legacy_migrated is False
+        assert pod.scan().succeeded
+        assert pod.manifest("conf").legacy_migrated is True
+        assert pod.manifest("tree").legacy_migrated is True
+        assert pod.pending() == 0
+
+    def test_second_start_ends_in_the_same_state(self, installed):
+        store, root, before = installed
+        Pod(store, root).run()
+        lose_pod(root)
+        Pod(store, root).run()
+        assert checksums(root) == before
+
+
+class TestInterruptedMigration:
+    def test_stopped_after_restore_and_run_again(self, installed):
+        store, root, before = installed
+        Pod(store, root).restore()
+        lose_pod(root)
+        Pod(store, root).run()
+        assert checksums(root) == before
+
+    def test_stopped_after_the_epoch_was_taken_and_run_again(self, installed):
+        """The first start writes empty manifests before any body."""
+        store, root, before = installed
+        pod = Pod(store, root).restore().start_sidecar()
+        assert pod.manifest("conf").files == {}
+        lose_pod(root)
+        Pod(store, root).run()
+        assert checksums(root) == before
+
+    def test_a_scan_with_a_failed_write_does_not_end_the_migration(self, installed):
+        store, root, _before = installed
+        broken = FailingStore(store, {NEW + "conf:b.conf", NEW + "tree:sub/y"})
+        pod = Pod(broken, root).restore().start_sidecar()
+        assert not pod.scan().succeeded
+        assert pod.manifest("conf").legacy_migrated is False
+        assert pod.manifest("tree").legacy_migrated is False
+        assert pod.pending() == 2
+
+    def test_stopped_halfway_through_the_republish_and_run_again(self, installed):
+        store, root, before = installed
+        broken = FailingStore(store, {NEW + "conf:b.conf", NEW + "tree:sub/y"})
+        Pod(broken, root).restore().start_sidecar().scan()
+        assert store.get(NEW + "conf:a.conf") is not None
+        assert store.get(NEW + "conf:b.conf") is None
+        lose_pod(root)
+
+        pod = Pod(store, root).run()
+        assert checksums(root) == before
+        assert pod.manifest("conf").legacy_migrated is True
+        assert sorted(pod.manifest("tree").files) == ["sub/y", "x"]
+
+    def test_a_change_made_before_the_stop_is_not_lost(self, installed):
+        """A body already written under the new key is newer than the old one."""
+        store, root, _before = installed
+        broken = FailingStore(store, {NEW + "conf:b.conf", NEW + "tree:sub/y"})
+        pod = Pod(broken, root).restore().start_sidecar()
+        pod.scan()
+        write_state(root, {"conf/a.conf": b"alpha-2", "tree/x": b"xx-2"})
+        pod.scan()
+        lose_pod(root)
+
+        Pod(store, root).run()
+        assert (root / "conf" / "a.conf").read_bytes() == b"alpha-2"
+        assert (root / "conf" / "b.conf").read_bytes() == b"beta"
+        assert (root / "tree" / "x").read_bytes() == b"xx-2"
+        assert (root / "tree" / "sub" / "y").read_bytes() == b"yy"
+
+    def test_migration_completes_when_the_backend_recovers(self, installed):
+        store, root, _before = installed
+        broken = FailingStore(store, {NEW + "conf:b.conf"})
+        pod = Pod(broken, root).restore().start_sidecar()
+        pod.scan()
+        broken.broken.clear()
+        assert pod.scan().succeeded
+        assert pod.manifest("conf").legacy_migrated is True
+        assert pod.pending() == 0
+
+
+class TestAlreadyMigrated:
+    def test_restore_reads_the_new_keys_only(self, installed):
+        store, root, _before = installed
+        pod = Pod(store, root).run()
+        write_state(root, {"conf/a.conf": b"alpha-2"})
+        assert pod.scan().succeeded
+        lose_pod(root)
+
+        Pod(store, root).restore()
+        assert (root / "conf" / "a.conf").read_bytes() == b"alpha-2"
+        assert store.get("ufm:cfg:a.conf")[0] == b"alpha"
+
+    def test_a_deleted_file_does_not_come_back_from_its_old_key(self, installed):
+        store, root, _before = installed
+        pod = Pod(store, root).run()
+        (root / "conf" / "b.conf").unlink()
+        pod.mirror._apply_delete(str(root / "conf" / "b.conf"), str(root / "conf" / "b.conf"))
+        (root / "tree" / "x").unlink()
+        pod.mirror._apply_delete(str(root / "tree"), str(root / "tree" / "x"))
+        assert pod.scan().succeeded
+        assert sorted(pod.manifest("conf").files) == ["a.conf"]
+        lose_pod(root)
+
+        Pod(store, root).restore()
+        assert sorted(checksums(root)) == ["conf/a.conf", "tree/sub/y"]
+        assert store.get("ufm:cfg:b.conf") is not None
+
+    def test_the_mark_survives_a_restart(self, installed):
+        store, root, _before = installed
+        Pod(store, root).run()
+        lose_pod(root)
+        pod = Pod(store, root).restore().start_sidecar()
+        assert pod.manifest("conf").legacy_migrated is True
+        assert pod.publisher.migration_pending() == []
+
+    def test_the_mark_survives_a_classifier_without_legacy_keys(self, installed):
+        """A later release drops ``legacyKey``; nothing is read from the old keys."""
+        store, root, before = installed
+        Pod(store, root).run()
+        lose_pod(root)
+        pod = Pod(store, root, new_doc(root, legacy=False)).run()
+        assert checksums(root) == before
+        assert pod.manifest("conf").legacy_migrated is True
+
+
+class TestRollback:
+    def test_the_old_release_restores_the_state_it_left(self, installed):
+        store, root, before = installed
+        pod = Pod(store, root).run()
+        write_state(root, {"conf/a.conf": b"written by the new release"})
+        pod.scan()
+        lose_pod(root)
+
+        assert restore.run(Classifier.from_dict(old_doc(root)), store, OLD_VERSION) == 0
+        assert checksums(root) == before
+
+
+class TestNothingToMigrate:
+    def test_new_install_with_legacy_keys_in_the_classifier(self, any_store, tmp_path):
+        pod = Pod(any_store, tmp_path).restore()
+        assert checksums(tmp_path) == {}
+        pod.start_sidecar()
+        write_state(tmp_path, STATE)
+        assert pod.scan().succeeded
+        assert pod.manifest("conf").legacy_migrated is True
+        assert any_store.get("ufm:cfg:a.conf") is None
+        expected = checksums(tmp_path)
+        lose_pod(tmp_path)
+        Pod(any_store, tmp_path).restore()
+        assert checksums(tmp_path) == expected
+
+    def test_classifier_without_legacy_keys_ignores_old_objects(self, installed):
+        store, root, _before = installed
+        pod = Pod(store, root, new_doc(root, legacy=False)).run()
+        assert checksums(root) == {}
+        assert pod.manifest("conf").legacy_migrated is False
+        assert pod.pending() == 0
+
+    def test_manifest_without_the_mark_reads_as_not_migrated(self):
+        body = Manifest("fabric-a", "ufm", "conf", 1, 1, NEW + "conf:", WRITTEN_BY).to_body()
+        assert b"legacy_migrated" not in body
+        assert Manifest.from_body(body, "key").legacy_migrated is False
+
+
+class TestClassifier:
+    def _load(self, tmp_path, member):
+        doc = new_doc(tmp_path, legacy=False)
+        doc["exports"][0]["members"][0].update(member)
+        return Classifier.from_dict(doc)
+
+    def test_legacy_key_reaches_the_entry(self, tmp_path):
+        entries = {e.export_path: e for e in Classifier.from_dict(new_doc(tmp_path)).entries}
+        assert entries["a.conf"].legacy_key == "ufm:cfg:a.conf"
+        assert entries["."].legacy_key == "ufm:tree:"
+
+    @pytest.mark.parametrize("value", ["", 7, ["ufm:cfg:a.conf"]])
+    def test_legacy_key_must_be_a_string(self, tmp_path, value):
+        with pytest.raises(ClassifierError, match="legacyKey"):
+            self._load(tmp_path, {"legacyKey": value})
+
+    def test_legacy_key_cannot_be_a_state_sharing_key(self, tmp_path):
+        with pytest.raises(ClassifierError, match="state-sharing key"):
+            self._load(tmp_path, {"legacyKey": "ufm:fabric-b:owner:ufm:conf:a.conf"})
+
+    def test_two_members_cannot_share_a_legacy_key(self, tmp_path):
+        doc = new_doc(tmp_path)
+        doc["exports"][0]["members"][1]["legacyKey"] = "ufm:cfg:a.conf"
+        with pytest.raises(ClassifierError, match="legacyKey 'ufm:cfg:a.conf'"):
+            Classifier.from_dict(doc)
+
+    def test_a_legacy_key_cannot_lie_under_a_legacy_directory_prefix(self, tmp_path):
+        doc = new_doc(tmp_path)
+        doc["exports"][0]["members"][1]["legacyKey"] = "ufm:tree:x"
+        with pytest.raises(ClassifierError, match="collides"):
+            Classifier.from_dict(doc)
+
+
+class TestUpgradeTransaction:
+    def test_source_version_is_read_from_the_old_keys(self, installed):
+        store, root, _before = installed
+        classifier = Classifier.from_dict(new_doc(root))
+        assert upgrade.resolve_legacy_source_version(store, classifier) == OLD_VERSION
+
+    def test_source_version_after_the_migration(self, installed):
+        store, root, _before = installed
+        pod = Pod(store, root).run()
+        assert upgrade.resolve_legacy_source_version(store, pod.classifier) == NEW_VERSION
+
+    def test_legacy_key_cannot_overlap_the_upgrade_manifest(self, tmp_path):
+        doc = new_doc(tmp_path)
+        doc["exports"][1]["legacyKey"] = "state-mirror:"
+        with pytest.raises(upgrade.UpgradeError, match="upgrade manifest"):
+            upgrade.validate_path_ownership(Classifier.from_dict(doc))

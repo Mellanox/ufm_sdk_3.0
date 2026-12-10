@@ -12,8 +12,11 @@ exports:
   - name: opensm
     root: /opt/ufm/files/conf/opensm
     members:
-      - {path: opensm.conf, handler: blob}
-      - {path: partitions.conf, handler: blob}
+      # legacyKey: the key this file had under an 'entries' classifier. An
+      # install upgraded from one is restored from it until the export was
+      # published once under the new keys. The old key is kept for a rollback.
+      - {path: opensm.conf, handler: blob, legacyKey: "ufm:opensm:opensm.conf"}
+      - {path: partitions.conf, handler: blob, legacyKey: "ufm:opensm:partitions.conf"}
       - {path: guid2lid, handler: atomic_blob}
   - name: sqlite
     root: /opt/ufm/files/sqlite

@@ -362,6 +362,7 @@ class Mirror:
             aggregate = aggregate.plus(result)
         flushed = self.flush_pending_deletes()
         aggregate = aggregate.plus(flushed)
+        self._complete_migration(aggregate)
         aggregate = aggregate.plus(self._publish_manifests(heartbeat=True))
         aggregate = aggregate.plus(self._scan_unexpected_deletes())
         if aggregate.backend_failures:
@@ -379,6 +380,24 @@ class Mirror:
         if aggregate.writes:
             self.state.add_mirror_ops(aggregate.writes)
         return aggregate
+
+    def _complete_migration(self, scan: MirrorResult) -> None:
+        """After a scan that wrote every body, stop restoring from the old keys.
+
+        An export whose members name a ``legacyKey`` is restored from those keys
+        until its manifest says it was published completely under its own. A
+        scan with a failure may have left a body unwritten, so it does not count.
+        """
+        if self._publisher is None:
+            return
+        if scan.succeeded:
+            for name in self._publisher.complete_migration():
+                log.info(
+                    "export %s is published under its own keys; restore no longer reads "
+                    "its old keys (they are kept in the backend)",
+                    name,
+                )
+        self.state.set_legacy_migration_pending(len(self._publisher.migration_pending()))
 
     def _scan_unexpected_deletes(self) -> MirrorResult:
         """Count keys present in the backend whose local file vanished (HLD 5.3.7).
