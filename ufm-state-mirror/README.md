@@ -104,6 +104,11 @@ The same image runs in two roles inside the UFM pod:
   RBAC (`forbidden`) on ConfigMap, or an OOM that a Sentinel failover would
   **not** fix (HLD 8.6.2).
 
+State sharing (classifier `schemaVersion: 2`) adds:
+
+- `state_mirror_publisher_epoch`, `state_mirror_publisher_fenced`,
+  `state_mirror_export_revision{export="..."}` — the publisher of an owner.
+
 The Helm chart ships an optional `ServiceMonitor` + `PrometheusRule`
 (`stateMirror.metrics.*`) that alert on these.
 
@@ -131,6 +136,8 @@ still running, but newer snapshots are not durable.
 | `STATE_MIRROR_METRICS_PORT` | `9180` | HTTP port. |
 | `STATE_MIRROR_MAX_QUEUE` | `100000` | Max observed-delete queue; drop-oldest on overflow (dropped deletes fall back to backend-wins, D2/HLD 8.2). |
 | `STATE_MIRROR_ALLOW_POLL_ONLY` | `false` | Internal unsupported escape hatch: permit readiness without watchdog after a clean reconcile; emits warnings and metrics. |
+| `STATE_MIRROR_DELETE_GRACE_SECONDS` | `10` | Time between a file leaving its export manifest and the delete of its stored body. |
+| `POD_UID` | `$HOSTNAME` | Written to the publisher record, to tell which pod holds the epoch. |
 | `STATE_MIRROR_BACKEND` | `configmap` | Install-wide storage backend: `configmap` (default, etcd-backed) or `redis` (BYO). Invalid values fail closed at startup. |
 | `STATE_MIRROR_LOG_LEVEL` | `INFO` | Log level. |
 | `STATE_MIRROR_LOG_TO_FILE` | `false` | Also log to `/opt/ufm/files/log/state_mirror.log` when explicitly enabled. |
