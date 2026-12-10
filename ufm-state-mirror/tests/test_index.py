@@ -1,0 +1,666 @@
+#
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# This software product is a proprietary product of Nvidia Corporation and its affiliates
+# (the "Company") and all right, title, and interest in and to the software
+# product, including all associated intellectual property rights, are and
+# shall remain exclusively with the Company.
+#
+# This software product is governed by the End User License Agreement
+# provided with the software product.
+#
+
+"""Ownership claims in the deployment index, on both backends.
+
+Every test that takes ``any_store`` runs against the Redis store (with the fake
+Redis) and against the ConfigMap store (with the fake API).
+"""
+
+import json
+
+import pytest
+import yaml
+
+from state_mirror import index as index_mod
+from state_mirror import keys, wire
+from state_mirror.classifier import Classifier
+from state_mirror.health import HealthState, handle_request, render_metrics
+from state_mirror.index import (
+    STATE_CLAIMED,
+    STATE_REJECTED,
+    Claims,
+    IndexUnusable,
+    default_claimant,
+    read_index,
+)
+from state_mirror.mirror import Mirror
+from state_mirror.publisher import Publisher, read_manifest
+from state_mirror.reload import ClassifierFile
+
+UFM_VERSION = "7.0.1"
+WRITTEN_BY = "state-mirror:test"
+DEPLOYMENT = "fabric-a"
+INDEX_KEY = keys.index_key(DEPLOYMENT)
+SHARED = "/opt/ufm/files/conf/shared"
+
+UFM = {"type": "ufm"}
+PDR = {"type": "plugin", "name": "pdr"}
+TFS = {"type": "plugin", "name": "tfs"}
+
+BLOB = {"path": "a.conf", "handler": "blob"}
+TREE = {"path": "tree", "handler": "directory", "recursive": True}
+
+
+def _label(owner):
+    return "ufm" if owner["type"] == "ufm" else f"plugin:{owner['name']}"
+
+
+def _export(root, name, shared_root, members=(BLOB,)):
+    return {
+        "name": name,
+        "root": str(root / name),
+        "sharedRoot": shared_root,
+        "members": list(members),
+    }
+
+
+def _doc(owner, exports=(), imports=None, view_roots=None):
+    doc = {
+        "schemaVersion": 2,
+        "deploymentId": DEPLOYMENT,
+        "owner": owner,
+        "exports": list(exports),
+    }
+    if imports:
+        doc["imports"] = imports
+        doc["viewRoots"] = view_roots or ["/opt/ufm/shared"]
+    return doc
+
+
+def _import(name, owner, export, required=False):
+    return {
+        "name": name,
+        "owner": owner,
+        "export": export,
+        "destination": f"/opt/ufm/shared/{name}",
+        "required": required,
+    }
+
+
+class Sidecar:
+    """One pod: classifier file, claims, publisher and mirror, as ``main`` builds them."""
+
+    def __init__(self, root, store, doc, claimant):
+        self.root = root
+        self.store = store
+        self.owner = _label(doc["owner"])
+        self.path = root / f"classifier-{claimant.replace('/', '_')}.yaml"
+        self.path.write_text(yaml.safe_dump(doc))
+        self.state = HealthState(allow_poll_only=True)
+        self.file, classifier = ClassifierFile.load(str(self.path))
+        self.claims = Claims.for_classifier(
+            classifier, store, ufm_version=UFM_VERSION, written_by=WRITTEN_BY, claimant=claimant
+        )
+        self.publisher = None
+        if classifier.exports:
+            self.publisher = Publisher(
+                classifier,
+                store,
+                ufm_version=UFM_VERSION,
+                written_by=WRITTEN_BY,
+                claimant=claimant,
+                delete_grace_s=0.0,
+                on_fenced=lambda _epoch, _pod: self.state.mark_publisher_fenced(),
+                on_revision=self.state.set_export_revision,
+            )
+        self.mirror = Mirror(
+            classifier,
+            store,
+            UFM_VERSION,
+            WRITTEN_BY,
+            state=self.state,
+            publisher=self.publisher,
+            classifier_file=self.file,
+            reload_check_interval_s=0.0,
+            claims=self.claims,
+        )
+        self.mirror._arm = lambda _resolver, _handler: None
+
+    def start(self):
+        """One startup attempt; returns whether the sidecar became ready."""
+        return self.mirror.startup_once()
+
+    def reload(self, doc):
+        self.path.write_text(yaml.safe_dump(doc))
+        return self.mirror.check_classifier()
+
+    def files(self, export):
+        manifest = read_manifest(self.store, wire.Identity(DEPLOYMENT, self.owner), export)
+        return None if manifest is None else sorted(manifest.files)
+
+    def ready(self):
+        return handle_request("/ready", self.state)[0]
+
+    def metrics(self):
+        return render_metrics(self.state)
+
+
+def _index(store):
+    return read_index(store, DEPLOYMENT)[0]
+
+
+@pytest.fixture
+def tree(tmp_path):
+    for name in ("conf", "other", "pdr", "tfs"):
+        (tmp_path / name / "tree").mkdir(parents=True)
+        (tmp_path / name / "a.conf").write_bytes(name.encode())
+        (tmp_path / name / "tree" / "x").write_bytes(b"x")
+    return tmp_path
+
+
+def _ufm(tree, store, exports=None, claimant="ns/ufm/ufm"):
+    exports = exports or [_export(tree, "conf", SHARED)]
+    return Sidecar(tree, store, _doc(UFM, exports), claimant)
+
+
+def _plugin(tree, store, owner=PDR, exports=None, claimant=None, imports=None):
+    name = owner["name"]
+    exports = [_export(tree, name, SHARED)] if exports is None else exports
+    return Sidecar(tree, store, _doc(owner, exports, imports), claimant or f"ns/{name}/{name}")
+
+
+class TestOneOwner:
+    def test_claim_is_recorded_before_anything_is_published(self, any_store, tree):
+        sidecar = _ufm(tree, any_store, [_export(tree, "conf", SHARED, [BLOB, TREE])])
+
+        assert sidecar.start()
+
+        index = _index(any_store)
+        assert index.deployment_id == DEPLOYMENT
+        assert index.revision == 1
+        record = index.exports["ufm/conf"]
+        assert (record.owner, record.export, record.claimant) == ("ufm", "conf", "ns/ufm/ufm")
+        assert record.state == STATE_CLAIMED
+        assert [(p.path, p.recursive) for p in record.shared_paths] == [
+            (f"{SHARED}/a.conf", False),
+            (f"{SHARED}/tree", True),
+        ]
+        assert record.manifest_key == keys.manifest_key(DEPLOYMENT, "ufm", "conf")
+        assert sidecar.files("conf") == ["a.conf", "tree/x"]
+        assert sidecar.ready() == 200
+
+    def test_index_body_is_canonical_json_without_an_owner(self, any_store, tree):
+        _ufm(tree, any_store).start()
+        body, meta = any_store.get(INDEX_KEY)
+        assert meta.handler == "state_mirror_index"
+        assert meta.identity is None
+        assert body == json.dumps(json.loads(body), sort_keys=True, separators=(",", ":")).encode()
+
+    def test_restart_keeps_the_claim_and_does_not_write_the_index(self, any_store, tree):
+        _ufm(tree, any_store).start()
+        before = any_store.get(INDEX_KEY)
+
+        assert _ufm(tree, any_store).start()
+
+        assert any_store.get(INDEX_KEY)[0] == before[0]
+
+    def test_entries_classifier_has_no_claims(self, any_store, tree):
+        classifier = Classifier.from_dict(
+            {
+                "entries": [
+                    {"path": str(tree / "conf" / "a.conf"), "handler": "blob", "redis_key": "k"}
+                ]
+            }
+        )
+        assert (
+            Claims.for_classifier(
+                classifier, any_store, ufm_version="v", written_by="w", claimant="c"
+            )
+            is None
+        )
+
+    def test_claimant_comes_from_the_environment(self, tree):
+        classifier = Classifier.from_dict(_doc(PDR, [_export(tree, "pdr", SHARED)]))
+        assert default_claimant(classifier, {"STATE_MIRROR_CLAIMANT": "ns/rel/pdr"}) == "ns/rel/pdr"
+        assert default_claimant(classifier, {}) == "unset/plugin:pdr"
+
+
+class TestRejectedSecondOwner:
+    def test_second_plugin_is_rejected_and_not_ready(self, any_store, tree, caplog):
+        first = _plugin(tree, any_store, PDR)
+        assert first.start()
+        second = _plugin(tree, any_store, TFS)
+
+        assert not second.start()
+
+        assert second.ready() == 503
+        assert second.files("tfs") is None
+        assert any_store.get("ufm:fabric-a:owner:plugin:tfs:tfs:a.conf") is None
+        record = _index(any_store).exports["plugin:tfs/tfs"]
+        assert record.state == STATE_REJECTED
+        assert record.rejected_by == {
+            "owner": "plugin:pdr",
+            "export": "pdr",
+            "claimant": "ns/pdr/pdr",
+            "path": f"{SHARED}/a.conf",
+        }
+        assert record.rejected_at
+        assert 'state_mirror_claim_conflict{export="tfs"} 1' in second.metrics()
+        assert "state_mirror_claim_rejections_total 1" in second.metrics()
+        assert "state_mirror_ready 0" in second.metrics()
+        assert f"shared path {SHARED}/a.conf is held by plugin:pdr/pdr" in caplog.text
+        assert "ns/pdr/pdr" in caplog.text
+        # The holder is not disturbed.
+        assert _index(any_store).exports["plugin:pdr/pdr"].state == STATE_CLAIMED
+        assert first.files("pdr") == ["a.conf"]
+
+    def test_retry_counts_and_logs_the_rejection_once(self, any_store, tree, caplog):
+        _plugin(tree, any_store, PDR).start()
+        second = _plugin(tree, any_store, TFS)
+        second.start()
+        caplog.clear()
+        revision = _index(any_store).revision
+
+        assert not second.start()
+        assert not second.start()
+
+        assert "state_mirror_claim_rejections_total 1" in second.metrics()
+        assert "rejected" not in caplog.text
+        assert _index(any_store).revision == revision
+
+    def test_other_exports_of_a_rejected_sidecar_are_published(self, any_store, tree):
+        _plugin(tree, any_store, PDR).start()
+        second = _plugin(
+            tree,
+            any_store,
+            TFS,
+            exports=[
+                _export(tree, "tfs", SHARED),
+                _export(tree, "other", "/opt/ufm/files/conf/plugins/tfs"),
+            ],
+        )
+
+        assert not second.start()
+
+        assert second.files("other") == ["a.conf"]
+        assert second.files("tfs") is None
+        assert _index(any_store).exports["plugin:tfs/other"].state == STATE_CLAIMED
+
+    def test_rejected_export_is_published_after_the_holder_is_released(self, any_store, tree):
+        first = _plugin(tree, any_store, PDR)
+        first.start()
+        second = _plugin(tree, any_store, TFS)
+        second.start()
+
+        assert first.claims.release("plugin:pdr") == 1
+        assert second.start()
+
+        assert second.ready() == 200
+        assert second.files("tfs") == ["a.conf"]
+        assert 'state_mirror_claim_conflict{export="tfs"} 0' in second.metrics()
+        # Releasing a claim does not delete data.
+        assert first.files("pdr") == ["a.conf"]
+
+    @pytest.mark.parametrize(
+        ("held", "wanted", "conflict"),
+        [
+            ([TREE], [{"path": "tree/x", "handler": "blob"}], True),
+            ([{"path": "tree/x", "handler": "blob"}], [TREE], True),
+            ([BLOB], [TREE], False),
+            ([{"path": "tree2", "handler": "directory"}], [TREE], False),
+        ],
+        ids=["inside-held-dir", "dir-around-held-file", "siblings", "name-prefix-only"],
+    )
+    def test_conflict_rule(self, any_store, tree, held, wanted, conflict):
+        _plugin(tree, any_store, PDR, exports=[_export(tree, "pdr", SHARED, held)]).start()
+        second = _plugin(tree, any_store, TFS, exports=[_export(tree, "tfs", SHARED, wanted)])
+
+        assert second.start() is not conflict
+
+    def test_second_install_of_the_same_plugin_is_rejected(self, any_store, tree):
+        _plugin(tree, any_store, PDR, claimant="ns/release-1/pdr").start()
+        second = _plugin(tree, any_store, PDR, claimant="ns/release-2/pdr")
+
+        assert not second.start()
+
+        # The record of the first install is not overwritten.
+        record = _index(any_store).exports["plugin:pdr/pdr"]
+        assert (record.claimant, record.state) == ("ns/release-1/pdr", STATE_CLAIMED)
+
+
+class TestSimultaneousClaim:
+    def test_only_one_of_two_claims_made_at_the_same_moment_succeeds(self, any_store, tree):
+        first = _plugin(tree, any_store, PDR)
+        second = _plugin(tree, any_store, TFS)
+        real = any_store.put_if_unchanged
+        raced = []
+
+        def racing(key, expected, body, meta, **kwargs):
+            # ``second`` has read the index and is about to write it. Before its
+            # write reaches the backend, ``first`` claims the same path.
+            if key == INDEX_KEY and not raced:
+                raced.append(True)
+                any_store.put_if_unchanged = real
+                assert first.claims.claim(first.mirror._declared).accepted == ("pdr",)
+                any_store.put_if_unchanged = racing
+            return real(key, expected, body, meta, **kwargs)
+
+        any_store.put_if_unchanged = racing
+        result = second.claims.claim(second.mirror._declared)
+
+        assert raced
+        assert result.accepted == ()
+        assert result.rejected["tfs"].holder_owner == "plugin:pdr"
+        index = _index(any_store)
+        assert index.exports["plugin:pdr/pdr"].state == STATE_CLAIMED
+        assert index.exports["plugin:tfs/tfs"].state == STATE_REJECTED
+
+    def test_index_that_keeps_changing_is_an_error_not_a_lost_claim(self, any_store, tree):
+        sidecar = _plugin(tree, any_store, PDR)
+        any_store.put_if_unchanged = lambda *args, **kwargs: False
+
+        with pytest.raises(IndexUnusable, match="keeps changing"):
+            sidecar.claims.claim(sidecar.mirror._declared)
+
+
+class TestUfmPriority:
+    def test_ufm_takes_a_path_that_a_plugin_holds(self, any_store, tree, caplog):
+        plugin = _plugin(tree, any_store, PDR)
+        assert plugin.start()
+        ufm = _ufm(tree, any_store)
+
+        assert ufm.start()
+
+        index = _index(any_store)
+        assert index.exports["ufm/conf"].state == STATE_CLAIMED
+        record = index.exports["plugin:pdr/pdr"]
+        assert record.state == STATE_REJECTED
+        assert record.rejected_by == {
+            "owner": "ufm",
+            "export": "conf",
+            "claimant": "ns/ufm/ufm",
+            "path": f"{SHARED}/a.conf",
+        }
+        assert "took over the shared path of plugin:pdr/pdr" in caplog.text
+        assert ufm.files("conf") == ["a.conf"]
+
+    def test_plugin_finds_its_claim_rejected_and_stops_publishing(self, any_store, tree):
+        plugin = _plugin(tree, any_store, PDR)
+        plugin.start()
+        _ufm(tree, any_store).start()
+
+        assert plugin.mirror.apply_claims() is False
+        plugin.mirror.full_scan()
+
+        assert plugin.ready() == 503
+        assert plugin.files("pdr") == []
+        assert 'state_mirror_claim_conflict{export="pdr"} 1' in plugin.metrics()
+        (tree / "pdr" / "a.conf").write_bytes(b"changed after the rejection")
+        plugin.mirror.full_scan()
+        assert any_store.get("ufm:fabric-a:owner:plugin:pdr:pdr:a.conf")[0] == b"pdr"
+
+    def test_plugin_cannot_take_a_path_from_ufm(self, any_store, tree):
+        ufm = _ufm(tree, any_store)
+        ufm.start()
+
+        assert not _plugin(tree, any_store, PDR).start()
+
+        assert ufm.mirror.apply_claims() is True
+        assert _index(any_store).exports["ufm/conf"].state == STATE_CLAIMED
+
+    def test_ufm_is_rejected_only_by_another_ufm_claimant(self, any_store, tree):
+        _ufm(tree, any_store, claimant="ns/ufm-1/ufm").start()
+        second = _ufm(tree, any_store, claimant="ns/ufm-2/ufm")
+
+        assert not second.start()
+
+        assert second.ready() == 503
+        assert _index(any_store).exports["ufm/conf"].claimant == "ns/ufm-1/ufm"
+
+
+class TestSubscriptions:
+    def _subscriber(self, tree, store, required):
+        return _plugin(
+            tree,
+            store,
+            PDR,
+            exports=[],
+            imports=[_import("ufm-conf", UFM, "conf", required)],
+        )
+
+    def test_optional_import_without_an_owner_is_recorded_and_ready(self, any_store, tree):
+        sidecar = self._subscriber(tree, any_store, required=False)
+
+        assert sidecar.start()
+
+        sub = _index(any_store).subscriptions["plugin:pdr/ufm-conf"]
+        assert (sub.subscriber, sub.owner, sub.export, sub.required, sub.claimant) == (
+            "plugin:pdr",
+            "ufm",
+            "conf",
+            False,
+            "ns/pdr/pdr",
+        )
+        assert 'state_mirror_import_unowned{import="ufm-conf"} 1' in sidecar.metrics()
+
+    def test_required_import_without_an_owner_is_not_ready(self, any_store, tree, caplog):
+        sidecar = self._subscriber(tree, any_store, required=True)
+
+        assert not sidecar.start()
+
+        assert sidecar.ready() == 503
+        assert (
+            "import ufm-conf: no owner has claimed its export (required: not ready)" in caplog.text
+        )
+
+    def test_import_is_owned_once_the_owner_claims(self, any_store, tree):
+        sidecar = self._subscriber(tree, any_store, required=True)
+        sidecar.start()
+        _ufm(tree, any_store).start()
+
+        assert sidecar.start()
+
+        assert sidecar.ready() == 200
+        assert 'state_mirror_import_unowned{import="ufm-conf"} 0' in sidecar.metrics()
+
+    def test_rejected_export_does_not_count_as_an_owner(self, any_store, tree):
+        _plugin(tree, any_store, TFS).start()
+        rejected = _plugin(tree, any_store, PDR)
+        rejected.start()
+        subscriber = _plugin(
+            tree,
+            any_store,
+            {"type": "plugin", "name": "reader"},
+            exports=[],
+            imports=[_import("pdr-conf", PDR, "pdr", required=True)],
+        )
+
+        assert not subscriber.start()
+
+
+class TestDisableAndEnable:
+    def test_claim_is_kept_while_the_plugin_is_disabled(self, any_store, tree):
+        _plugin(tree, any_store, PDR).start()
+        claimed_at = _index(any_store).exports["plugin:pdr/pdr"].claimed_at
+
+        # Disabled: the Deployment is removed, nothing runs. Another plugin
+        # tries to take the path meanwhile.
+        assert not _plugin(tree, any_store, TFS).start()
+
+        # Enabled again: a new pod with the same claimant.
+        again = _plugin(tree, any_store, PDR)
+        assert again.start()
+        record = _index(any_store).exports["plugin:pdr/pdr"]
+        assert (record.state, record.claimed_at) == (STATE_CLAIMED, claimed_at)
+        assert again.files("pdr") == ["a.conf"]
+
+
+class TestReload:
+    def test_reload_with_a_conflict_keeps_the_classifier_and_stays_ready(self, any_store, tree):
+        _plugin(tree, any_store, PDR).start()
+        sidecar = _plugin(
+            tree,
+            any_store,
+            TFS,
+            exports=[_export(tree, "other", "/opt/ufm/files/conf/plugins/tfs")],
+        )
+        assert sidecar.start()
+        before = any_store.get(INDEX_KEY)[0]
+
+        applied = sidecar.reload(
+            _doc(
+                TFS,
+                [
+                    _export(tree, "other", "/opt/ufm/files/conf/plugins/tfs"),
+                    _export(tree, "tfs", SHARED),
+                ],
+            )
+        )
+
+        assert not applied
+        assert sidecar.ready() == 200
+        assert "state_mirror_classifier_reload_failed 1" in sidecar.metrics()
+        assert 'state_mirror_claim_conflict{export="tfs"} 1' in sidecar.metrics()
+        assert "state_mirror_claim_rejections_total 1" in sidecar.metrics()
+        assert sidecar.files("tfs") is None
+        assert sidecar.files("other") == ["a.conf"]
+        # A refused change leaves the index as it was.
+        assert any_store.get(INDEX_KEY)[0] == before
+
+    def test_reload_claims_an_added_export_and_releases_a_removed_one(self, any_store, tree):
+        other = _export(tree, "other", "/opt/ufm/files/conf/plugins/tfs")
+        sidecar = _plugin(tree, any_store, TFS, exports=[other])
+        sidecar.start()
+
+        assert sidecar.reload(_doc(TFS, [_export(tree, "tfs", SHARED)]))
+
+        index = _index(any_store)
+        assert sorted(index.exports) == ["plugin:tfs/tfs"]
+        assert sidecar.files("tfs") == ["a.conf"]
+        assert sidecar.files("other") == []
+        # The released path is free for another owner.
+        assert _plugin(
+            tree, any_store, PDR, exports=[dict(other, name="pdr", root=str(tree / "pdr"))]
+        ).start()
+
+
+class TestUnusableIndex:
+    def test_index_of_another_deployment_blocks_startup(self, any_store, tree):
+        body = index_mod.Index("fabric-b").to_body()
+        any_store.put(INDEX_KEY, body, wire.build_meta(body, "state_mirror_index", "v", "w"))
+        sidecar = _ufm(tree, any_store)
+
+        assert not sidecar.start()
+
+        assert sidecar.ready() == 503
+        assert sidecar.files("conf") is None
+
+    def test_backend_failure_while_claiming_is_retried(self, any_store, tree):
+        sidecar = _ufm(tree, any_store)
+        real = any_store.get
+
+        def down(key):
+            if key == INDEX_KEY:
+                raise wire.WireError("backend down", reason="timeout")
+            return real(key)
+
+        any_store.get = down
+        assert not sidecar.start()
+        assert sidecar.files("conf") is None
+
+        any_store.get = real
+        assert sidecar.start()
+        assert sidecar.files("conf") == ["a.conf"]
+
+
+class TestCommand:
+    @pytest.fixture
+    def cli(self, any_store, monkeypatch):
+        from state_mirror import backends
+
+        monkeypatch.setattr(backends, "backend_from_env", lambda: "fake")
+        monkeypatch.setattr(backends, "build_store", lambda _backend: any_store)
+        monkeypatch.setattr("state_mirror.logconfig.setup_logging", lambda name: index_mod.log)
+
+        def run(*argv):
+            return index_mod.main(["--deployment-id", DEPLOYMENT, *argv])
+
+        return run
+
+    def test_show_lists_per_file_owner_subscribers_and_revision(self, any_store, tree, cli, capsys):
+        ufm = _ufm(tree, any_store, [_export(tree, "conf", SHARED, [BLOB, TREE])])
+        ufm.start()
+        (tree / "conf" / "a.conf").write_bytes(b"changed")
+        ufm.mirror.full_scan()
+        _plugin(
+            tree, any_store, PDR, exports=[], imports=[_import("ufm-conf", UFM, "conf")]
+        ).start()
+
+        assert cli("show") == 0
+
+        shown = json.loads(capsys.readouterr().out)
+        assert shown["files"] == [
+            {
+                "shared_path": f"{SHARED}/a.conf",
+                "owner": "ufm",
+                "export": "conf",
+                "revision": 2,
+                "subscribers": ["plugin:pdr"],
+                "owner_running": True,
+            },
+            {
+                "shared_path": f"{SHARED}/tree/x",
+                "owner": "ufm",
+                "export": "conf",
+                "revision": 1,
+                "subscribers": ["plugin:pdr"],
+                "owner_running": True,
+            },
+        ]
+        assert shown["exports"]["ufm/conf"]["claimant"] == "ns/ufm/ufm"
+        assert shown["subscriptions"][0]["owned"] is True
+        assert shown["owners"]["ufm"]["epoch"] == 1
+
+    def test_show_marks_a_disabled_owner_as_not_running(self, any_store, tree, cli, capsys):
+        _plugin(tree, any_store, PDR).start()
+
+        # Nothing writes the heartbeat any more: the plugin is disabled.
+        assert cli("show", "--stale-after", "-1") == 0
+
+        shown = json.loads(capsys.readouterr().out)
+        assert shown["owners"]["plugin:pdr"]["running"] is False
+        assert shown["files"][0]["owner_running"] is False
+        # The claim and the file list are still there.
+        assert shown["exports"]["plugin:pdr/pdr"]["state"] == "claimed"
+
+    def test_show_reports_an_import_that_nobody_owns(self, any_store, tree, cli, capsys):
+        _plugin(
+            tree, any_store, PDR, exports=[], imports=[_import("ufm-conf", UFM, "conf")]
+        ).start()
+
+        assert cli("show") == 0
+
+        assert json.loads(capsys.readouterr().out)["subscriptions"][0]["owned"] is False
+
+    def test_release_removes_the_claims_of_one_owner_and_keeps_its_data(
+        self, any_store, tree, cli, capsys
+    ):
+        plugin = _plugin(tree, any_store, PDR, imports=[_import("ufm-conf", UFM, "other")])
+        plugin.start()
+        _ufm(tree, any_store, [_export(tree, "conf", "/opt/ufm/files/conf/ufm")]).start()
+
+        assert cli("release", "--owner", "plugin:pdr") == 0
+
+        assert "released 2 record(s) of plugin:pdr" in capsys.readouterr().out
+        index = _index(any_store)
+        assert sorted(index.exports) == ["ufm/conf"]
+        assert index.subscriptions == {}
+        assert plugin.files("pdr") == ["a.conf"]
+        assert cli("release", "--owner", "plugin:pdr") == 0
+        assert "released 0 record(s)" in capsys.readouterr().out
+
+    def test_no_deployment_id_is_a_usage_error(self, monkeypatch, capsys):
+        monkeypatch.delenv("STATE_MIRROR_DEPLOYMENT_ID", raising=False)
+        monkeypatch.delenv("CLASSIFIER_PATH", raising=False)
+        assert index_mod.main(["show"]) == 2
+        assert "no deployment ID" in capsys.readouterr().err
