@@ -56,6 +56,12 @@ class HealthState:
     either all required watchers are armed or the explicit poll-only escape
     hatch is enabled. Once latched, later runtime degradation is reported by
     the backend/watchdog gauges without withdrawing pod readiness.
+
+    The one exception is a fenced publisher: a newer publisher of the same
+    owner has taken over, so this pod's files are no longer the ones being
+    published. It reports not ready for as long as it runs, which takes it out
+    of the Service, and stays alive so nothing restarts it into a fight for
+    the epoch.
     """
 
     def __init__(self, *, allow_poll_only: bool = False):
@@ -79,6 +85,23 @@ class HealthState:
         self.pending_deletes = 0
         # Last snapshot wall-clock per SQLite DB (basename label), HLD 5.3.4.
         self.snapshot_durations: dict[str, float] = {}
+        # State sharing (version 2 classifier): the publisher's epoch, whether a
+        # newer publisher fenced it, and the last manifest revision per export.
+        self.publisher_epoch = 0
+        self.publisher_fenced = False
+        self.export_revisions: dict[str, int] = {}
+
+    def set_publisher_epoch(self, epoch: int) -> None:
+        with self._lock:
+            self.publisher_epoch = epoch
+
+    def mark_publisher_fenced(self) -> None:
+        with self._lock:
+            self.publisher_fenced = True
+
+    def set_export_revision(self, export: str, revision: int) -> None:
+        with self._lock:
+            self.export_revisions[export] = revision
 
     def mark_watching(
         self, watchdog_active: bool, *, all_required_armed: bool | None = None
@@ -186,7 +209,7 @@ class HealthState:
 
     def is_ready(self) -> bool:
         with self._lock:
-            return self.readiness_latched
+            return self.readiness_latched and not self.publisher_fenced
 
     def is_alive(self, now: float | None = None, timeout: float = LIVENESS_TIMEOUT_S) -> bool:
         if now is None:
@@ -203,6 +226,7 @@ class HealthState:
             snap = {k: v for k, v in self.__dict__.items() if not k.startswith("_")}
             snap["backend_errors"] = dict(self.backend_errors)
             snap["snapshot_durations"] = dict(self.snapshot_durations)
+            snap["export_revisions"] = dict(self.export_revisions)
         return snap
 
 
@@ -223,7 +247,7 @@ def render_metrics(state: HealthState) -> str:
 
     # Derive readiness from the same snapshot (not a second is_ready() lock) so
     # the gauge is consistent with the rest of this scrape.
-    ready = snap["readiness_latched"]
+    ready = snap["readiness_latched"] and not snap["publisher_fenced"]
     gauge("state_mirror_ready", "1 if the sidecar is ready", int(ready))
     gauge(
         "state_mirror_poll_only_enabled",
@@ -277,6 +301,21 @@ def render_metrics(state: HealthState) -> str:
     lines.append("# TYPE state_mirror_snapshot_duration_seconds gauge")
     for db, seconds in sorted(snap["snapshot_durations"].items()):
         lines.append(f'state_mirror_snapshot_duration_seconds{{db="{db}"}} {seconds}')
+
+    gauge(
+        "state_mirror_publisher_epoch",
+        "Epoch this publisher took at start (0 when the classifier has no exports to share)",
+        snap["publisher_epoch"],
+    )
+    gauge(
+        "state_mirror_publisher_fenced",
+        "1 if a newer publisher of the same owner took over and this one stopped writing",
+        int(snap["publisher_fenced"]),
+    )
+    lines.append("# HELP state_mirror_export_revision Revision of the last export manifest written")
+    lines.append("# TYPE state_mirror_export_revision gauge")
+    for export, revision in sorted(snap["export_revisions"].items()):
+        lines.append(f'state_mirror_export_revision{{export="{export}"}} {revision}')
 
     return "\n".join(lines) + "\n"
 

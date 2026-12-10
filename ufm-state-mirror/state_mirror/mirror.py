@@ -36,6 +36,7 @@ from state_mirror.handlers import MirrorResult, make_handler
 from state_mirror.handlers.base import path_exists
 from state_mirror.handlers.sqlite import SqliteHandler
 from state_mirror.health import DEFAULT_PORT, HealthServer, HealthState
+from state_mirror.publisher import DEFAULT_DELETE_GRACE_S, Publisher
 from state_mirror.redis_errors import LOCAL_IO_REASON, classify_redis_error
 from state_mirror.watcher import MirrorEventHandler, PathResolver, build_observer
 
@@ -67,17 +68,23 @@ class Mirror:
         written_by: str,
         state: HealthState | None = None,
         max_queue: int = DEFAULT_MAX_QUEUE,
+        publisher: Publisher | None = None,
     ):
         self.store = store
+        self.state = state or HealthState()
+        # Set for a version 2 classifier with exports. It owns the epoch and the
+        # export manifests; without it the mirror behaves exactly as before.
+        self._publisher = publisher
+        self._swept_unlisted = False
         self._handlers = [
-            make_handler(e, store, ufm_version, written_by) for e in classifier.entries
+            make_handler(e, store, ufm_version, written_by, publication=publisher)
+            for e in classifier.entries
         ]
         self._by_path = {h.entry.path: h for h in self._handlers}
         # Per-sqlite-DB last-poll time so a DB is fingerprinted no more often than
         # its poll_interval_ms. The change fingerprint itself lives on the handler
         # (SqliteHandler gates its own snapshot), so there is no signature cache here.
         self._sql_last_poll: dict[str, float] = {}
-        self.state = state or HealthState()
         self._resolver = PathResolver(classifier.entries)
         self._lock = threading.Lock()
         self._dirty: set[str] = set()
@@ -183,6 +190,8 @@ class Mirror:
         Honors each entry's ``rate_limit_ms`` so a hot file is coalesced rather
         than shipped on every event; deferred paths are requeued.
         """
+        if self._fenced():
+            return 0
         with self._lock:
             dirty = list(self._dirty)
             self._dirty = set()
@@ -218,11 +227,35 @@ class Mirror:
         deleted = self.flush_pending_deletes()
         aggregate = aggregate.plus(deleted)
         ops += deleted.writes
+        published = self._publish_manifests()
+        aggregate = aggregate.plus(published)
+        ops += published.writes
         if aggregate.backend_failures:
             self.state.mark_backend_unreachable()
         if ops:
             self.state.add_mirror_ops(ops)
         return ops
+
+    def _fenced(self) -> bool:
+        """A fenced publisher writes nothing: not a body, a manifest or a delete."""
+        return self._publisher is not None and self._publisher.fenced
+
+    def _publish_manifests(self, heartbeat: bool = False) -> MirrorResult:
+        """Commit this cycle's changes to the export manifests.
+
+        Runs after the bodies were written and the observed deletes were taken
+        out of the file lists, so one manifest write carries every add, change,
+        delete and rename of the cycle. Then deletes the bodies whose grace
+        period is over. ``heartbeat`` also rewrites the publisher record.
+        """
+        if self._publisher is None:
+            return MirrorResult()
+        result = self._publisher.commit()
+        if heartbeat:
+            result = result.plus(self._publisher.heartbeat())
+        result = result.plus(self._publisher.collect_garbage())
+        self._record_result(result)
+        return result
 
     def flush_pending_deletes(self) -> MirrorResult:
         """Propagate observed deletes to the backend; retry the ones that failed.
@@ -253,11 +286,12 @@ class Mirror:
                     self._pending_deletes.pop(key, None)
                 continue
             try:
-                self._apply_delete(entry_path, fs_path)
+                wrote = self._apply_delete(entry_path, fs_path)
                 with self._lock:
                     self._pending_deletes.pop(key, None)
-                writes += 1
-                self.state.record_write_ok()
+                if wrote:
+                    writes += 1
+                    self.state.record_write_ok()
             except Exception as exc:
                 reason = _reason(exc)
                 log.exception("delete failed for %s [%s]; will retry next cycle", key, reason)
@@ -265,14 +299,23 @@ class Mirror:
                 failures.append(exc)
         return MirrorResult(writes=writes, failures=tuple(failures))
 
-    def _apply_delete(self, entry_path: str, fs_path: str) -> None:
+    def _apply_delete(self, entry_path: str, fs_path: str) -> bool:
+        """Propagate one observed delete; return whether the backend was written."""
         handler = self._by_path.get(entry_path)
         if handler is None:
-            return
+            return False
+        if self._publisher is not None:
+            # State sharing: the file leaves the export manifest, which is what
+            # subscribers act on. The manifest is written at the end of this
+            # cycle; the body is deleted after that, when a grace period is over.
+            child = os.path.relpath(fs_path, entry_path) if handler.entry.is_directory else None
+            self._publisher.removed(handler.entry.export, handler.export_path_of(child))
+            return False
         if handler.entry.is_directory:
             handler.on_delete_child(os.path.relpath(fs_path, entry_path))
         else:
             handler.on_delete()
+        return True
 
     def full_scan(self) -> MirrorResult:
         """Mirror every entry and report all work and failures.
@@ -281,6 +324,8 @@ class Mirror:
         unobserved drift (HLD 5.3.7). Heartbeats per entry so a slow backend can
         extend the scan without tripping the liveness probe.
         """
+        if self._fenced():
+            return MirrorResult()
         aggregate = MirrorResult()
         for handler in self._handlers:
             self.state.heartbeat()
@@ -289,6 +334,7 @@ class Mirror:
             aggregate = aggregate.plus(result)
         flushed = self.flush_pending_deletes()
         aggregate = aggregate.plus(flushed)
+        aggregate = aggregate.plus(self._publish_manifests(heartbeat=True))
         aggregate = aggregate.plus(self._scan_unexpected_deletes())
         if aggregate.backend_failures:
             # Successful siblings may have followed a failed operation. Preserve
@@ -319,6 +365,10 @@ class Mirror:
         with self._lock:
             pending = set(self._pending_deletes)
             known_at_start = set(self._known_drift)
+        if self._publisher is not None:
+            # A body that left its manifest and waits out the grace period is an
+            # intended delete, not drift.
+            pending |= self._publisher.awaiting_delete()
         current: set[str] = set()
         failures: list[BaseException] = []
         reads = 0
@@ -400,6 +450,8 @@ class Mirror:
         return key == handler.entry.redis_key
 
     def poll_sqlite(self, now: float | None = None) -> int:
+        if self._fenced():
+            return 0
         now = time.monotonic() if now is None else now
         sent = 0
         aggregate = MirrorResult()
@@ -425,6 +477,9 @@ class Mirror:
                 self.state.set_snapshot_duration(
                     os.path.basename(path), handler.last_snapshot_seconds
                 )
+        published = self._publish_manifests()
+        aggregate = aggregate.plus(published)
+        sent += published.writes
         if sent:
             self.state.add_mirror_ops(sent)
         if aggregate.backend_failures:
@@ -507,7 +562,11 @@ class Mirror:
             self.state.mark_watching(True, all_required_armed=True)
         if not watchers_ok:
             watchers_ok = self.start_watching()
+        if not self._start_publisher():
+            return False
         result = self.full_scan()
+        if result.succeeded:
+            result = result.plus(self._sweep_unlisted())
         if not result.backend_failures and result.backend_ops == 0:
             try:
                 self.store.probe()
@@ -530,6 +589,39 @@ class Mirror:
         watcher_gate = watchers_ok or self.state.allow_poll_only
         self.state.mark_initial_reconcile(result.succeeded)
         return result.succeeded and watcher_gate
+
+    def _start_publisher(self) -> bool:
+        """Take the publisher epoch before the first body is written."""
+        if self._publisher is None or self._publisher.started:
+            return True
+        try:
+            self._publisher.start()
+        except Exception as exc:
+            reason = _reason(exc)
+            log.exception("publisher could not take its epoch [%s]", reason)
+            self.state.record_error(
+                reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
+            )
+            return False
+        self.state.record_write_ok()
+        self.state.set_publisher_epoch(self._publisher.epoch)
+        return True
+
+    def _sweep_unlisted(self) -> MirrorResult:
+        """Once per run: queue the bodies an earlier run left without a manifest entry."""
+        if self._publisher is None or self._swept_unlisted or self._fenced():
+            return MirrorResult()
+        try:
+            self._publisher.sweep_unlisted()
+        except Exception as exc:
+            reason = _reason(exc)
+            log.exception("search for unlisted bodies failed [%s]", reason)
+            self.state.record_error(
+                reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
+            )
+            return MirrorResult(failures=(exc,))
+        self._swept_unlisted = True
+        return MirrorResult(reads=1)
 
     def run_forever(
         self,
@@ -599,8 +691,29 @@ def main() -> int:
     try:
         classifier = Classifier.load_file(classifier_path)
         store = build_store(backend_from_env())
+        publisher = None
+        if classifier.exports:
+            publisher = Publisher(
+                classifier,
+                store,
+                ufm_version=ufm_version,
+                written_by=written_by,
+                claimant=os.environ.get("STATE_MIRROR_CLAIMANT", "unknown"),
+                pod_uid=os.environ.get("POD_UID") or os.environ.get("HOSTNAME", "unknown"),
+                delete_grace_s=float(
+                    os.environ.get("STATE_MIRROR_DELETE_GRACE_SECONDS", DEFAULT_DELETE_GRACE_S)
+                ),
+                on_fenced=lambda _epoch, _pod_uid: state.mark_publisher_fenced(),
+                on_revision=state.set_export_revision,
+            )
         mirror = Mirror(
-            classifier, store, ufm_version, written_by, state=state, max_queue=max_queue
+            classifier,
+            store,
+            ufm_version,
+            written_by,
+            state=state,
+            max_queue=max_queue,
+            publisher=publisher,
         )
     except Exception:
         log.exception("state-mirror sidecar failed to initialize")

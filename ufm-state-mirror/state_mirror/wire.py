@@ -136,7 +136,7 @@ class Meta:
             "handler": self.handler,
             "content_hash": self.content_hash,
             "size_bytes": self.size_bytes,
-            "written_at": self.written_at or _utcnow_iso(),
+            "written_at": self.written_at or utcnow_iso(),
             "written_by": self.written_by,
         }
         for name in _SHARING_FIELDS:
@@ -372,7 +372,7 @@ def read_and_verify(client: Any, body_key: str) -> Optional[tuple[bytes, Meta]]:
     return verify_body(body, meta, body_key), meta
 
 
-def _utcnow_iso() -> str:
+def utcnow_iso() -> str:
     return (
         datetime.datetime.now(datetime.timezone.utc)
         .replace(microsecond=0)

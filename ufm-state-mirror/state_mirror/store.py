@@ -65,12 +65,23 @@ class Store(ABC):
 
     @abstractmethod
     def put_if_unchanged(
-        self, key: str, expected: Optional[tuple[bytes, Meta]], body: bytes, meta: Meta
+        self,
+        key: str,
+        expected: Optional[tuple[bytes, Meta]],
+        body: bytes,
+        meta: Meta,
+        *,
+        event: Optional[tuple[str, bytes]] = None,
     ) -> bool:
         """Atomically write only when body and metadata equal ``expected``.
 
         ``expected=None`` means the key must be absent. Returns ``False``
         on a concurrent change and never overwrites that change.
+
+        ``event`` is a ``(channel, payload)`` to announce together with a
+        successful write, for readers that want to hear of the change sooner
+        than their next poll. A backend whose readers can watch the object
+        itself ignores it.
         """
 
     @abstractmethod
@@ -108,7 +119,13 @@ class RedisStore(Store):
         wire.write_pair(self._client, key, body, meta)
 
     def put_if_unchanged(
-        self, key: str, expected: Optional[tuple[bytes, Meta]], body: bytes, meta: Meta
+        self,
+        key: str,
+        expected: Optional[tuple[bytes, Meta]],
+        body: bytes,
+        meta: Meta,
+        *,
+        event: Optional[tuple[str, bytes]] = None,
     ) -> bool:
         # Lua runs atomically on Redis. Check both body and metadata presence so
         # a partial/corrupt pair can never be accepted as an absent manifest.
@@ -123,8 +140,12 @@ else
 end
 redis.call('SET', KEYS[1], ARGV[4])
 redis.call('SET', KEYS[2], ARGV[5])
+if ARGV[6] ~= '' then redis.call('PUBLISH', ARGV[6], ARGV[7]) end
 return 1
 """
+        # The announcement is sent by the same script as the write, so a reader
+        # never hears of a revision that is not stored yet.
+        channel, payload = event or ("", b"")
         expected_body, expected_meta = expected or (b"", None)
         try:
             result = self._client.eval(
@@ -137,6 +158,8 @@ return 1
                 expected_meta.to_json() if expected_meta is not None else b"",
                 body,
                 meta.to_json(),
+                channel,
+                payload,
             )
         except Exception as exc:
             reason = classify_redis_error(exc)
@@ -333,8 +356,16 @@ class ConfigMapStore(Store):
         log.debug("wrote configmap for %s (%d bytes)", key, len(body))
 
     def put_if_unchanged(
-        self, key: str, expected: Optional[tuple[bytes, Meta]], body: bytes, meta: Meta
+        self,
+        key: str,
+        expected: Optional[tuple[bytes, Meta]],
+        body: bytes,
+        meta: Meta,
+        *,
+        event: Optional[tuple[str, bytes]] = None,
     ) -> bool:
+        # ``event`` is not used: a reader watches the ConfigMap itself, so the
+        # write below is the announcement.
         current = self._read(key)
         if current is None:
             if expected is not None:
