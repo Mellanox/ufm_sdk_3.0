@@ -1,0 +1,667 @@
+#
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# This software product is a proprietary product of Nvidia Corporation and its affiliates
+# (the "Company") and all right, title, and interest in and to the software
+# product, including all associated intellectual property rights, are and
+# shall remain exclusively with the Company.
+#
+# This software product is governed by the End User License Agreement
+# provided with the software product.
+#
+
+"""Publisher of a version 2 classifier: export manifests, epoch and fencing.
+
+An owner publishes each export as file bodies plus one **export manifest** that
+lists every file with its hash, size and mode. The manifest is the commit
+point: a subscriber acts on a manifest it has read and verified, never on a
+body appearing or disappearing. Order of one publish cycle:
+
+1. the handlers write the changed bodies;
+2. :meth:`Publisher.commit` writes the manifest of every export whose file list
+   changed, with a conditional write and the next ``revision``;
+3. on Redis/Valkey the same script announces the new revision on the owner's
+   channel (on ConfigMaps the manifest write is itself what a watch sees);
+4. bodies that the manifest no longer lists are deleted after a grace period.
+
+Two publishers for one owner can exist for a while (a replacement pod starts
+while the old one is still terminating, or a partitioned node keeps running).
+Each publisher start takes the next **epoch** from the owner's publisher record
+and rewrites every manifest with it. From then on the older publisher's
+conditional manifest write is refused; it reads the record, sees the higher
+epoch, and stops writing for good (it is *fenced*) while staying alive.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from state_mirror import keys, wire
+from state_mirror.classifier import Classifier, Export
+from state_mirror.handlers.base import MirrorResult, PublishedFile
+from state_mirror.store import Store
+
+log = logging.getLogger(__name__)
+
+MANIFEST_HANDLER = "export_manifest"
+PUBLISHER_HANDLER = "publisher_record"
+MANIFEST_SCHEMA_VERSION = 1
+PUBLISHER_SCHEMA_VERSION = 1
+
+# How long the body of a deleted file stays in the backend after the manifest
+# that no longer lists it was written. A subscriber that is still applying the
+# previous manifest can then finish reading it.
+DEFAULT_DELETE_GRACE_S = 10.0
+
+# A refused conditional write is retried after re-reading; this bounds the loop
+# so two publishers starting together cannot spin forever.
+_MAX_ATTEMPTS = 10
+
+
+class PublisherError(wire.WireError):
+    """A control object is malformed or belongs to someone else."""
+
+
+def _dumps(payload: dict[str, Any]) -> bytes:
+    """Sorted keys and no whitespace, so equal content gives equal bytes."""
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _loads(raw: bytes, key: str, schema_version: int) -> dict[str, Any]:
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise PublisherError(f"{key}: not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise PublisherError(f"{key}: must be a JSON object")
+    version = data.get("schema_version")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        raise PublisherError(f"{key}: missing or invalid schema_version")
+    if version > schema_version:
+        raise PublisherError(
+            f"{key}: schema_version {version} is newer than supported {schema_version}"
+        )
+    return data
+
+
+def _int(data: dict[str, Any], name: str, key: str) -> int:
+    value = data.get(name)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise PublisherError(f"{key}: '{name}' must be a non-negative integer, got {value!r}")
+    return value
+
+
+def _str(data: dict[str, Any], name: str, key: str) -> str:
+    value = data.get(name)
+    if not isinstance(value, str) or not value:
+        raise PublisherError(f"{key}: '{name}' must be a non-empty string, got {value!r}")
+    return value
+
+
+@dataclass
+class ManifestFile:
+    hash: str
+    size: int
+    mode: int
+    revision: int
+    # Full backend key of the body; None when it is the manifest's key_prefix + path.
+    key: Optional[str] = None
+
+    def same_content(self, other: "ManifestFile") -> bool:
+        return (self.hash, self.size, self.mode, self.key) == (
+            other.hash,
+            other.size,
+            other.mode,
+            other.key,
+        )
+
+
+@dataclass
+class Manifest:
+    """The polled record of one export: which files it has, at which revision."""
+
+    deployment_id: str
+    owner: str
+    export: str
+    epoch: int
+    revision: int
+    key_prefix: str
+    state_mirror_version: str
+    updated_at: Optional[str] = None
+    files: dict[str, ManifestFile] = field(default_factory=dict)
+
+    def key_of(self, path: str) -> str:
+        """Backend key of the body of ``path``."""
+        return self.files[path].key or self.key_prefix + path
+
+    def to_body(self) -> bytes:
+        files = {}
+        for path, entry in self.files.items():
+            item: dict[str, Any] = {
+                "hash": entry.hash,
+                "size": entry.size,
+                "mode": entry.mode,
+                "revision": entry.revision,
+            }
+            if entry.key is not None:
+                item["key"] = entry.key
+            files[path] = item
+        return _dumps(
+            {
+                "schema_version": MANIFEST_SCHEMA_VERSION,
+                "deployment_id": self.deployment_id,
+                "owner": self.owner,
+                "export": self.export,
+                "epoch": self.epoch,
+                "revision": self.revision,
+                "updated_at": self.updated_at,
+                "state_mirror_version": self.state_mirror_version,
+                "key_prefix": self.key_prefix,
+                "files": files,
+            }
+        )
+
+    @staticmethod
+    def from_body(raw: bytes, key: str) -> "Manifest":
+        data = _loads(raw, key, MANIFEST_SCHEMA_VERSION)
+        raw_files = data.get("files")
+        if not isinstance(raw_files, dict):
+            raise PublisherError(f"{key}: 'files' must be an object")
+        files = {}
+        for path, item in raw_files.items():
+            if not isinstance(item, dict):
+                raise PublisherError(f"{key}: file {path!r} must be an object")
+            where = f"{key}: file {path!r}"
+            file_key = item.get("key")
+            if file_key is not None and not isinstance(file_key, str):
+                raise PublisherError(f"{where}: 'key' must be a string")
+            files[path] = ManifestFile(
+                hash=_str(item, "hash", where),
+                size=_int(item, "size", where),
+                mode=_int(item, "mode", where),
+                revision=_int(item, "revision", where),
+                key=file_key,
+            )
+        return Manifest(
+            deployment_id=_str(data, "deployment_id", key),
+            owner=_str(data, "owner", key),
+            export=_str(data, "export", key),
+            epoch=_int(data, "epoch", key),
+            revision=_int(data, "revision", key),
+            key_prefix=_str(data, "key_prefix", key),
+            state_mirror_version=data.get("state_mirror_version") or "unknown",
+            updated_at=data.get("updated_at"),
+            files=files,
+        )
+
+
+@dataclass
+class PublisherRecord:
+    """Who holds the epoch of one owner, and when it last showed it is running."""
+
+    epoch: int
+    claimant: str
+    pod_uid: str
+    started_at: str
+    heartbeat_at: str
+    state_mirror_version: str
+
+    def to_body(self) -> bytes:
+        return _dumps(
+            {
+                "schema_version": PUBLISHER_SCHEMA_VERSION,
+                "epoch": self.epoch,
+                "claimant": self.claimant,
+                "pod_uid": self.pod_uid,
+                "started_at": self.started_at,
+                "heartbeat_at": self.heartbeat_at,
+                "state_mirror_version": self.state_mirror_version,
+            }
+        )
+
+    @staticmethod
+    def from_body(raw: bytes, key: str) -> "PublisherRecord":
+        data = _loads(raw, key, PUBLISHER_SCHEMA_VERSION)
+        return PublisherRecord(
+            epoch=_int(data, "epoch", key),
+            claimant=data.get("claimant") or "unknown",
+            pod_uid=data.get("pod_uid") or "unknown",
+            started_at=data.get("started_at") or "",
+            heartbeat_at=data.get("heartbeat_at") or "",
+            state_mirror_version=data.get("state_mirror_version") or "unknown",
+        )
+
+
+def read_manifest(store: Store, identity: wire.Identity, export: str) -> Optional[Manifest]:
+    """Read and verify the manifest of ``export`` of the owner ``identity``.
+
+    Returns ``None`` when the owner never published this export. Raises on a
+    manifest that is corrupt, of a newer schema, or of another deployment, owner
+    or export: the caller keeps what it has.
+    """
+    stored = _read(store, keys.manifest_key(identity.deployment_id, identity.owner, export))
+    return None if stored is None else _manifest_of(stored, identity, export)
+
+
+def _read(store: Store, key: str) -> Optional[tuple[bytes, wire.Meta]]:
+    return store.get(key)
+
+
+def _manifest_of(stored: tuple[bytes, wire.Meta], identity: wire.Identity, export: str) -> Manifest:
+    key = keys.manifest_key(identity.deployment_id, identity.owner, export)
+    body, meta = stored
+    wire.verify_identity(meta, key, identity)
+    manifest = Manifest.from_body(body, key)
+    if (manifest.deployment_id, manifest.owner, manifest.export) != (
+        identity.deployment_id,
+        identity.owner,
+        export,
+    ):
+        raise PublisherError(
+            f"{key}: manifest is for {manifest.owner}/{manifest.export} in deployment "
+            f"{manifest.deployment_id}, expected {identity.owner}/{export} "
+            f"in {identity.deployment_id}"
+        )
+    return manifest
+
+
+@dataclass
+class _ExportState:
+    export: Export
+    manifest_key: str
+    revision: int = 0
+    files: dict[str, ManifestFile] = field(default_factory=dict)
+    # The manifest object as last read or written; what the conditional write expects.
+    stored: Optional[tuple[bytes, wire.Meta]] = None
+    dirty: bool = False
+    # Keys of bodies removed from ``files`` since the last manifest write.
+    removed_keys: list[str] = field(default_factory=list)
+
+
+class Publisher:
+    """Epoch, manifests and fencing for the exports of one owner.
+
+    Implements :class:`state_mirror.handlers.base.Publication` for the
+    handlers. Used from the mirror loop thread only.
+    """
+
+    def __init__(
+        self,
+        classifier: Classifier,
+        store: Store,
+        *,
+        ufm_version: str,
+        written_by: str,
+        claimant: str = "unknown",
+        pod_uid: str = "unknown",
+        delete_grace_s: float = DEFAULT_DELETE_GRACE_S,
+        on_fenced: Optional[Callable[[int, str], None]] = None,
+        on_revision: Optional[Callable[[str, int], None]] = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ):
+        if classifier.identity is None:
+            raise ValueError("a publisher needs a version 2 classifier with an owner")
+        self.identity = classifier.identity
+        self._store = store
+        self._ufm_version = ufm_version
+        self._written_by = written_by
+        self._claimant = claimant
+        self._pod_uid = pod_uid
+        self._delete_grace_s = max(0.0, delete_grace_s)
+        self._on_fenced = on_fenced
+        self._on_revision = on_revision
+        self._monotonic = monotonic
+        self._record_key = keys.publisher_key(self.identity.deployment_id, self.identity.owner)
+        self._channel = keys.events_channel(self.identity.deployment_id, self.identity.owner)
+        self._exports = {
+            export.name: _ExportState(
+                export,
+                keys.manifest_key(self.identity.deployment_id, self.identity.owner, export.name),
+            )
+            for export in classifier.exports
+        }
+        self._entries = list(classifier.entries)
+        self.epoch: Optional[int] = None
+        self.fenced = False
+        self._record: Optional[PublisherRecord] = None
+        self._record_stored: Optional[tuple[bytes, wire.Meta]] = None
+        # Bodies to delete: backend key -> monotonic time from which it may go.
+        self._garbage: dict[str, float] = {}
+
+    # --- start: take the epoch --------------------------------------------
+
+    @property
+    def started(self) -> bool:
+        return self.epoch is not None
+
+    def start(self) -> None:
+        """Take the next epoch and stamp it on every manifest of this owner.
+
+        Until every manifest carries the new epoch an older publisher could
+        still pass its conditional write on one of them, so the publisher is not
+        started (and publishes nothing) before this has completed. Raises on a
+        backend failure; the caller retries.
+        """
+        loaded = {name: self._load(state) for name, state in self._exports.items()}
+        highest = max((m.epoch for m in loaded.values() if m is not None), default=0)
+        epoch = self._take_epoch(highest)
+        for name, state in self._exports.items():
+            self._stamp_manifest(state, loaded[name], epoch)
+        self.epoch = epoch
+        log.info(
+            "publisher %s started with epoch %d (%d export(s))",
+            self.identity.owner,
+            epoch,
+            len(self._exports),
+        )
+
+    def _load(self, state: _ExportState) -> Optional[Manifest]:
+        state.stored = _read(self._store, state.manifest_key)
+        if state.stored is None:
+            return None
+        return _manifest_of(state.stored, self.identity, state.export.name)
+
+    def _take_epoch(self, at_least: int) -> int:
+        """Write the publisher record with the next epoch; the last writer wins.
+
+        The epoch is also raised above every epoch found in a manifest, so a
+        lost publisher record cannot make this owner publish with a number that
+        subscribers would ignore as old.
+        """
+        for _attempt in range(_MAX_ATTEMPTS):
+            stored = _read(self._store, self._record_key)
+            previous = 0
+            if stored is not None:
+                wire.verify_identity(stored[1], self._record_key, self.identity)
+                previous = PublisherRecord.from_body(stored[0], self._record_key).epoch
+            now = wire.utcnow_iso()
+            record = PublisherRecord(
+                epoch=max(previous, at_least) + 1,
+                claimant=self._claimant,
+                pod_uid=self._pod_uid,
+                started_at=now,
+                heartbeat_at=now,
+                state_mirror_version=self._written_by,
+            )
+            written = self._put_control(
+                self._record_key, stored, record.to_body(), PUBLISHER_HANDLER
+            )
+            if written is not None:
+                self._record, self._record_stored = record, written
+                return record.epoch
+            log.info("publisher record changed while taking the epoch; reading it again")
+        raise PublisherError(f"{self._record_key}: could not take an epoch, record keeps changing")
+
+    def _stamp_manifest(
+        self, state: _ExportState, manifest: Optional[Manifest], epoch: int
+    ) -> None:
+        """Rewrite the manifest with ``epoch``; same files, same revision."""
+        for _attempt in range(_MAX_ATTEMPTS):
+            if manifest is not None:
+                state.files = dict(manifest.files)
+                state.revision = manifest.revision
+            body = self._manifest(state, epoch, state.revision).to_body()
+            written = self._put_control(state.manifest_key, state.stored, body, MANIFEST_HANDLER)
+            if written is not None:
+                state.stored = written
+                state.dirty = False
+                self._report_revision(state)
+                return
+            manifest = self._load(state)
+        raise PublisherError(f"{state.manifest_key}: could not stamp the epoch, it keeps changing")
+
+    # --- Publication, for the handlers -------------------------------------
+
+    def stamp(self, export: str) -> tuple[int, int]:
+        """Epoch and the revision of the manifest that will list the body."""
+        return self.epoch, self._exports[export].revision + 1
+
+    def published(self, file: PublishedFile) -> None:
+        state = self._exports[file.export]
+        key = None if file.key == state.export.key_prefix + file.path else file.key
+        entry = ManifestFile(file.content_hash, file.size, file.mode, state.revision + 1, key)
+        current = state.files.get(file.path)
+        if current is None or not current.same_content(entry):
+            state.files[file.path] = entry
+            state.dirty = True
+        # A file that is published again is no longer waiting to be deleted.
+        self._garbage.pop(file.key, None)
+        if file.key in state.removed_keys:
+            state.removed_keys.remove(file.key)
+
+    def removed(self, export: str, path: str) -> int:
+        """Take ``path``, or every file below it, out of the next manifest.
+
+        Called only for a delete the sidecar observed. Returns how many files
+        left the manifest. Their bodies are deleted later, after the manifest
+        that no longer lists them has been written.
+        """
+        state = self._exports[export]
+        below = path.rstrip("/") + "/"
+        targets = [p for p in state.files if p == path or p.startswith(below)]
+        for target in targets:
+            entry = state.files.pop(target)
+            state.removed_keys.append(entry.key or state.export.key_prefix + target)
+            state.dirty = True
+        return len(targets)
+
+    def listed_keys(self) -> set[str]:
+        """Backend keys of every body a manifest of this owner lists."""
+        return {
+            entry.key or state.export.key_prefix + path
+            for state in self._exports.values()
+            for path, entry in state.files.items()
+        }
+
+    def awaiting_delete(self) -> set[str]:
+        """Keys of bodies that left a manifest and are not deleted yet."""
+        waiting = set(self._garbage)
+        for state in self._exports.values():
+            waiting.update(state.removed_keys)
+        return waiting
+
+    # --- commit: write the manifests ---------------------------------------
+
+    def commit(self) -> MirrorResult:
+        """Write the manifest of every export whose file list changed."""
+        writes = 0
+        failures: list[BaseException] = []
+        for state in self._exports.values():
+            if self.fenced:
+                break
+            if not state.dirty:
+                continue
+            try:
+                if self._commit_export(state):
+                    writes += 1
+            except Exception as exc:
+                log.exception("manifest write failed for export %s", state.export.name)
+                failures.append(exc)
+        return MirrorResult(writes=writes, failures=tuple(failures))
+
+    def _commit_export(self, state: _ExportState) -> bool:
+        revision = state.revision + 1
+        manifest = self._manifest(state, self.epoch, revision)
+        event = _dumps({"export": state.export.name, "epoch": self.epoch, "revision": revision})
+        written = self._put_control(
+            state.manifest_key,
+            state.stored,
+            manifest.to_body(),
+            MANIFEST_HANDLER,
+            event=(self._channel, event),
+        )
+        if written is None:
+            self._refused(state)
+            return False
+        state.stored = written
+        state.revision = revision
+        state.dirty = False
+        due = self._monotonic() + self._delete_grace_s
+        for key in state.removed_keys:
+            self._garbage[key] = due
+        state.removed_keys = []
+        self._report_revision(state)
+        log.info(
+            "published manifest of export %s: revision %d, %d file(s)",
+            state.export.name,
+            revision,
+            len(state.files),
+        )
+        return True
+
+    def _refused(self, state: _ExportState) -> None:
+        """A manifest write was refused: find out whether this publisher is stale."""
+        if self._check_fence():
+            return
+        # Still the newest publisher: the manifest is not what was expected
+        # (an earlier write of ours landed after it was reported failed, or an
+        # older publisher wrote before it was fenced). Take what is stored as the
+        # new expectation and publish our file list on the next cycle.
+        log.warning(
+            "manifest of export %s changed under the current publisher; reading it again",
+            state.export.name,
+        )
+        manifest = self._load(state)
+        if manifest is not None:
+            state.revision = max(state.revision, manifest.revision)
+
+    def _check_fence(self) -> bool:
+        """Read the publisher record; fence this publisher if a newer one holds it."""
+        stored = _read(self._store, self._record_key)
+        if stored is None:
+            return False
+        record = PublisherRecord.from_body(stored[0], self._record_key)
+        if record.epoch <= self.epoch:
+            self._record_stored = stored
+            return False
+        self.fenced = True
+        log.error(
+            "publisher %s is fenced: epoch %d was taken by pod %s (%s); this publisher has "
+            "epoch %d and stops writing to the backend",
+            self.identity.owner,
+            record.epoch,
+            record.pod_uid,
+            record.claimant,
+            self.epoch,
+        )
+        if self._on_fenced is not None:
+            self._on_fenced(record.epoch, record.pod_uid)
+        return True
+
+    def heartbeat(self) -> MirrorResult:
+        """Rewrite the publisher record once per full scan.
+
+        Shows the owner as running, and is the periodic check for a newer
+        publisher when no file changes.
+        """
+        if self.fenced or not self.started:
+            return MirrorResult()
+        self._record.heartbeat_at = wire.utcnow_iso()
+        try:
+            written = self._put_control(
+                self._record_key, self._record_stored, self._record.to_body(), PUBLISHER_HANDLER
+            )
+            if written is None:
+                self._check_fence()
+                return MirrorResult(reads=1)
+        except Exception as exc:
+            log.exception("publisher heartbeat failed")
+            return MirrorResult(failures=(exc,))
+        self._record_stored = written
+        return MirrorResult(writes=1)
+
+    # --- bodies that no manifest lists --------------------------------------
+
+    def collect_garbage(self) -> MirrorResult:
+        """Delete the bodies whose grace period is over."""
+        if self.fenced or not self._garbage:
+            return MirrorResult()
+        now = self._monotonic()
+        listed = self.listed_keys()
+        writes = 0
+        failures: list[BaseException] = []
+        for key, due in list(self._garbage.items()):
+            if key in listed:
+                del self._garbage[key]
+                continue
+            if due > now:
+                continue
+            try:
+                self._store.delete(key)
+            except Exception as exc:
+                log.exception("delete of unlisted body %s failed; will retry", key)
+                failures.append(exc)
+                continue
+            del self._garbage[key]
+            writes += 1
+            log.info("deleted body %s: no manifest lists it", key)
+        return MirrorResult(writes=writes, failures=tuple(failures))
+
+    def sweep_unlisted(self) -> int:
+        """Queue for deletion every body of this owner that no manifest lists.
+
+        Run once after the first complete scan, when every local file is in a
+        manifest. What is left are bodies of files whose delete was committed to
+        a manifest by an earlier run that stopped before deleting them. A file
+        that merely went missing locally is still listed, so it is kept.
+        """
+        listed = self.listed_keys()
+        found = 0
+        for entry in self._entries:
+            if entry.is_directory:
+                stored = [
+                    key
+                    for key in self._store.list_keys(entry.redis_key_prefix)
+                    if not key.endswith(wire.META_SUFFIX)
+                ]
+            else:
+                present = self._store.get_meta(entry.redis_key) is not None
+                stored = [entry.redis_key] if present else []
+            for key in stored:
+                if key not in listed and key not in self._garbage:
+                    self._garbage[key] = self._monotonic() + self._delete_grace_s
+                    found += 1
+        if found:
+            log.warning("found %d stored bodies that no manifest lists; deleting them", found)
+        return found
+
+    # --- internals ----------------------------------------------------------
+
+    def _manifest(self, state: _ExportState, epoch: int, revision: int) -> Manifest:
+        return Manifest(
+            deployment_id=self.identity.deployment_id,
+            owner=self.identity.owner,
+            export=state.export.name,
+            epoch=epoch,
+            revision=revision,
+            key_prefix=state.export.key_prefix,
+            state_mirror_version=self._written_by,
+            updated_at=wire.utcnow_iso(),
+            files=dict(sorted(state.files.items())),
+        )
+
+    def _put_control(
+        self,
+        key: str,
+        expected: Optional[tuple[bytes, wire.Meta]],
+        body: bytes,
+        handler: str,
+        event: Optional[tuple[str, bytes]] = None,
+    ) -> Optional[tuple[bytes, wire.Meta]]:
+        """Conditionally write a control object; return it, or ``None`` if refused."""
+        meta = wire.build_meta(
+            body, handler, self._ufm_version, self._written_by, identity=self.identity
+        )
+        # Fixed here so the object can be given back as ``expected`` byte for byte.
+        meta.written_at = wire.utcnow_iso()
+        if not self._store.put_if_unchanged(key, expected, body, meta, event=event):
+            return None
+        return body, meta
+
+    def _report_revision(self, state: _ExportState) -> None:
+        if self._on_revision is not None:
+            self._on_revision(state.export.name, state.revision)

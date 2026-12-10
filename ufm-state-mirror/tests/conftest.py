@@ -44,6 +44,7 @@ class FakeRedis:
     def __init__(self):
         self.store = {}
         self.before_eval = None
+        self.published = []
 
     def get(self, key):
         return self.store.get(key)
@@ -68,7 +69,18 @@ class FakeRedis:
         return True
 
     def eval(
-        self, script, numkeys, body_key, meta_key, mode, expected_body, expected_meta, body, meta
+        self,
+        script,
+        numkeys,
+        body_key,
+        meta_key,
+        mode,
+        expected_body,
+        expected_meta,
+        body,
+        meta,
+        channel="",
+        payload=b"",
     ):
         if self.before_eval is not None:
             hook, self.before_eval = self.before_eval, None
@@ -87,6 +99,8 @@ class FakeRedis:
             return 0
         self.store[body_key] = body
         self.store[meta_key] = meta
+        if channel:
+            self.published.append((channel, payload))
         return 1
 
 

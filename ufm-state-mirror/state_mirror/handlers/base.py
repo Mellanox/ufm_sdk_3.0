@@ -168,6 +168,10 @@ class BaseHandler:
         # with ``identity`` and never publishes.
         self.publication = publication
         self.identity = publication.identity if publication is not None else identity
+        # Restore only: the paths the export manifest lists, when one exists. A
+        # body the manifest does not list belongs to a deleted file whose body
+        # was not removed yet, and must not come back.
+        self.listed: Optional[set[str]] = None
 
     def restore(self) -> bool:
         """Materialize this entry's file(s) from the store.
@@ -175,6 +179,9 @@ class BaseHandler:
         Returns True if a stored object was restored, False if the store has no
         object yet (first install -> caller should bootstrap).
         """
+        if not self.is_listed():
+            log.info("restore: %s is not in its export manifest, skipping", self.entry.path)
+            return False
         result = self.store.get(self.entry.redis_key)
         if result is None:
             log.debug("restore: no stored object for %s", self.entry.path)
@@ -285,7 +292,7 @@ class BaseHandler:
             return self._push_if_changed(key, body)
         file = PublishedFile(
             export=self.entry.export,
-            path=self._export_path(child),
+            path=self.export_path_of(child),
             key=key,
             content_hash=wire.content_hash(body),
             size=len(body),
@@ -295,11 +302,15 @@ class BaseHandler:
         self.publication.published(file)
         return sent
 
-    def _export_path(self, child: Optional[str] = None) -> str:
+    def export_path_of(self, child: Optional[str] = None) -> str:
         """Path relative to the export root, as the manifest names the file."""
         if child is None:
             return self.entry.export_path
         return os.path.normpath(os.path.join(self.entry.export_path, child))
+
+    def is_listed(self, child: Optional[str] = None) -> bool:
+        """Whether restore may materialize this file (see ``listed``)."""
+        return self.listed is None or self.export_path_of(child) in self.listed
 
     def _verify_owner(self, meta: wire.Meta, key: str) -> None:
         """Fail closed on an object of another deployment or owner."""

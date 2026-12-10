@@ -27,6 +27,7 @@ import sys
 
 from state_mirror.classifier import Classifier
 from state_mirror.handlers import make_handler
+from state_mirror.publisher import read_manifest
 from state_mirror.store import Store
 
 log = logging.getLogger("state_mirror.restore")
@@ -37,8 +38,14 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
     log.info("restore: %d classifier entries", len(classifier))
     restored, bootstrapped = 0, 0
     written_by = _written_by()
+    try:
+        listed = _listed_paths(classifier, store)
+    except Exception:
+        log.exception("cannot read the export manifests; failing closed")
+        return 1
     for entry in classifier.entries:
         handler = make_handler(entry, store, ufm_version, written_by, identity=classifier.identity)
+        handler.listed = listed.get(entry.export)
         try:
             if handler.restore():
                 restored += 1
@@ -52,6 +59,21 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
             return 1
     log.info("restore complete: %d restored, %d bootstrapped", restored, bootstrapped)
     return 0
+
+
+def _listed_paths(classifier: Classifier, store: Store) -> dict:
+    """Per export, the paths its manifest lists; ``None`` when it has none yet.
+
+    The manifest is what the owner last committed. A body that it does not list
+    is the body of a deleted file that was not removed yet, so restoring it
+    would bring the file back. Without a manifest (first start, or an ``entries``
+    classifier) everything stored is restored, as before.
+    """
+    listed: dict = {}
+    for export in classifier.exports:
+        manifest = read_manifest(store, classifier.identity, export.name)
+        listed[export.name] = None if manifest is None else set(manifest.files)
+    return listed
 
 
 def main() -> int:

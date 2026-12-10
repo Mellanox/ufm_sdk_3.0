@@ -201,6 +201,9 @@ class SqliteHandler(BaseHandler):
         Fails closed (raises) on an integrity-check failure so the init
         container never lets UFM start on a corrupt DB.
         """
+        if not self.is_listed():
+            log.info("restore: %s is not in its export manifest, skipping", self.entry.path)
+            return False
         result = self.store.get(self.entry.redis_key)
         if result is None:
             log.debug("restore: no stored object for %s", self.entry.path)
