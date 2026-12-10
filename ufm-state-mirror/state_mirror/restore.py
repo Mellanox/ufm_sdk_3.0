@@ -22,32 +22,44 @@ incomplete state.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import sys
+from typing import Optional
 
-from state_mirror.classifier import Classifier
+from state_mirror.classifier import Classifier, Entry
 from state_mirror.handlers import make_handler
 from state_mirror.publisher import read_manifest
 from state_mirror.store import Store
 
 log = logging.getLogger("state_mirror.restore")
 
+_OWN_KEYS = "own keys"
+_OLD_KEYS = "old keys"
+
 
 def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
     """Restore every entry from the install-wide ``store`` (HLD 5.2.3, 5.3.6)."""
     log.info("restore: %d classifier entries", len(classifier))
-    restored, bootstrapped = 0, 0
+    restored, bootstrapped, from_legacy = 0, 0, 0
     written_by = _written_by()
     try:
-        listed = _listed_paths(classifier, store)
+        listed, migrated = _listed_paths(classifier, store)
     except Exception:
         log.exception("cannot read the export manifests; failing closed")
         return 1
     for entry in classifier.entries:
         handler = make_handler(entry, store, ufm_version, written_by, identity=classifier.identity)
         handler.listed = listed.get(entry.export)
+        legacy = None
+        if entry.legacy_key is not None and entry.export not in migrated:
+            legacy = make_handler(_legacy_entry(entry), store, ufm_version, written_by)
         try:
-            if handler.restore():
+            source = _restore_entry(handler, legacy)
+            if source == _OLD_KEYS:
+                from_legacy += 1
+                log.info("restored %s from its old key %s", entry.path, entry.legacy_key)
+            elif source == _OWN_KEYS:
                 restored += 1
                 log.info("restored %s", entry.path)
             else:
@@ -57,11 +69,52 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
         except Exception:
             log.exception("restore failed for entry %s; failing closed", entry.path)
             return 1
-    log.info("restore complete: %d restored, %d bootstrapped", restored, bootstrapped)
+    log.info(
+        "restore complete: %d restored, %d restored from old keys, %d bootstrapped",
+        restored,
+        from_legacy,
+        bootstrapped,
+    )
     return 0
 
 
-def _listed_paths(classifier: Classifier, store: Store) -> dict:
+def _legacy_entry(entry: Entry) -> Entry:
+    """The entry as the ``entries`` classifier had it: same path, the old key."""
+    return dataclasses.replace(
+        entry,
+        redis_key=None if entry.is_directory else entry.legacy_key,
+        redis_key_prefix=entry.legacy_key if entry.is_directory else None,
+        export=None,
+        export_path=None,
+        legacy_key=None,
+    )
+
+
+def _restore_entry(handler, legacy) -> Optional[str]:
+    """Restore one entry; say where it came from, or ``None`` if nothing is stored.
+
+    ``legacy`` is given while the entry's export is not migrated. Until the
+    export was published completely under its own keys, the old keys hold the
+    state. A run that stopped halfway may already have written some bodies under
+    the new keys: those were taken from the running pod, so they are at least as
+    new as the old ones and win. A directory therefore gets its old children
+    first and its new children on top; a single file gets the new body if there
+    is one, else the old.
+    """
+    if legacy is None:
+        return _OWN_KEYS if handler.restore() else None
+    if legacy.entry.is_directory:
+        used_old = legacy.restore()
+        used_new = handler.restore()
+        if used_old:
+            return _OLD_KEYS
+        return _OWN_KEYS if used_new else None
+    if handler.restore():
+        return _OWN_KEYS
+    return _OLD_KEYS if legacy.restore() else None
+
+
+def _listed_paths(classifier: Classifier, store: Store) -> tuple[dict, set]:
     """Per export, the paths its manifest lists; ``None`` when it has none yet.
 
     The manifest is what the owner last committed. A body that it does not list
@@ -70,10 +123,13 @@ def _listed_paths(classifier: Classifier, store: Store) -> dict:
     classifier) everything stored is restored, as before.
     """
     listed: dict = {}
+    migrated: set = set()
     for export in classifier.exports:
         manifest = read_manifest(store, classifier.identity, export.name)
         listed[export.name] = None if manifest is None else set(manifest.files)
-    return listed
+        if manifest is not None and manifest.legacy_migrated:
+            migrated.add(export.name)
+    return listed, migrated
 
 
 def main() -> int:

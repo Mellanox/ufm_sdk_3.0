@@ -133,6 +133,9 @@ class Manifest:
     state_mirror_version: str
     updated_at: Optional[str] = None
     files: dict[str, ManifestFile] = field(default_factory=dict)
+    # True once the export was published completely under these keys; restore
+    # then stops reading the keys of the ``entries`` classifier it came from.
+    legacy_migrated: bool = False
 
     def key_of(self, path: str) -> str:
         """Backend key of the body of ``path``."""
@@ -162,6 +165,7 @@ class Manifest:
                 "state_mirror_version": self.state_mirror_version,
                 "key_prefix": self.key_prefix,
                 "files": files,
+                **({"legacy_migrated": True} if self.legacy_migrated else {}),
             }
         )
 
@@ -196,6 +200,7 @@ class Manifest:
             state_mirror_version=data.get("state_mirror_version") or "unknown",
             updated_at=data.get("updated_at"),
             files=files,
+            legacy_migrated=data.get("legacy_migrated") is True,
         )
 
 
@@ -282,6 +287,13 @@ class _ExportState:
     removed_keys: list[str] = field(default_factory=list)
     # The export left the classifier; its manifest is being written empty.
     retired: bool = False
+    # The export was published completely under its own keys at least once, so
+    # restore no longer reads the keys of the ``entries`` classifier (1.3).
+    legacy_migrated: bool = False
+
+    @property
+    def has_legacy_keys(self) -> bool:
+        return any(member.legacy_key for member in self.export.members)
 
 
 def _covered(path: str, members) -> bool:
@@ -397,6 +409,7 @@ class Publisher:
                 continue
             state.export = Export(name, "", "", manifest.key_prefix, ())
             state.revision = manifest.revision
+            state.legacy_migrated = manifest.legacy_migrated
             state.dirty = True
             state.retired = True
             retired[name] = state
@@ -453,6 +466,7 @@ class Publisher:
             if manifest is not None:
                 state.files = dict(manifest.files)
                 state.revision = manifest.revision
+                state.legacy_migrated = manifest.legacy_migrated
             body = self._manifest(state, epoch, state.revision).to_body()
             written = self._put_control(state.manifest_key, state.stored, body, MANIFEST_HANDLER)
             if written is not None:
@@ -591,6 +605,30 @@ class Publisher:
         for state in self._exports.values():
             waiting.update(state.removed_keys)
         return waiting
+
+    # --- migration from the keys of an ``entries`` classifier ---------------
+
+    def migration_pending(self) -> list[str]:
+        """Exports that restore still reads from the old keys."""
+        return sorted(
+            name
+            for name, state in self._exports.items()
+            if state.has_legacy_keys and not state.legacy_migrated
+        )
+
+    def complete_migration(self) -> list[str]:
+        """Mark every export as migrated; the next manifest write records it.
+
+        Called after a full scan in which every body was written. From the
+        manifest that carries the mark on, restore reads only this owner's own
+        keys. The old keys are left as they are, for a rollback.
+        """
+        pending = self.migration_pending()
+        for name in pending:
+            state = self._exports[name]
+            state.legacy_migrated = True
+            state.dirty = True
+        return pending
 
     # --- commit: write the manifests ---------------------------------------
 
@@ -772,6 +810,7 @@ class Publisher:
             state_mirror_version=self._written_by,
             updated_at=wire.utcnow_iso(),
             files=dict(sorted(state.files.items())),
+            legacy_migrated=state.legacy_migrated,
         )
 
     def _put_control(

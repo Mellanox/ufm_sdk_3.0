@@ -118,6 +118,9 @@ State sharing (classifier `schemaVersion: 2`) and classifier reload add:
   and refused while running.
 - `state_mirror_classifier_reload_failed` — 1 while the classifier file on
   disk was refused and is not the classifier in use.
+- `state_mirror_legacy_migration_pending` — number of exports that restore
+  still reads from the keys of the `entries` classifier (see "Migration from an
+  `entries` classifier"). 0 once the migration is complete.
 
 The Helm chart ships an optional `ServiceMonitor` + `PrometheusRule`
 (`stateMirror.metrics.*`) that alert on these.
@@ -175,6 +178,47 @@ other's directory.
 python -m state_mirror.index --deployment-id <id> show
 python -m state_mirror.index --deployment-id <id> release --owner plugin:<name>
 ```
+
+## Migration from an `entries` classifier
+
+An install that ran with an `entries` classifier has its state under the keys
+that classifier named (for example `ufm:opensm:opensm.conf`). A version 2
+classifier stores the same file under `ufm:<deploymentId>:owner:<owner>:<export>:<key>`.
+To move an existing install, each member names its old key:
+
+```yaml
+exports:
+  - name: opensm
+    root: /opt/ufm/files/conf/opensm
+    members:
+      - {path: opensm.conf, handler: blob, legacyKey: "ufm:opensm:opensm.conf"}
+  - name: plugins
+    source: /opt/ufm/files/conf/plugins
+    handler: directory
+    recursive: true
+    legacyKey: "ufm:cfg:plugins:"   # for a directory: the old key prefix
+```
+
+- **Restore** reads the old key of a member while its export is not migrated.
+  A body that already exists under the new key wins over the old one; for a
+  directory the old children are restored first and the new children on top.
+- **The sidecar** then publishes every file under the new keys, as on any
+  start. After the first full scan in which every write succeeded it records
+  `legacy_migrated: true` in the export manifest. From then on restore reads
+  only the new keys, so a file deleted later does not come back.
+- **The old keys are never written or deleted.** A release that is rolled back
+  to the `entries` classifier restores from them and gets the state as it was
+  at the upgrade. Changes made after the upgrade are not in the old keys.
+  Removing the old keys is a manual step, to be done when a rollback is no
+  longer wanted.
+- A run that stops at any point can be started again: until the mark is
+  written the old keys still hold the complete state.
+- One limit: if the pod stops before the mark is written, a file that was
+  deleted in that short time comes back from its old key at the next start.
+- `legacyKey` can stay in the classifier after the migration and can be removed
+  in a later release; the mark is kept in the manifest.
+- A member without `legacyKey` is never read from an old key, and a new install
+  has nothing under the old keys, so the same classifier serves both.
 
 ## Configuration (environment)
 
