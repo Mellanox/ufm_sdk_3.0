@@ -1,0 +1,27 @@
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# Schema version 2 classifier for a plugin pod that owns its /config and /data
+# and imports the UFM export "opensm" into a read-only view. The view must be
+# inside one of viewRoots, which are the directories mounted for imported files.
+schemaVersion: 2
+deploymentId: cw-fabric-a-ufm-1
+owner:
+  type: plugin
+  name: port-warden
+viewRoots:
+  - /opt/ufm/files/conf/opensm
+exports:
+  - name: config
+    root: /config
+    members:
+      - {path: ., handler: directory, recursive: true}
+  - name: data
+    root: /data
+    members:
+      - {path: ., handler: directory, recursive: true}
+imports:
+  - name: opensm-config
+    owner: {type: ufm}
+    export: opensm
+    destination: /opt/ufm/files/conf/opensm
+    required: true
