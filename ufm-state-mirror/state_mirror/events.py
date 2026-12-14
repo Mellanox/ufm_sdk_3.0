@@ -30,10 +30,21 @@ Events can be missed while there is no connection, so:
 On ConfigMaps the listener watches the manifest objects of the deployment. A
 watch is ended by the API server after ``WATCH_TIMEOUT_S`` and started again,
 which also ends a connection that died without a word.
+
+On Redis/Valkey the owner announces a manifest on a channel, by the script that
+writes it (:meth:`state_mirror.store.RedisStore.put_if_unchanged`). The listener
+subscribes to the channel of every owner it imports from, on a connection of
+its own. redis-py 5.0.8 makes a lost subscription connection again and
+subscribes again without telling the caller (``PubSub.on_connect``), and what
+was announced in between is gone. So the listener does not leave it to the
+library: a connection that fails, or that the library made again, ends the
+session, and the next one starts with a full check as every connection does. A
+connection that died without a word is found by a ping that gets no answer.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -44,6 +55,7 @@ from typing import Callable, Hashable, Iterator, Optional, Union
 
 from state_mirror import keys
 from state_mirror.k8s_errors import classify_k8s_error
+from state_mirror.redis_errors import classify_redis_error
 from state_mirror.store import (
     DEPLOYMENT_LABEL,
     KEY_ANNOTATION,
@@ -52,6 +64,7 @@ from state_mirror.store import (
     MANAGED_BY_VALUE,
     ConfigMapApi,
     ConfigMapStore,
+    RedisStore,
     Store,
 )
 from state_mirror.subscriber_loop import Subscriber, Targets
@@ -74,7 +87,19 @@ RETRY_FORBIDDEN_S = 300.0
 # How often an idle listener looks whether the imports changed or it must stop.
 IDLE_S = 1.0
 
+# Redis/Valkey: how long one read waits, how often the connection is pinged
+# and how long the answer may take.
+READ_WAIT_S = 1.0
+PING_INTERVAL_S = 10.0
+PING_TIMEOUT_S = 10.0
+# How long the server may take to confirm a subscription.
+SUBSCRIBE_TIMEOUT_S = 10.0
+
 REASON_FORBIDDEN = "forbidden"
+
+
+class EventsError(Exception):
+    """The connection of a listener is of no use any more."""
 
 
 class _Ready:
@@ -141,6 +166,115 @@ class ConfigMapEvents(EventSource):
 
     def reason(self, exc: BaseException) -> str:
         return classify_k8s_error(exc)
+
+
+class RedisEvents(EventSource):
+    """Subscribe to the channel of every owner the imports read from."""
+
+    name = "Redis/Valkey channel"
+
+    def __init__(
+        self,
+        client,
+        *,
+        open_session: Optional[Callable[[], object]] = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ):
+        self._open = open_session or (lambda: _redis_session(client))
+        self._monotonic = monotonic
+
+    def scope(self, targets: Targets) -> Hashable:
+        return (targets.deployment_id, targets.owners)
+
+    def listen(self, targets: Targets) -> Iterator[Union[str, None, _Ready]]:
+        deployment_id = targets.deployment_id
+        owners = {keys.events_channel(deployment_id, owner): owner for owner in targets.owners}
+        session = self._open()
+        try:
+            session.subscribe(*sorted(owners))
+            self._confirm(session, set(owners))
+            pinged = self._monotonic()
+            yield READY
+            waiting_since: Optional[float] = None
+            while True:
+                message = session.get_message(timeout=READ_WAIT_S)
+                if getattr(session, "reconnected", False):
+                    raise EventsError(
+                        "the connection was lost and made again; events may have been missed"
+                    )
+                kind = message["type"] if message else None
+                if kind == "pong":
+                    waiting_since = None
+                if kind != "message":
+                    yield None
+                else:
+                    owner = owners.get(_text(message["channel"]))
+                    if owner is not None:
+                        yield from self._announced(targets, owner, message["data"])
+                now = self._monotonic()
+                if waiting_since is not None and now - waiting_since > PING_TIMEOUT_S:
+                    raise EventsError(f"no answer to a ping for {PING_TIMEOUT_S:.0f}s")
+                if waiting_since is None and now - pinged >= PING_INTERVAL_S:
+                    session.ping()
+                    pinged = waiting_since = now
+        finally:
+            try:
+                session.close()
+            except Exception as exc:
+                log.debug("import events: closing the subscription failed: %s", exc)
+
+    def _confirm(self, session, channels: set[str]) -> None:
+        """Wait until the server confirmed every subscription."""
+        deadline = self._monotonic() + SUBSCRIBE_TIMEOUT_S
+        while channels:
+            message = session.get_message(timeout=READ_WAIT_S)
+            if message and message["type"] == "subscribe":
+                channels.discard(_text(message["channel"]))
+            elif self._monotonic() > deadline:
+                raise EventsError(
+                    f"the subscription was not confirmed in {SUBSCRIBE_TIMEOUT_S:.0f}s"
+                )
+
+    @staticmethod
+    def _announced(targets: Targets, owner: str, payload) -> Iterator[str]:
+        """Manifest keys an announcement of ``owner`` is about."""
+        try:
+            export = json.loads(payload)["export"]
+            if not isinstance(export, str):
+                raise ValueError("export is not a string")
+        except (ValueError, TypeError, KeyError) as exc:
+            # Not what a publisher of this version sends. Something changed at
+            # this owner: check every export that is imported from it.
+            log.debug("import events: announcement of %s cannot be read: %s", owner, exc)
+            for other, export in sorted(targets.exports):
+                if other == owner:
+                    yield keys.manifest_key(targets.deployment_id, owner, export)
+            return
+        yield keys.manifest_key(targets.deployment_id, owner, export)
+
+    def reason(self, exc: BaseException) -> str:
+        reason = classify_redis_error(exc)
+        return REASON_FORBIDDEN if reason in ("noperm", "noauth") else reason
+
+
+def _text(value) -> str:
+    return value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
+
+
+def _redis_session(client):
+    """A subscription connection of ``client`` that tells when it was made again."""
+    from redis.client import PubSub
+
+    class Session(PubSub):
+        reconnected = False
+
+        def on_connect(self, connection) -> None:
+            # Called by redis-py when it made a lost connection again, before
+            # it subscribes again. Not called for the first connection.
+            self.reconnected = True
+            super().on_connect(connection)
+
+    return Session(client.connection_pool)
 
 
 @dataclass
@@ -293,6 +427,8 @@ def source_for(store: Store) -> Optional[EventSource]:
     """The event source of the backend behind ``store``; ``None`` if it has none."""
     if isinstance(store, ConfigMapStore):
         return ConfigMapEvents(store.api)
+    if isinstance(store, RedisStore):
+        return RedisEvents(store.client)
     return None
 
 
