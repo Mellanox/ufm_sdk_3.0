@@ -62,8 +62,8 @@ below its view root, not the view root itself.
 Nothing below the view root is reached through a symbolic link: every
 directory is opened by descriptor without following links.
 
-This module holds the single pass. The loop, the checkpoint and the events are
-built on top of it.
+This module holds the single pass. The loop that repeats it, with its
+checkpoint, is :mod:`state_mirror.subscriber_loop`.
 """
 
 from __future__ import annotations
@@ -154,12 +154,59 @@ def staging_path(view_root: str, name: str) -> str:
     return os.path.join(view_root, PRIVATE_DIR, STAGING_DIR, name)
 
 
-def import_once(store: Store, classifier: Classifier, imported: Import) -> ImportResult:
+def import_once(
+    store: Store,
+    classifier: Classifier,
+    imported: Import,
+    *,
+    manifest: Optional[Manifest] = None,
+    quiet: bool = False,
+) -> ImportResult:
     """Run one pass of ``imported`` and return what changed in its view.
+
+    ``manifest`` is the manifest to apply, as :func:`read_import_manifest`
+    returned it; without it the pass reads the manifest itself. With ``quiet``
+    a failure is logged at DEBUG only: a caller that repeats the pass reports a
+    failure once, not on every repetition.
 
     Raises :class:`ImportFailed` when the pass could not be applied.
     """
-    return _Pass(store, classifier, imported).run()
+    return _Pass(store, classifier, imported, quiet=quiet).run(manifest)
+
+
+def read_import_manifest(
+    store: Store, classifier: Classifier, imported: Import, *, quiet: bool = False
+) -> Manifest:
+    """Read and verify the manifest ``imported`` copies from; change nothing.
+
+    Raises :class:`ImportFailed` as :func:`import_once` does, for an import that
+    cannot run as configured, a manifest that is missing, not published yet or
+    corrupt, and a backend that cannot be read.
+    """
+    one_pass = _Pass(store, classifier, imported, quiet=quiet)
+    one_pass._layout()
+    return one_pass._read_manifest()
+
+
+def import_layout(classifier: Classifier, imported: Import) -> tuple[str, list[str]]:
+    """The view root of ``imported`` and the parts of its destination below it.
+
+    Raises :class:`ImportFailed` with ``REASON_CONFIG`` on a wrong layout.
+    """
+    return _Pass(None, classifier, imported, quiet=True)._layout()
+
+
+def open_private_dir(view_root: str, name: str) -> int:
+    """Open ``<view root>/.state-mirror/<name>``, making it; the caller closes it.
+
+    The directory is for the sidecar only (mode 0700) and is never reached
+    through a symbolic link.
+    """
+    root_fd = os.open(view_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        return _open_dir(root_fd, [PRIVATE_DIR, name], create=True, mode=PRIVATE_DIR_MODE)
+    finally:
+        os.close(root_fd)
 
 
 def _split(path: str) -> list[str]:
@@ -189,8 +236,11 @@ def _selected(path: str, patterns: tuple[str, ...]) -> bool:
 
 
 class _Pass:
-    def __init__(self, store: Store, classifier: Classifier, imported: Import):
+    def __init__(
+        self, store: Optional[Store], classifier: Classifier, imported: Import, quiet: bool = False
+    ):
         self.store = store
+        self.quiet = quiet
         self.imported = imported
         self.name = imported.name
         self.deployment_id = classifier.deployment_id
@@ -199,14 +249,17 @@ class _Pass:
         self._staged: dict[str, str] = {}  # path -> file name in the staging directory
 
     def _fail(self, reason: str, message: str, level: int = logging.ERROR) -> ImportFailed:
+        if self.quiet:
+            level = logging.DEBUG
         log.log(level, "import %s failed [%s]: %s", self.name, reason, message)
         return ImportFailed(self.name, reason, message)
 
     # --- the pass --------------------------------------------------------
 
-    def run(self) -> ImportResult:
+    def run(self, manifest: Optional[Manifest] = None) -> ImportResult:
         view_root, parts = self._layout()
-        manifest = self._read_manifest()
+        if manifest is None:
+            manifest = self._read_manifest()
         files = self._select(manifest)
         try:
             root_fd = os.open(view_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
