@@ -440,7 +440,9 @@ publishing.
 - **Full check**, every `STATE_MIRROR_IMPORT_RECONCILE_SECONDS` (default 60):
   run the pass whatever the manifest says. The pass compares every file of the
   view with the manifest by content, so a file that was changed or removed by
-  hand is repaired. The first check after a start is a full check.
+  hand is repaired. The first check after a start is a full check. A full
+  check that failed is repeated at the next poll: a poll that finds the
+  manifest unchanged does not stand in for it.
 - A failed check changes nothing. The view and the checkpoint stay as they
   are and the next poll tries again, so the loop runs through a backend outage
   and recovers without a restart. A failure is logged once when it starts or
@@ -451,6 +453,26 @@ publishing.
 - A classifier reload switches the loop to the new imports. An import that did
   not change keeps its state; a new or changed one starts with a full check.
   The files of an import that was removed stay in its view.
+
+**Events.** A change reaches a view sooner than the next poll when the backend
+announces it. An event carries no state. It only brings the next check of the
+import forward, and that check reads the manifest as every other check does,
+so a lost, repeated or unrelated event cannot make a view wrong.
+
+- On ConfigMaps the sidecar watches the manifest objects of its deployment
+  (labels `state-mirror.nvidia.com/deployment` and
+  `state-mirror.nvidia.com/kind=manifest`). This needs the `watch` verb on
+  ConfigMaps. The API server ends a watch after 5 minutes and the sidecar
+  starts the next one, which also ends a connection that died silently.
+- Events can be missed while there is no connection. So the sidecar connects
+  first and runs a full check of every import after it, in that order, and
+  does the same every time the connection is made again (also after "resource
+  version too old", HTTP 410).
+- The poll keeps running. When events are switched off
+  (`STATE_MIRROR_IMPORT_EVENTS=off`), not permitted (HTTP 403) or failing, a
+  change is found within the poll interval. This is logged once, not on every
+  attempt. A connection that failed is tried again after 1 second, doubling
+  up to 30; one that is not permitted is tried again every 5 minutes.
 
 **Checkpoint.** The (epoch, revision) of the manifest that was applied last is
 kept per import in `<view root>/.state-mirror/checkpoint/<import name>.json`,
@@ -528,6 +550,7 @@ exports:
 | `STATE_MIRROR_DELETE_GRACE_SECONDS` | `10` | Time between a file leaving its export manifest and the delete of its stored body. |
 | `STATE_MIRROR_IMPORT_POLL_SECONDS` | `2` | How often the manifest of each import is read to find a change. |
 | `STATE_MIRROR_IMPORT_RECONCILE_SECONDS` | `60` | How often every file of each view is compared with its manifest. |
+| `STATE_MIRROR_IMPORT_EVENTS` | `auto` | `auto`: hear of a new manifest from the backend, sooner than the poll. `off`: poll only. |
 | `POD_UID` | `$HOSTNAME` | Written to the publisher record, to tell which pod holds the epoch. |
 | `STATE_MIRROR_VIEW_ROOTS` | _(none)_ | Directories an import may write its view below, separated by `:`. The chart sets it to the volumes it mounts for imports. Without it every import is refused. |
 | `STATE_MIRROR_DEPLOYMENT_ID` | _(none)_ | Default of `--deployment-id` for `python -m state_mirror.index`. |

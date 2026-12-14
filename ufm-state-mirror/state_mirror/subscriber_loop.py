@@ -97,6 +97,18 @@ IN_FLIGHT_RETRY_PAUSE_S = 0.2
 IN_FLIGHT_WARN_AFTER = 5
 
 
+@dataclass(frozen=True)
+class Targets:
+    """What the imports of a classifier read: its deployment and (owner, export) pairs."""
+
+    deployment_id: str
+    exports: frozenset[tuple[str, str]]
+
+    @property
+    def owners(self) -> frozenset[str]:
+        return frozenset(owner for owner, _export in self.exports)
+
+
 @dataclass
 class ImportStatus:
     """Where one import stands. Read by readiness and metrics."""
@@ -214,6 +226,17 @@ class Subscriber:
         """Backend keys of the manifests the imports read."""
         with self._lock:
             return frozenset(self._manifest_key(state.imported) for state in self._states.values())
+
+    def targets(self) -> "Targets":
+        """Deployment and (owner, export) pairs the imports read, for the event listener."""
+        with self._lock:
+            return Targets(
+                self._classifier.deployment_id or "",
+                frozenset(
+                    (state.imported.owner.label, state.imported.export)
+                    for state in self._states.values()
+                ),
+            )
 
     def wake_manifest(self, key: str) -> bool:
         """Check now the imports that read the manifest ``key``; False if none does."""
