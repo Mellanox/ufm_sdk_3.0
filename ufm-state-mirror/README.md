@@ -443,6 +443,13 @@ publishing.
   hand is repaired. The first check after a start is a full check. A full
   check that failed is repeated at the next poll: a poll that finds the
   manifest unchanged does not stand in for it.
+- **A file that is already right is not touched.** The pass compares each
+  local file with the manifest entry by content. A file with the listed
+  content is not written again: its inode and modification time stay, and a
+  file watcher on the view sees nothing. A wrong mode alone is set without
+  writing the file. No directory and no checkpoint is written either. The
+  loop counts, per import, files left `unchanged`, files `written` and files
+  `removed`, and the polls that did not need a pass at all.
 - A failed check changes nothing. The view and the checkpoint stay as they
   are and the next poll tries again, so the loop runs through a backend outage
   and recovers without a restart. A failure is logged once when it starts or
