@@ -41,3 +41,36 @@ spec:
               the sidecar log). The running sidecar keeps the previous
               classifier, but with an invalid classifier the pod will not
               start after its next restart. Fix the classifier.
+        - alert: StateMirrorRequiredImportNotSynced
+          expr: |
+            state_mirror_import_required == 1 and state_mirror_import_synced == 0
+          for: 5m
+          labels:
+            severity: critical
+            component: state-mirror
+          annotations:
+            summary: "StateMirror required import {{ $labels.import }} is not in sync"
+            description: >-
+              The view of the required import {{ $labels.import }} has not been
+              equal to a complete manifest of its owner for 5m since the
+              sidecar started. Until it is, a starting pod is not ready. See
+              state_mirror_import_failures_total for the reason: the owner has
+              not published the export (not_published), the backend cannot be
+              read (backend), a file is missing in the backend (body_missing),
+              or the owner cannot publish one of its files, which keeps its
+              manifest incomplete (state_mirror_import_complete is 0).
+        - alert: StateMirrorImportLagging
+          expr: |
+            state_mirror_import_lag_seconds > 120
+          for: 2m
+          labels:
+            severity: warning
+            component: state-mirror
+          annotations:
+            summary: "StateMirror import {{ $labels.import }} is behind its owner"
+            description: >-
+              No check of the import {{ $labels.import }} has succeeded for more
+              than 120s, for 2m (so for about 4m in all). The view keeps its
+              last good copy and the pod stays ready, but changes of the owner
+              do not reach it. See state_mirror_import_failures_total for the
+              reason and state_mirror_backend_reachable for the backend.

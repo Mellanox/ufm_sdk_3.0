@@ -62,3 +62,35 @@ def test_classifier_reload_failed_alert_is_shipped():
     assert alert["expr"].strip() == "state_mirror_classifier_reload_failed == 1"
     assert alert["labels"]["severity"] == "critical"
     assert "next restart" in alert["annotations"]["description"]
+
+
+def test_required_import_not_synced_alert_is_shipped():
+    alert = _alert("StateMirrorRequiredImportNotSynced")
+    assert (
+        alert["expr"].strip()
+        == "state_mirror_import_required == 1 and state_mirror_import_synced == 0"
+    )
+    assert alert["for"] == "5m"
+    assert alert["labels"]["severity"] == "critical"
+    assert alert["labels"]["component"] == "state-mirror"
+    assert "{{ $labels.import }}" in alert["annotations"]["summary"]
+    assert "state_mirror_import_failures_total" in alert["annotations"]["description"]
+
+
+def test_import_lagging_alert_is_shipped():
+    alert = _alert("StateMirrorImportLagging")
+    assert alert["expr"].strip() == "state_mirror_import_lag_seconds > 120"
+    assert alert["for"] == "2m"
+    assert alert["labels"]["severity"] == "warning"
+    assert "stays ready" in alert["annotations"]["description"]
+    assert "about 4m" in alert["annotations"]["description"]
+
+
+def test_alerts_use_metrics_that_the_sidecar_exports():
+    from state_mirror.health import HealthState, render_metrics
+
+    exported = render_metrics(HealthState())
+    for name in ("StateMirrorRequiredImportNotSynced", "StateMirrorImportLagging"):
+        for word in _alert(name)["expr"].replace("(", " ").split():
+            if word.startswith("state_mirror_"):
+                assert f"# TYPE {word} " in exported
