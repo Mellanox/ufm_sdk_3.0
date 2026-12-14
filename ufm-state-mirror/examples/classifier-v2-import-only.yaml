@@ -8,11 +8,11 @@ owner:
   type: plugin
   name: log-streamer
 viewRoots:
-  - /opt/ufm/files/conf/opensm
+  - /views
 imports:
   - name: opensm-config
     owner: {type: ufm}
     export: opensm
-    destination: /opt/ufm/files/conf/opensm
+    destination: /views/opensm
     include: [opensm.conf]
     required: true

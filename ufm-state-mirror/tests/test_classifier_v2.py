@@ -34,7 +34,9 @@ EXAMPLES = os.path.join(COMPONENT_ROOT, "examples")
 
 UFM_PREFIX = "ufm:fabric-a:owner:ufm:"
 PLUGIN_PREFIX = "ufm:fabric-a:owner:plugin:port-warden:"
-VIEW = "/opt/ufm/files/conf/opensm"
+# A view root is a volume of the sidecar; an import has its own directory below it.
+VIEW_ROOT = "/views"
+VIEW = "/views/opensm"
 
 
 def _ufm_doc(**over):
@@ -73,7 +75,7 @@ def _plugin_doc(**over):
         "schemaVersion": 2,
         "deploymentId": "fabric-a",
         "owner": {"type": "plugin", "name": "port-warden"},
-        "viewRoots": [VIEW],
+        "viewRoots": [VIEW_ROOT],
         "exports": [
             {
                 "name": "config",
@@ -355,10 +357,7 @@ class TestEntriesClassifierUnchanged:
 class TestValidationErrors:
     # 1 -- two imports have the same name.
     def test_01_duplicate_import_name(self):
-        doc = _plugin_doc(
-            viewRoots=[VIEW, "/views"],
-            imports=[_import(), _import(destination="/views/other")],
-        )
+        doc = _plugin_doc(imports=[_import(), _import(destination="/views/other")])
         _rejects(doc, "import 'opensm-config': duplicate import name")
 
     # 2 -- two import destinations are equal, or one is inside the other.
@@ -412,12 +411,13 @@ class TestValidationErrors:
     # 6 -- a path is both export and import.
     @pytest.mark.parametrize("destination", ["/config", "/config/opensm"])
     def test_06_import_destination_inside_an_export(self, destination):
-        doc = _plugin_doc(viewRoots=["/config"], imports=[_import(destination=destination)])
+        doc = _plugin_doc(viewRoots=["/"], imports=[_import(destination=destination)])
         _rejects(doc, "overlaps '/config', which export 'config' publishes")
 
     def test_06_export_inside_an_import_destination(self):
-        doc = _plugin_doc(viewRoots=["/"], imports=[_import(destination="/")])
-        _rejects(doc, "overlaps '/config', which export 'config' publishes")
+        doc = _plugin_doc(viewRoots=["/"], imports=[_import(destination="/config")])
+        doc["exports"][0]["root"] = "/config/sub"
+        _rejects(doc, "overlaps '/config/sub', which export 'config' publishes")
 
     # 7 -- schemaVersion is missing or is not 2 while exports or imports is present.
     @pytest.mark.parametrize("version", [None, 1, "2", True])
@@ -588,7 +588,7 @@ class TestValidationErrors:
     def test_16_destination_outside_view_roots(self):
         _rejects(
             _plugin_doc(imports=[_import(destination="/opt/ufm/files/conf/telemetry")]),
-            "is not inside any of 'viewRoots' \\(/opt/ufm/files/conf/opensm\\)",
+            "is not inside any of 'viewRoots' \\(/views\\)",
         )
 
     def test_16_no_view_roots(self):
@@ -723,6 +723,31 @@ class TestValidationErrors:
     def test_21_unknown_notify_field(self):
         doc = _plugin_doc(imports=[_import(notify={"retries": 3})])
         _rejects(doc, "notify: unknown field 'retries'")
+
+    # 22 -- an import destination is a view root itself, or is inside the
+    # directory of the view root that the sidecar keeps for staging.
+    def test_22_destination_is_a_view_root(self):
+        _rejects(
+            _plugin_doc(imports=[_import(destination=VIEW_ROOT)]),
+            "import 'opensm-config': destination '/views' is a view root itself",
+        )
+
+    def test_22_destination_is_another_view_root(self):
+        doc = _plugin_doc(
+            viewRoots=[VIEW_ROOT, "/views/nested"], imports=[_import(destination="/views/nested")]
+        )
+        _rejects(doc, "destination '/views/nested' is a view root itself")
+
+    @pytest.mark.parametrize("destination", ["/views/.state-mirror", "/views/.state-mirror/x"])
+    def test_22_destination_inside_the_reserved_directory(self, destination):
+        _rejects(
+            _plugin_doc(imports=[_import(destination=destination)]),
+            "is inside the reserved directory '/views/.state-mirror'",
+        )
+
+    def test_22_a_name_that_only_starts_like_the_reserved_directory_is_accepted(self):
+        doc = _plugin_doc(imports=[_import(destination="/views/.state-mirror-copy")])
+        assert Classifier.from_dict(doc).imports[0].destination == "/views/.state-mirror-copy"
 
     def test_every_problem_is_reported_in_one_error(self):
         doc = _plugin_doc(
