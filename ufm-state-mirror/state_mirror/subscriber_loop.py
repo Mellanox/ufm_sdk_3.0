@@ -115,8 +115,16 @@ class ImportStatus:
     """Where one import stands. Read by readiness and metrics."""
 
     name: str
+    # Whether the classifier marks the import as required.
+    required: bool = False
     # (epoch, revision) of the manifest that was applied last; None before the first.
     applied: Optional[tuple[int, int]] = None
+    # Whether that manifest was complete; None until a pass ran in this process.
+    complete: Optional[bool] = None
+    # Since this process started, a pass compared every file of the view with a
+    # complete manifest and left the view equal to it. A checkpoint of an
+    # earlier run does not count: it says what was applied, not what is there.
+    synced: bool = False
     # Wall-clock time of the last check that found the view up to date or made it so.
     last_success_at: Optional[float] = None
     # Reason of the last check if it failed, else None.
@@ -167,6 +175,7 @@ class Subscriber:
         monotonic: Callable[[], float] = time.monotonic,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
+        on_status: Optional[Callable[[list[ImportStatus]], None]] = None,
     ):
         if poll_interval_s <= 0 or reconcile_interval_s <= 0:
             raise ValueError("the poll and the reconcile interval must be positive")
@@ -176,6 +185,7 @@ class Subscriber:
         self._monotonic = monotonic
         self._clock = clock
         self._sleep = sleep
+        self._on_status = on_status
         self._lock = threading.Lock()
         self._classifier = classifier
         self._states: dict[str, _State] = {}
@@ -200,7 +210,9 @@ class Subscriber:
                 if current is not None and current.imported == imported:
                     states[imported.name] = current
                 else:
-                    states[imported.name] = _State(imported, ImportStatus(imported.name))
+                    states[imported.name] = _State(
+                        imported, ImportStatus(imported.name, required=imported.required)
+                    )
             removed = sorted(set(self._states) - set(states))
             replaced = [old for name, old in self._states.items() if states.get(name) is not old]
             for old in replaced:
@@ -209,6 +221,7 @@ class Subscriber:
             self._states = states
         for name in removed:
             log.info("import %s was removed from the classifier; its view is left as it is", name)
+        self._report()
         # A pass that waits for the backend stops before it changes the view. A
         # pass that is changing it is waited for, so that when this returns
         # nothing writes to the view of an import that is gone. The wait is for
@@ -353,12 +366,15 @@ class Subscriber:
             return False, None
         except ImportFailed as failure:
             self._failed(state, failure.reason, str(failure))
+            self._report()
             return False, None
         except Exception as exc:
             log.exception("import %s: check failed unexpectedly", name)
             self._failed(state, REASON_INTERNAL, str(exc))
+            self._report()
             return False, None
         self._succeeded(state, result)
+        self._report()
         return True, result
 
     def _check(self, state: _State, classifier: Classifier, full: bool) -> Optional[ImportResult]:
@@ -425,6 +441,7 @@ class Subscriber:
 
     def _succeeded(self, state: _State, result: Optional[ImportResult]) -> None:
         status = state.status
+        synced = False
         with self._lock:
             recovered = status.failure
             status.failure = None
@@ -433,11 +450,24 @@ class Subscriber:
             if result is None:
                 status.unchanged_checks_total += 1
             else:
+                # The pass compared every file of the view with the manifest.
                 status.passes_total += 1
+                status.complete = result.complete
+                if result.complete and not status.synced:
+                    status.synced = True
+                    synced = True
                 status.files_unchanged_total += result.unchanged
                 status.files_written_total += len(result.created) + len(result.updated)
                 status.files_removed_total += len(result.removed)
             state.warned_in_flight = False
+        if synced:
+            log.info(
+                "import %s is in sync: the view equals the complete manifest of revision %s, "
+                "epoch %s",
+                status.name,
+                status.applied[1] if status.applied else "none",
+                status.applied[0] if status.applied else "none",
+            )
         if recovered is not None:
             log.info(
                 "import %s recovered (was failing: %s); revision %s, epoch %s",
@@ -473,13 +503,20 @@ class Subscriber:
 
     # --- for readiness and metrics ---------------------------------------
 
+    def _report(self) -> None:
+        if self._on_status is not None:
+            self._on_status(list(self.status().values()))
+
     def status(self) -> dict[str, ImportStatus]:
         """A copy of the status of every import, by name."""
         with self._lock:
             return {
                 name: ImportStatus(
                     name=state.status.name,
+                    required=state.status.required,
                     applied=state.status.applied,
+                    complete=state.status.complete,
+                    synced=state.status.synced,
                     last_success_at=state.status.last_success_at,
                     failure=state.status.failure,
                     consecutive_failures=state.status.consecutive_failures,
@@ -593,11 +630,17 @@ def _write_checkpoint(classifier: Classifier, imported: Import, applied: tuple[i
         os.close(dir_fd)
 
 
-def subscriber_from_env(classifier: Classifier, store: Store) -> Subscriber:
+def subscriber_from_env(
+    classifier: Classifier,
+    store: Store,
+    *,
+    on_status: Optional[Callable[[list[ImportStatus]], None]] = None,
+) -> Subscriber:
     """A subscriber with the intervals of the environment."""
     return Subscriber(
         classifier,
         store,
+        on_status=on_status,
         poll_interval_s=float(
             os.environ.get("STATE_MIRROR_IMPORT_POLL_SECONDS", DEFAULT_POLL_INTERVAL_S)
         ),
