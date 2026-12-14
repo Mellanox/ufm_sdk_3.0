@@ -13,6 +13,7 @@
 """Shared fixtures for the state_mirror unit tests."""
 
 import fnmatch
+import queue
 
 import pytest
 
@@ -109,6 +110,17 @@ def fake_redis():
     return FakeRedis()
 
 
+class _FakeWatch:
+    END = object()
+
+    def __init__(self, label_selector):
+        self.wanted = dict(term.split("=", 1) for term in label_selector.split(",") if term)
+        self.queue = queue.Queue()
+
+    def selects(self, labels):
+        return all(labels.get(label) == value for label, value in self.wanted.items())
+
+
 class FakeConfigMapApi:
     """In-memory CoreV1-ish ConfigMap API for unit tests."""
 
@@ -117,6 +129,11 @@ class FakeConfigMapApi:
         self.next_resource_version = 1
         self.before_cas = None
         self.list_selectors = []
+        self.watches = []
+        self.watch_calls = []
+        self.watch_error = None  # raised by the next watch_cms
+        self.watch_muted = False  # a write is not announced: an event that was lost
+        self.closed = False
 
     def read_cm(self, name):
         obj = self.objs.get(name)
@@ -131,6 +148,7 @@ class FakeConfigMapApi:
         }
 
     def write_cm(self, name, *, labels, annotations, data, binary_data):
+        kind = "MODIFIED" if name in self.objs else "ADDED"
         self.objs[name] = {
             "resource_version": str(self.next_resource_version),
             "labels": dict(labels),
@@ -139,6 +157,8 @@ class FakeConfigMapApi:
             "binary_data": dict(binary_data),
         }
         self.next_resource_version += 1
+        if not self.watch_muted:
+            self._announce(kind, name, self.objs[name])
 
     def write_cm_cas(
         self,
@@ -167,7 +187,50 @@ class FakeConfigMapApi:
         return True
 
     def delete_cm(self, name):
-        self.objs.pop(name, None)
+        obj = self.objs.pop(name, None)
+        if obj is not None:
+            self._announce("DELETED", name, obj)
+
+    # --- watch -------------------------------------------------------------
+
+    def watch_cms(self, label_selector, *, timeout_s):
+        """One watch. The test ends it (``end_watches``) or makes it fail."""
+        self.watch_calls.append(label_selector)
+        if self.watch_error is not None:
+            raise self.watch_error
+        watch = _FakeWatch(label_selector)
+        self.watches.append(watch)
+        try:
+            yield None
+            while True:
+                try:
+                    item = watch.queue.get(timeout=0.02)
+                except queue.Empty:
+                    if self.closed:
+                        return
+                    continue
+                if item is _FakeWatch.END:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            self.watches.remove(watch)
+
+    def _announce(self, kind, name, obj):
+        for watch in list(self.watches):
+            if watch.selects(obj["labels"]):
+                watch.queue.put(
+                    {"type": kind, "name": name, "annotations": dict(obj["annotations"])}
+                )
+
+    def end_watches(self, error=None):
+        """End every open watch, as the API server does; with ``error``, make it fail."""
+        for watch in list(self.watches):
+            watch.queue.put(_FakeWatch.END if error is None else error)
+
+    def close(self):
+        self.closed = True
 
     def list_cms(self, label_selector):
         wanted = dict(term.split("=", 1) for term in label_selector.split(",") if term)
@@ -189,7 +252,9 @@ class FakeConfigMapApi:
 
 @pytest.fixture
 def cm_api():
-    return FakeConfigMapApi()
+    api = FakeConfigMapApi()
+    yield api
+    api.close()
 
 
 @pytest.fixture
