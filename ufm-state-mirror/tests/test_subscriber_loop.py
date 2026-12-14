@@ -41,8 +41,9 @@ from test_subscriber import (
     _snapshot,
 )
 
-from state_mirror import subscriber, subscriber_loop, wire
+from state_mirror import health, subscriber, subscriber_loop, wire
 from state_mirror.classifier import Classifier
+from state_mirror.events import EventsStatus
 from state_mirror.health import HealthState, handle_request, render_metrics
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import read_manifest
@@ -881,6 +882,205 @@ class TestReadiness:
         sub.run_once(now=0.0)
 
         assert "state_mirror_ready 1" in render_metrics(state)
+
+
+def _metric(state, name, now=None, **labels):
+    """Value of one series of /metrics."""
+    wanted = name
+    if labels:
+        ordered = sorted(labels.items(), key=lambda item: item[0] != "import")
+        wanted += "{" + ",".join(f'{key}="{value}"' for key, value in ordered) + "}"
+    for line in render_metrics(state, now=now).splitlines():
+        if line.rsplit(" ", 1)[0] == wanted:
+            return float(line.rsplit(" ", 1)[1])
+    raise AssertionError(f"no series {wanted}")
+
+
+class TestMetrics:
+    @pytest.fixture
+    def clock(self):
+        return [1000.0]
+
+    @pytest.fixture
+    def state(self):
+        return _ready_state()
+
+    @pytest.fixture
+    def sub(self, owner, views, state, clock):
+        self.store = _DownStore(owner.store)
+        classifier, _imported = _plugin(views, required=True)
+        return Subscriber(
+            classifier,
+            self.store,
+            poll_interval_s=POLL,
+            reconcile_interval_s=FULL,
+            sleep=lambda _seconds: None,
+            clock=lambda: clock[0],
+            on_status=state.set_imports,
+        )
+
+    def test_reasons_of_the_counter_are_those_of_the_loop(self):
+        assert health.IMPORT_FAILURE_REASONS == subscriber_loop.FAILURE_REASONS
+
+    def test_import_that_never_succeeded(self, owner, sub, state, clock):
+        self.store.down = True
+        sub.run_once(now=0.0)
+        clock[0] += 30
+
+        def value(name, **labels):
+            return _metric(state, name, now=clock[0], **{"import": "ufm-conf", **labels})
+
+        assert value("state_mirror_import_required") == 1
+        assert value("state_mirror_import_synced") == 0
+        assert value("state_mirror_import_complete") == 0
+        assert value("state_mirror_import_failing") == 1
+        assert value("state_mirror_import_applied_revision") == 0
+        assert value("state_mirror_import_lag_seconds") == 30  # since it started
+        assert value("state_mirror_import_last_check_timestamp_seconds") == 0
+        assert value("state_mirror_import_failures_total", reason="backend") == 1
+        assert value("state_mirror_import_failures_total", reason="body_missing") == 0
+        assert value("state_mirror_import_full_check_failures_total") == 1
+        assert _metric(state, "state_mirror_imports_ready") == 0
+        assert _metric(state, "state_mirror_ready") == 0
+
+    def test_import_in_sync(self, owner, sub, state, clock):
+        sub.run_once(now=0.0)
+        epoch, revision = _applied(owner)
+
+        def value(name, **labels):
+            return _metric(state, name, now=clock[0], **{"import": "ufm-conf", **labels})
+
+        assert value("state_mirror_import_synced") == 1
+        assert value("state_mirror_import_complete") == 1
+        assert value("state_mirror_import_failing") == 0
+        assert value("state_mirror_import_applied_epoch") == epoch
+        assert value("state_mirror_import_applied_revision") == revision
+        assert value("state_mirror_import_lag_seconds") == 0
+        assert value("state_mirror_import_last_check_timestamp_seconds") == 1000
+        assert value("state_mirror_import_last_applied_timestamp_seconds") == 1000
+        assert value("state_mirror_import_last_verified_timestamp_seconds") == 1000
+        assert value("state_mirror_import_passes_total") == 1
+        assert value("state_mirror_import_files_total", result="written") == 3
+        assert value("state_mirror_import_files_total", result="unchanged") == 0
+        assert _metric(state, "state_mirror_imports_ready") == 1
+
+    def test_three_times_of_an_export_that_does_not_change(self, owner, sub, state, clock):
+        """Applied stays old, verified moves with the full check, checked with every poll."""
+        sub.run_once(now=0.0)
+
+        def times():
+            return tuple(
+                _metric(state, f"state_mirror_import_last_{what}_timestamp_seconds", **LABEL)
+                for what in ("check", "applied", "verified")
+            )
+
+        clock[0] = 1002
+        sub.run_once(now=POLL)
+        assert times() == (1002, 1000, 1000)
+
+        clock[0] = 1060
+        sub.run_once(now=FULL)
+        assert times() == (1060, 1000, 1060)
+        assert _metric(state, "state_mirror_import_files_total", result="unchanged", **LABEL) == 3
+        assert _metric(state, "state_mirror_import_unchanged_checks_total", **LABEL) == 1
+
+        clock[0] = 1062
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        sub.run_once(now=FULL + POLL)
+        assert times() == (1062, 1062, 1062)
+
+    def test_lag_grows_while_the_checks_fail_and_ends_when_one_succeeds(
+        self, owner, sub, state, clock
+    ):
+        sub.run_once(now=0.0)
+        self.store.down = True
+        for tick in range(1, 31):
+            clock[0] = 1000 + tick * POLL
+            sub.run_once(now=tick * POLL)
+
+        assert _metric(state, "state_mirror_import_lag_seconds", now=clock[0], **LABEL) == 60
+        assert _metric(state, "state_mirror_import_failing", **LABEL) == 1
+        assert _metric(state, "state_mirror_import_synced", **LABEL) == 1  # it was, and stays
+        assert _metric(state, "state_mirror_ready") == 1
+
+        self.store.down = False
+        clock[0] += POLL
+        sub.run_once(now=31 * POLL)
+        assert _metric(state, "state_mirror_import_lag_seconds", now=clock[0], **LABEL) == 0
+        assert _metric(state, "state_mirror_import_failures_total", reason="backend", **LABEL) == 30
+
+    def test_poll_of_an_unchanged_manifest_does_not_hide_a_full_check_that_failed(
+        self, owner, sub, state, clock, views
+    ):
+        """The view is damaged and cannot be repaired; reading the manifest still works."""
+        sub.run_once(now=0.0)
+        (views / "conf" / "tree" / "x").unlink()
+        owner.store.delete(PREFIX + "tree/x")
+
+        clock[0] = 1060
+        sub.run_once(now=FULL)  # the full check finds the damage and cannot repair it
+        for tick in range(1, 11):
+            clock[0] = 1060 + tick * POLL
+            sub.run_once(now=FULL + tick * POLL)
+
+        # The last success is the poll before the full check that failed.
+        assert _metric(state, "state_mirror_import_lag_seconds", now=clock[0], **LABEL) == 80
+        assert _metric(state, "state_mirror_import_failing", **LABEL) == 1
+        assert _metric(state, "state_mirror_import_full_check_failures_total", **LABEL) == 11
+        assert (
+            _metric(state, "state_mirror_import_failures_total", reason="body_missing", **LABEL)
+            == 11
+        )
+
+    def test_import_that_a_reload_removed_has_no_series(self, owner, sub, state, views):
+        sub.run_once(now=0.0)
+        classifier, _imported = _plugin(views)
+        sub.reconfigure(dataclasses.replace(classifier, imports=()))
+
+        assert 'import="ufm-conf"' not in render_metrics(state)
+        assert "# TYPE state_mirror_import_lag_seconds gauge" in render_metrics(state)
+
+    def test_labels_are_the_import_a_reason_or_a_result_only(self, owner, sub, state, views):
+        self.store.down = True
+        sub.run_once(now=0.0)
+        text = render_metrics(state)
+
+        labels = set()
+        for line in text.splitlines():
+            if line.startswith("state_mirror_import") and "{" in line:
+                inside = line[line.index("{") + 1 : line.index("}")]
+                labels.update(part.split("=")[0] for part in inside.split(","))
+        assert labels == {"import", "reason", "result"}
+        assert str(views) not in text
+        assert "read failed" not in text
+
+    def test_loop_and_listener(self, owner, views, state):
+        assert _metric(state, "state_mirror_import_loop_last_run_timestamp_seconds") == 0
+        assert _metric(state, "state_mirror_import_events_enabled") == 0
+        classifier, _imported = _plugin(views)
+        sub = Subscriber(
+            classifier, owner.store, poll_interval_s=0.01, on_run=state.import_loop_ran
+        )
+        sub.start()
+        try:
+            _wait(lambda: _metric(state, "state_mirror_import_loop_last_run_timestamp_seconds") > 0)
+        finally:
+            sub.stop()
+
+        state.set_import_events(
+            EventsStatus(
+                enabled=True, connected=True, connects_total=2, events_total=5, failures_total=1
+            )
+        )
+        assert _metric(state, "state_mirror_import_events_enabled") == 1
+        assert _metric(state, "state_mirror_import_events_connected") == 1
+        assert _metric(state, "state_mirror_import_events_connects_total") == 2
+        assert _metric(state, "state_mirror_import_events_received_total") == 5
+        assert _metric(state, "state_mirror_import_events_failures_total") == 1
+
+
+LABEL = {"import": "ufm-conf"}
 
 
 class TestIntervals:

@@ -117,6 +117,25 @@ class HealthState:
         self.imports: dict[str, dict] = {}
         self.imports_synced_latched = False
         self.imports_ready = True
+        # When the import loop last went through its imports (0 if never), and
+        # the listener that hears of a new manifest before the poll.
+        self.import_loop_last_run = 0.0
+        self.import_events: dict = {
+            "enabled": False,
+            "connected": False,
+            "connects_total": 0,
+            "events_total": 0,
+            "failures_total": 0,
+        }
+
+    def import_loop_ran(self) -> None:
+        with self._lock:
+            self.import_loop_last_run = time.time()
+
+    def set_import_events(self, status) -> None:
+        """Status of the event listener (:class:`state_mirror.events.EventsStatus`)."""
+        with self._lock:
+            self.import_events = dict(vars(status))
 
     def set_imports(self, statuses) -> None:
         """Status of every import, from the import loop, after each check.
@@ -323,12 +342,155 @@ class HealthState:
             snap["claim_conflicts"] = dict(self.claim_conflicts)
             snap["imports_unowned"] = dict(self.imports_unowned)
             snap["imports"] = {name: dict(status) for name, status in self.imports.items()}
+            snap["import_events"] = dict(self.import_events)
         return snap
 
 
-def render_metrics(state: HealthState) -> str:
+# Reasons an import check can fail with, as in state_mirror.subscriber_loop
+# (not imported: this module stays free of the classifier and the backends).
+# Every reason is in the output from the start, so an alert on one resolves.
+IMPORT_FAILURE_REASONS: tuple[str, ...] = (
+    "config",
+    "not_published",
+    "manifest",
+    "path",
+    "body_missing",
+    "body_mismatch",
+    "publish_in_flight",
+    "incomplete",
+    "backend",
+    "local",
+    "stale_manifest",
+    "internal",
+)
+
+
+def _render_imports(snap: dict, now: float, lines: list[str]) -> None:
+    """Metrics of the subscriber side: one series per import."""
+    imports = sorted(snap["imports"].items())
+
+    def series(name: str, kind: str, help_text: str, value) -> None:
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} {kind}")
+        for import_name, status in imports:
+            lines.append(f'{name}{{import="{import_name}"}} {value(status)}')
+
+    def applied(index: int):
+        return lambda status: status["applied"][index] if status["applied"] else 0
+
+    def lag(status) -> float:
+        since = status["last_success_at"] or status["started_at"]
+        return round(max(0.0, now - since), 3)
+
+    series(
+        "state_mirror_import_required",
+        "gauge",
+        "1 if the classifier marks the import as required",
+        lambda status: int(status["required"]),
+    )
+    series(
+        "state_mirror_import_synced",
+        "gauge",
+        "1 once, since the sidecar started, the whole view was compared with a complete "
+        "manifest and equals it",
+        lambda status: int(status["synced"]),
+    )
+    series(
+        "state_mirror_import_complete",
+        "gauge",
+        "1 if the manifest that was applied last is complete (0 also before the first pass)",
+        lambda status: int(bool(status["complete"])),
+    )
+    series(
+        "state_mirror_import_failing",
+        "gauge",
+        "1 if the last check of the import failed; the view keeps its last good copy",
+        lambda status: int(status["failure"] is not None),
+    )
+    series(
+        "state_mirror_import_applied_epoch",
+        "gauge",
+        "Epoch of the manifest that was applied last (0 if none)",
+        applied(0),
+    )
+    series(
+        "state_mirror_import_applied_revision",
+        "gauge",
+        "Revision of the manifest that was applied last (0 if none)",
+        applied(1),
+    )
+    series(
+        "state_mirror_import_lag_seconds",
+        "gauge",
+        "Seconds since the last check that succeeded, or since the import started if none "
+        "did: how far the view may be behind its owner",
+        lag,
+    )
+    series(
+        "state_mirror_import_last_check_timestamp_seconds",
+        "gauge",
+        "Unix time of the last check that succeeded (0 if never)",
+        lambda status: status["last_success_at"] or 0,
+    )
+    series(
+        "state_mirror_import_last_applied_timestamp_seconds",
+        "gauge",
+        "Unix time a newer manifest was last applied (0 if never); old for an export "
+        "that does not change",
+        lambda status: status["last_applied_at"] or 0,
+    )
+    series(
+        "state_mirror_import_last_verified_timestamp_seconds",
+        "gauge",
+        "Unix time every file of the view was last compared with the manifest (0 if never)",
+        lambda status: status["last_verified_at"] or 0,
+    )
+    series(
+        "state_mirror_import_passes_total",
+        "counter",
+        "Checks that compared the view with the manifest",
+        lambda status: status["passes_total"],
+    )
+    series(
+        "state_mirror_import_unchanged_checks_total",
+        "counter",
+        "Checks that found the manifest that was applied last and read nothing else",
+        lambda status: status["unchanged_checks_total"],
+    )
+    series(
+        "state_mirror_import_full_check_failures_total",
+        "counter",
+        "Full checks that failed; each is repeated at the next poll",
+        lambda status: status["full_check_failures_total"],
+    )
+
+    lines.append("# HELP state_mirror_import_failures_total Failed checks of an import by reason")
+    lines.append("# TYPE state_mirror_import_failures_total counter")
+    for import_name, status in imports:
+        counts = status["failures_total"]
+        for reason in sorted(set(IMPORT_FAILURE_REASONS) | set(counts)):
+            lines.append(
+                f'state_mirror_import_failures_total{{import="{import_name}",reason="{reason}"}} '
+                f"{counts.get(reason, 0)}"
+            )
+
+    lines.append(
+        "# HELP state_mirror_import_files_total Files of the passes of an import: written, "
+        "removed, or unchanged (already had the content the manifest lists; not written again)"
+    )
+    lines.append("# TYPE state_mirror_import_files_total counter")
+    for import_name, status in imports:
+        for result in ("removed", "unchanged", "written"):
+            lines.append(
+                f'state_mirror_import_files_total{{import="{import_name}",result="{result}"}} '
+                f'{status[f"files_{result}_total"]}'
+            )
+
+
+def render_metrics(state: HealthState, now: float | None = None) -> str:
     """Render the Prometheus text exposition for the current state."""
     snap = state.snapshot()
+    now = time.time() if now is None else now
     lines: list[str] = []
 
     def gauge(name: str, help_text: str, value) -> None:
@@ -456,6 +618,45 @@ def render_metrics(state: HealthState) -> str:
         "1 if the classifier file on disk was refused and is not the classifier in use",
         int(snap["classifier_reload_failed"]),
     )
+
+    gauge(
+        "state_mirror_imports_ready",
+        "1 once every required import was in sync (the import part of readiness); "
+        "1 without imports",
+        int(snap["imports_ready"]),
+    )
+    gauge(
+        "state_mirror_import_loop_last_run_timestamp_seconds",
+        "Unix time the import loop last went through its imports (0 if it does not run)",
+        snap["import_loop_last_run"],
+    )
+    events = snap["import_events"]
+    gauge(
+        "state_mirror_import_events_enabled",
+        "1 if the sidecar listens for manifest changes; 0 if it only polls",
+        int(events["enabled"]),
+    )
+    gauge(
+        "state_mirror_import_events_connected",
+        "1 while the connection that announces manifest changes is up",
+        int(events["connected"]),
+    )
+    counter(
+        "state_mirror_import_events_connects_total",
+        "Connections of the event listener; each is followed by a full check of every import",
+        events["connects_total"],
+    )
+    counter(
+        "state_mirror_import_events_received_total",
+        "Announced manifest changes that matched an import",
+        events["events_total"],
+    )
+    counter(
+        "state_mirror_import_events_failures_total",
+        "Connections of the event listener that failed",
+        events["failures_total"],
+    )
+    _render_imports(snap, now, lines)
 
     return "\n".join(lines) + "\n"
 
