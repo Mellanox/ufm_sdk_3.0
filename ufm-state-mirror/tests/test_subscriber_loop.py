@@ -32,6 +32,7 @@ from test_subscriber import (
     UFM,
     Owner,
     _plugin,
+    _RefusingStore,
     _rewrite_body,
     _rewrite_manifest,
     _snapshot,
@@ -39,7 +40,7 @@ from test_subscriber import (
 
 from state_mirror import subscriber, subscriber_loop, wire
 from state_mirror.classifier import Classifier
-from state_mirror.health import HealthState
+from state_mirror.health import HealthState, handle_request, render_metrics
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import read_manifest
 from state_mirror.subscriber_loop import Subscriber, checkpoint_path, subscriber_from_env
@@ -490,6 +491,247 @@ class TestDeletion:
         assert _snapshot(views / "conf") == before
 
 
+def _ready_state():
+    """Health of a sidecar whose own startup is done; only imports can hold it."""
+    state = HealthState()
+    state.mark_watching(True)
+    state.mark_initial_reconcile(True)
+    return state
+
+
+def _gated(store, views, state, **fields):
+    classifier, _imported = _plugin(views, **fields)
+    return Subscriber(
+        classifier,
+        store,
+        poll_interval_s=POLL,
+        reconcile_interval_s=FULL,
+        sleep=lambda _seconds: None,
+        on_status=state.set_imports,
+    )
+
+
+def _ready(state):
+    return handle_request("/ready", state)[0]
+
+
+class TestReadiness:
+    """/ready waits for the first sync of every required import, and only for that."""
+
+    def test_sidecar_without_imports_is_not_held(self):
+        assert _ready(_ready_state()) == 200
+
+    def test_required_import_holds_readiness_until_its_first_sync(self, owner, views):
+        state = _ready_state()
+        sub = _gated(owner.store, views, state, required=True)
+        assert _ready(state) == 503
+        assert handle_request("/healthz", state)[0] == 200
+
+        sub.run_once(now=0.0)
+
+        assert _status(sub).synced is True
+        assert _ready(state) == 200
+
+    def test_required_import_that_is_not_published_is_not_ready(self, any_store, views):
+        state = _ready_state()
+        sub = _gated(any_store, views, state, required=True)
+
+        sub.run_once(now=0.0)
+
+        assert _status(sub).failure == subscriber.REASON_NOT_PUBLISHED
+        assert _ready(state) == 503
+        assert handle_request("/healthz", state)[0] == 200
+
+    def test_optional_import_never_holds_readiness(self, any_store, views):
+        state = _ready_state()
+        sub = _gated(any_store, views, state)
+        assert _ready(state) == 200
+
+        sub.run_once(now=0.0)
+
+        assert _status(sub).synced is False
+        assert _ready(state) == 200
+
+    def test_sidecar_that_is_not_ready_itself_is_not_made_ready_by_its_imports(self, owner, views):
+        state = HealthState()
+        sub = _gated(owner.store, views, state, required=True)
+
+        sub.run_once(now=0.0)
+
+        assert _status(sub).synced is True
+        assert _ready(state) == 503
+
+    def test_incomplete_manifest_does_not_count_as_the_first_sync(self, any_store, tmp_path, views):
+        """The owner cannot publish one of its files; the others are in the view."""
+        store = _RefusingStore(any_store)
+        root = tmp_path / "ufm"
+        (root / "tree").mkdir(parents=True)
+        (root / "a.conf").write_bytes(b"one")
+        (root / "tree" / "x").write_bytes(b"xx")
+        (root / "tree" / "big").write_bytes(b"too large")
+        store.refused = {PREFIX + "tree/big"}
+        owner = Owner(root, store)
+        owner.mirror.full_scan()
+        state = _ready_state()
+        sub = _gated(store, views, state, required=True)
+
+        sub.run_once(now=0.0)
+
+        assert _status(sub).failure is None
+        assert _status(sub).complete is False
+        assert sorted(_snapshot(views / "conf")) == ["a.conf", "tree/x"]
+        assert _ready(state) == 503
+
+        store.refused = set()
+        owner.publish()
+        sub.run_once(now=POLL)
+
+        assert _status(sub).complete is True
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+        assert _ready(state) == 200
+
+    def test_every_required_import_must_be_in_sync(self, owner, views):
+        classifier = Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "plugin:warden",
+                "imports": [
+                    {
+                        "name": "ufm-conf",
+                        "from": "ufm/conf",
+                        "destination": str(views / "conf"),
+                        "required": True,
+                    },
+                    {
+                        "name": "ufm-missing",
+                        "from": "ufm/missing",
+                        "destination": str(views / "missing"),
+                        "required": True,
+                    },
+                ],
+            },
+            view_roots=[str(views)],
+        )
+        state = _ready_state()
+        sub = Subscriber(classifier, owner.store, on_status=state.set_imports)
+
+        sub.run_once(now=0.0)
+
+        assert sub.status()["ufm-conf"].synced is True
+        assert sub.status()["ufm-missing"].synced is False
+        assert _ready(state) == 503
+
+    def test_checkpoint_of_an_earlier_run_is_not_the_first_sync(self, owner, views):
+        """After a restart the view must be compared again, and repaired if needed."""
+        first = _ready_state()
+        _gated(owner.store, views, first, required=True).run_once(now=0.0)
+        assert _ready(first) == 200
+
+        # The sidecar restarts. The view and the checkpoint are there, a file of
+        # the view is gone and its body cannot be read.
+        state = _ready_state()
+        sub = _gated(owner.store, views, state, required=True)
+        (views / "conf" / "tree" / "x").unlink()
+        body = owner.store.get(PREFIX + "tree/x")
+        owner.store.delete(PREFIX + "tree/x")
+
+        sub.run_once(now=0.0)
+        assert _status(sub).applied == _applied(owner)  # from the checkpoint
+        assert _ready(state) == 503
+
+        # Polls find the manifest unchanged. That is not a comparison of the view.
+        for tick in range(1, 5):
+            sub.run_once(now=tick * POLL)
+        assert _status(sub).synced is False
+        assert _ready(state) == 503
+
+        owner.store.put(PREFIX + "tree/x", *body)
+        sub.run_once(now=5 * POLL)
+
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+        assert _ready(state) == 200
+
+    def test_outage_or_lag_after_the_first_sync_keeps_ready(self, owner, views):
+        state = _ready_state()
+        store = _DownStore(owner.store)
+        sub = _gated(store, views, state, required=True)
+        sub.run_once(now=0.0)
+        assert _ready(state) == 200
+
+        store.down = True
+        for tick in range(1, 40):
+            sub.run_once(now=tick * POLL)
+
+        assert _status(sub).failure == subscriber.REASON_BACKEND
+        assert _ready(state) == 200
+        assert handle_request("/healthz", state)[0] == 200
+
+    def test_incomplete_manifest_after_the_first_sync_keeps_ready(self, owner, views):
+        state = _ready_state()
+        sub = _gated(owner.store, views, state, required=True)
+        sub.run_once(now=0.0)
+
+        def incomplete(manifest):
+            manifest.revision += 1
+            manifest.complete = False
+
+        _rewrite_manifest(owner.store, incomplete)
+        sub.run_once(now=POLL)
+
+        assert _status(sub).complete is False
+        assert _ready(state) == 200
+
+    def test_fenced_publisher_is_not_ready_also_after_it_was(self, owner, views):
+        state = _ready_state()
+        sub = _gated(owner.store, views, state, required=True)
+        sub.run_once(now=0.0)
+        assert _ready(state) == 200
+
+        state.mark_publisher_fenced()
+
+        assert _ready(state) == 503
+        assert handle_request("/healthz", state)[0] == 200
+        sub.run_once(now=FULL)
+        assert _ready(state) == 503
+
+    def test_required_import_added_by_a_reload_does_not_withdraw_readiness(self, owner, views):
+        state = _ready_state()
+        sub = _gated(owner.store, views, state)
+        sub.run_once(now=0.0)
+        assert _ready(state) == 200
+
+        classifier, _imported = _plugin(views, **{"from": "ufm/missing"}, required=True)
+        sub.reconfigure(classifier)
+        sub.run_once(now=POLL)
+
+        assert _status(sub).required is True
+        assert _status(sub).synced is False
+        assert _ready(state) == 200
+
+    def test_required_import_added_before_the_first_sync_is_waited_for(self, owner, views):
+        state = _ready_state()
+        sub = _gated(owner.store, views, state, **{"from": "ufm/missing"}, required=True)
+        sub.run_once(now=0.0)
+        assert _ready(state) == 503
+
+        classifier, _imported = _plugin(views, required=True)
+        sub.reconfigure(classifier)
+        assert _ready(state) == 503
+        sub.run_once(now=POLL)
+
+        assert _ready(state) == 200
+
+    def test_ready_metric_follows_the_gate(self, owner, views):
+        state = _ready_state()
+        sub = _gated(owner.store, views, state, required=True)
+        assert "state_mirror_ready 0" in render_metrics(state)
+
+        sub.run_once(now=0.0)
+
+        assert "state_mirror_ready 1" in render_metrics(state)
+
+
 class TestIntervals:
     def test_intervals_come_from_the_environment(self, owner, views, monkeypatch):
         monkeypatch.setenv("STATE_MIRROR_IMPORT_POLL_SECONDS", "7.5")
@@ -529,6 +771,7 @@ class TestOutage:
         owner.publish()
 
         store.down = True
+        caplog.clear()  # the first sync is logged too
         with caplog.at_level(logging.INFO, logger="state_mirror.subscriber_loop"):
             for tick in range(1, 6):
                 sub.run_once(now=tick * POLL)
@@ -771,6 +1014,7 @@ class TestPublishInFlight:
         owner.publish()
         self._next_body(owner)
 
+        caplog.clear()  # the first sync is logged too
         with caplog.at_level(logging.INFO, logger="state_mirror.subscriber_loop"):
             for tick in range(1, subscriber_loop.IN_FLIGHT_WARN_AFTER + 3):
                 sub.run_once(now=tick * POLL)
