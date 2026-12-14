@@ -439,6 +439,9 @@ class Mirror:
         if self._publisher is None:
             return
         if scan.succeeded:
+            # An export without files gets its first manifest revision here, so
+            # that subscribers can tell it from one that was not scanned yet.
+            self._publisher.complete_first_publication()
             for name in self._publisher.complete_migration():
                 log.info(
                     "export %s is published under its own keys; restore no longer reads "

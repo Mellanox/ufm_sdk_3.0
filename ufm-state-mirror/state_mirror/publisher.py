@@ -24,6 +24,12 @@ body appearing or disappearing. Order of one publish cycle:
    channel (on ConfigMaps the manifest write is itself what a watch sees);
 4. bodies that the manifest no longer lists are deleted after a grace period.
 
+The manifest a publisher writes when it starts for the first time has revision
+0 and no files: the owner has not scanned them yet. A subscriber does not apply
+it. The first complete scan is followed by a manifest write for every export
+that is still at revision 0, also when the export has no files, so revision 1
+or higher always means "this is what the owner has".
+
 Two publishers for one owner can exist for a while (a replacement pod starts
 while the old one is still terminating, or a partitioned node keeps running).
 Each publisher start takes the next **epoch** from the owner's publisher record
@@ -1258,6 +1264,22 @@ class Publisher:
             for root, member in self._restored_at_start[name]
             if member.legacy_key in state.restored
         )
+
+    def complete_first_publication(self) -> list[str]:
+        """Have the next commit write the first revision of every export without one.
+
+        Called after a full scan in which every body was written. An export
+        with files gets its first revision from the scan itself. An export
+        without files would stay at revision 0, which a subscriber reads as
+        "not published yet"; this makes its empty file list a published fact.
+        Returns the names of the exports it marked.
+        """
+        marked = []
+        for name, state in sorted(self._exports.items()):
+            if state.revision == 0 and not state.dirty:
+                state.dirty = True
+                marked.append(name)
+        return marked
 
     # --- commit: write the manifests ---------------------------------------
 
