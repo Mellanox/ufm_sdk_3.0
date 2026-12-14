@@ -38,6 +38,7 @@ from state_mirror.classifier import (
     Entry,
     Handler,
 )
+from state_mirror.events import listener_from_env
 from state_mirror.handlers import MirrorResult, make_handler
 from state_mirror.handlers.base import path_exists
 from state_mirror.handlers.sqlite import SqliteHandler
@@ -1340,9 +1341,11 @@ def main() -> int:
                 on_revision=state.set_export_revision,
             )
         subscriber = None
+        listener = None
         if classifier.schema_version == SCHEMA_VERSION_SHARING:
             # Also without imports: a reload can add one.
             subscriber = subscriber_from_env(classifier, store)
+            listener = listener_from_env(subscriber, store)
         mirror = Mirror(
             classifier,
             store,
@@ -1363,6 +1366,8 @@ def main() -> int:
         return 1
     if subscriber is not None:
         subscriber.start()
+        if listener is not None:
+            listener.start()
     mirror.run_forever()
     return 0
 
