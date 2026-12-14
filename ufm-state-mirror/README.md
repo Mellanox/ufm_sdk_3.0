@@ -189,9 +189,10 @@ python -m state_mirror.index --deployment-id <id> release --owner plugin:<name>
 
 ## Imports (classifier `schemaVersion: 2`)
 
-`state_mirror.subscriber.import_once` copies one export of another owner into
-the import's `destination`. It is one pass; the loop that repeats it is not
-part of the sidecar yet.
+A sidecar with a version 2 classifier keeps the `destination` of each import
+equal to the export of the other owner. It does so by repeating one pass,
+`state_mirror.subscriber.import_once`, as described under "The import loop"
+below. One pass:
 
 1. Read the owner's export manifest and verify it.
 2. Fetch every file whose content differs from the local copy and verify it.
@@ -302,6 +303,43 @@ when it runs as another user and the owner's files are not readable by
 everyone (for example `0600`), set `fileMode`, or run both containers with the
 same user or group.
 
+### The import loop
+
+The imports run in their own thread (`state_mirror.subscriber_loop`), apart
+from the publishing loop, so a slow read for an import does not delay
+publishing.
+
+- **Poll**, every `STATE_MIRROR_IMPORT_POLL_SECONDS` (default 2): read the
+  owner's manifest. If it is the manifest that was applied last, nothing else
+  is read. If it is newer, the pass runs. If it is older, it is refused.
+- **Full check**, every `STATE_MIRROR_IMPORT_RECONCILE_SECONDS` (default 60):
+  run the pass whatever the manifest says. The pass compares every file of the
+  view with the manifest by content, so a file that was changed or removed by
+  hand is repaired. The first check after a start is a full check.
+- A failed check changes nothing. The view and the checkpoint stay as they
+  are and the next poll tries again, so the loop runs through a backend outage
+  and recovers without a restart. A failure is logged once when it starts or
+  changes, not on every poll, and once more when the import recovers.
+- **Publication in flight**: the check is repeated at once, up to 3 times with
+  0.2 seconds between. If it still fails after 5 polls in a row, a warning says
+  that the publisher may have stopped between writing a file and its manifest.
+- A classifier reload switches the loop to the new imports. An import that did
+  not change keeps its state; a new or changed one starts with a full check.
+  The files of an import that was removed stay in its view.
+
+**Checkpoint.** The (epoch, revision) of the manifest that was applied last is
+kept per import in `<view root>/.state-mirror/checkpoint/<import name>.json`,
+on the volume of the view it describes. A restarted sidecar container finds
+the view and its checkpoint; a new pod starts with neither. A checkpoint that
+cannot be read, or that belongs to another owner, export or destination,
+counts as none: the next pass compares every file, which is always safe.
+
+A manifest with a lower (epoch, revision) than the checkpoint is not applied,
+not by a full check either. The import reports `stale_manifest` and the view
+keeps its last good copy. This is what happens when the owner's state in the
+backend was lost and the owner started again from a low number; the view
+follows the owner again after its volume is replaced (a new pod).
+
 ## Migration from an `entries` classifier
 
 An install that ran with an `entries` classifier has its state under the keys
@@ -363,6 +401,8 @@ exports:
 | `STATE_MIRROR_RELOAD_CHECK_SECONDS` | `5` | How often the classifier file is read to find a change. |
 | `STATE_MIRROR_CLAIMANT` | `unset/<owner>` | Who holds this sidecar's ownership claims: `<namespace>/<Helm release>/<workload>`. Must be the same after a pod restart and different for a second install. |
 | `STATE_MIRROR_DELETE_GRACE_SECONDS` | `10` | Time between a file leaving its export manifest and the delete of its stored body. |
+| `STATE_MIRROR_IMPORT_POLL_SECONDS` | `2` | How often the manifest of each import is read to find a change. |
+| `STATE_MIRROR_IMPORT_RECONCILE_SECONDS` | `60` | How often every file of each view is compared with its manifest. |
 | `POD_UID` | `$HOSTNAME` | Written to the publisher record, to tell which pod holds the epoch. |
 | `STATE_MIRROR_DEPLOYMENT_ID` | _(none)_ | Default of `--deployment-id` for `python -m state_mirror.index`. |
 | `STATE_MIRROR_BACKEND` | `configmap` | Install-wide storage backend: `configmap` (default, etcd-backed) or `redis` (BYO). Invalid values fail closed at startup. |
