@@ -356,7 +356,9 @@ below. One pass:
    Accepted bodies are written to a staging directory.
 3. Rename the staged files into the destination, with the mode the owner
    recorded (or the import's `fileMode`).
-4. Remove the files of the destination that the manifest does not list.
+4. Remove the files of the destination that the manifest does not list, and
+   the directories that have nothing in them after that. The destination
+   itself stays, also when the export has no files.
 
 Steps 3 and 4 run only when step 2 succeeded for every file. If one file is
 missing or does not match, nothing in the destination changes and the pass
@@ -371,6 +373,7 @@ fails with one of these reasons:
 | `body_missing` | A listed file has no body in the backend. |
 | `body_mismatch` | A body is not the file the manifest lists: wrong `schema_version`, deployment, owner, export or path, bytes that disagree with the body's own metadata, or other content that is not newer than the manifest. |
 | `publish_in_flight` | A valid body of this owner has other content and was written for a later revision (or by a later epoch) than the manifest that was read. The owner writes bodies first and the manifest after them, so this normally ends with its next manifest write; it is logged at INFO. One pass cannot tell it from a publisher that stopped between the two writes: the caller sees that when the passes keep failing this way. |
+| `incomplete` | The manifest is incomplete (see below) and lists a file where the view has a directory, or a file below a path where the view has a file. Applying it would remove what is there. |
 | `backend` | The backend could not be read. |
 | `local` | A local file operation failed. |
 
@@ -397,7 +400,10 @@ the owner. A manifest without the field counts as incomplete.
 
 A subscriber adds and updates the files of an incomplete manifest and removes
 nothing: not a file the list leaves out, not a file `include` no longer
-selects, not a stray file. The result of the pass says it was incomplete, so
+selects, not a stray file, not an empty directory. It also does not put a
+file where the view has a directory, or the reverse, because that removes
+what was there: such a pass fails with `incomplete` and changes nothing. The
+result of the pass says it was incomplete, so
 that an import is not taken as done on such a manifest. The next complete
 manifest removes what has to go. As long as the owner has a file it cannot
 publish, its manifest stays incomplete and deletions at the owner do not reach
@@ -524,6 +530,17 @@ so a lost, repeated or unrelated event cannot make a view wrong.
   change is found within the poll interval. This is logged once, not on every
   attempt. A connection that failed is tried again after 1 second, doubling
   up to 30; one that is not permitted is tried again every 5 minutes.
+
+**Deletion and restore.** A file leaves a view only when a verified, complete
+manifest does not list it. Nothing else removes a file: not a backend that
+cannot be read or refuses the read, not a missing manifest or body, not an
+older manifest, not an event. A delete at the owner reaches the view with the
+owner's next manifest, by an event or at the next poll, and a file that comes
+back at the owner comes back in the view the same way, with its directory.
+
+When a path at the owner changes from a file to a directory or back, the
+owner's manifest lists the new kind only, and a complete manifest makes the
+view follow.
 
 **Checkpoint.** The (epoch, revision) of the manifest that was applied last is
 kept per import in `<view root>/.state-mirror/checkpoint/<import name>.json`,

@@ -105,6 +105,9 @@ REASON_BODY_MISMATCH = "body_mismatch"  # a body is not the file the manifest li
 # by whether the next passes fail in the same way.
 REASON_PUBLISH_IN_FLIGHT = "publish_in_flight"
 REASON_BACKEND = "backend"  # the backend could not be read
+# An incomplete manifest lists a path where the view has something of the other
+# kind (a file for a directory or the reverse), which would have to be removed.
+REASON_INCOMPLETE = "incomplete"
 REASON_LOCAL = "local"  # a local file operation failed
 
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -311,6 +314,30 @@ class _Pass:
                 if fd >= 0:
                     os.close(fd)
 
+    def _refuse_replacement(self, files: dict[str, ManifestFile], dest_fd: int) -> None:
+        """Fail when placing ``files`` would remove something that is in the view.
+
+        Putting a file where the view has a directory removes the directory and
+        all below it; putting a file below a path where the view has a file
+        removes that file. An incomplete manifest removes nothing, so it does
+        not do this either: the pass fails and the view waits for a complete
+        manifest.
+        """
+        for path in sorted(files):
+            try:
+                found = _in_the_way(dest_fd, path)
+            except OSError as exc:
+                raise self._fail(REASON_LOCAL, f"cannot read local {path}: {exc}") from exc
+            if found is not None:
+                kind, where = found
+                raise self._fail(
+                    REASON_INCOMPLETE,
+                    f"the manifest is incomplete and lists {path}, but the view has a {kind} "
+                    f"at {where}; an incomplete manifest removes nothing, so the view waits "
+                    f"for a complete one",
+                    level=logging.WARNING,
+                )
+
     def _apply(
         self, manifest: Manifest, files: dict[str, ManifestFile], dest_fd: int, staging_fd: int
     ) -> ImportResult:
@@ -318,6 +345,8 @@ class _Pass:
         updated: list[str] = []
         unchanged = 0
         remode: list[str] = []
+        if not manifest.complete:
+            self._refuse_replacement(files, dest_fd)
         # Fetch and verify everything first. Nothing in the view changes here.
         for path, entry in sorted(files.items()):
             try:
@@ -658,6 +687,29 @@ def _local_state(dest_fd: int, path: str) -> Optional[tuple[tuple[str, int], int
         os.close(parent_fd)
 
 
+def _in_the_way(dest_fd: int, path: str) -> Optional[tuple[str, str]]:
+    """What must be removed from the view before ``path`` can be a file there.
+
+    ``("file", where)`` when a directory of the path is something else than a
+    directory, ``("directory", where)`` when the path itself is a directory;
+    ``None`` when nothing is in the way.
+    """
+    parts = _split(path)
+    for depth in range(1, len(parts) + 1):
+        where = "/".join(parts[:depth])
+        try:
+            # Every directory above ``where`` was found to be a real one.
+            info = os.stat(where, dir_fd=dest_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        is_dir = stat.S_ISDIR(info.st_mode)
+        if depth < len(parts) and not is_dir:
+            return "file", where
+        if depth == len(parts) and is_dir:
+            return "directory", where
+    return None
+
+
 def _place(staging_fd: int, staged: str, dest_fd: int, path: str) -> list[str]:
     """Rename one staged file to ``path`` in the view.
 
@@ -730,7 +782,9 @@ def _empty_dir(dir_fd: int, prefix: str = "") -> list[str]:
 def _remove_unlisted(dest_fd: int, listed: set[str], prefix: str = "") -> list[str]:
     """Remove every file of the view that is not in ``listed``; return their paths.
 
-    Directories stay, also when this leaves them empty.
+    A directory that has nothing in it afterwards is removed as well: a
+    manifest lists files only, so a directory without a listed file below it is
+    not part of the export. The destination itself stays.
     """
     removed: list[str] = []
     for name, is_dir in _entries(dest_fd):
@@ -741,6 +795,11 @@ def _remove_unlisted(dest_fd: int, listed: set[str], prefix: str = "") -> list[s
                 removed += _remove_unlisted(fd, listed, path + "/")
             finally:
                 os.close(fd)
+            try:
+                os.rmdir(name, dir_fd=dest_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
         elif path not in listed:
             os.unlink(name, dir_fd=dest_fd)
             removed.append(path)
