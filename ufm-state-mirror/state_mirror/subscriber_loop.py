@@ -20,7 +20,14 @@ for every import, in its own thread:
   pass runs. When it is older, it is refused;
 * **full check** (default every 60 seconds): run the pass whatever the manifest
   says. The pass compares every local file with the manifest by content, so a
-  view file that was changed or removed by hand is repaired.
+  view file that was changed or removed by hand is repaired. The first check
+  of an import is a full one, and so is every check after a full one that
+  failed: a poll that finds the manifest unchanged never stands in for it.
+
+Something that hears of a change sooner than the poll calls :meth:`Subscriber.wake`
+or :meth:`Subscriber.wake_manifest`. It only brings the next check forward; what
+the view becomes is decided by the manifest alone. A caller that may have missed
+changes (it was just connected, or connected again) asks for a full check.
 
 A failed check changes nothing: the view and the checkpoint stay as they are
 and the next check tries again, so the loop survives a backend outage and
@@ -53,6 +60,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from state_mirror import keys
 from state_mirror.classifier import Classifier, Import
 from state_mirror.store import Store
 from state_mirror.subscriber import (
@@ -113,7 +121,8 @@ class _State:
     status: ImportStatus
     checkpoint_loaded: bool = False
     next_full: float = 0.0  # monotonic; 0 makes the first check a full one
-    wake: bool = False
+    # A full check was asked for (see wake); cleared when one starts.
+    force_full: bool = False
     warned_in_flight: bool = False
 
 
@@ -188,13 +197,38 @@ class Subscriber:
             self._thread.join(timeout)
             self._thread = None
 
-    def wake(self, name: Optional[str] = None) -> None:
-        """Check ``name``, or every import, now instead of at the next poll."""
-        with self._lock:
-            for state in self._states.values():
-                if name is None or state.imported.name == name:
-                    state.wake = True
+    def wake(self, name: Optional[str] = None, *, full: bool = False) -> None:
+        """Check ``name``, or every import, now instead of at the next poll.
+
+        With ``full`` the check is a full one: the view is compared with the
+        manifest also when the manifest is the one that was applied last.
+        """
+        if full:
+            with self._lock:
+                for state in self._states.values():
+                    if name is None or state.imported.name == name:
+                        state.force_full = True
         self._wakeup.set()
+
+    def manifest_keys(self) -> frozenset[str]:
+        """Backend keys of the manifests the imports read."""
+        with self._lock:
+            return frozenset(self._manifest_key(state.imported) for state in self._states.values())
+
+    def wake_manifest(self, key: str) -> bool:
+        """Check now the imports that read the manifest ``key``; False if none does."""
+        with self._lock:
+            known = any(
+                self._manifest_key(state.imported) == key for state in self._states.values()
+            )
+        if known:
+            self._wakeup.set()
+        return known
+
+    def _manifest_key(self, imported: Import) -> str:
+        return keys.manifest_key(
+            self._classifier.deployment_id, imported.owner.label, imported.export
+        )
 
     def _run(self) -> None:
         log.info(
@@ -204,12 +238,13 @@ class Subscriber:
             self.reconcile_interval_s,
         )
         while not self._stop.is_set():
+            # Cleared before the checks, so a wake during them is not lost.
+            self._wakeup.clear()
             try:
                 self.run_once()
             except Exception:
                 log.exception("import loop iteration failed; retrying")
             self._wakeup.wait(timeout=self.poll_interval_s)
-            self._wakeup.clear()
 
     def run_once(self, now: Optional[float] = None) -> None:
         """Check every import once; a full check for those whose time has come."""
@@ -221,10 +256,11 @@ class Subscriber:
                 state = self._states.get(name)
                 if state is None:
                     continue
-                full = now >= state.next_full
-                state.wake = False
-            self.check(name, full=full)
-            if full:
+                full = state.force_full or now >= state.next_full
+                state.force_full = False
+            succeeded = self._checked(name, full)
+            if full and succeeded:
+                # A full check that failed is owed: the next check is full again.
                 state.next_full = now + self.reconcile_interval_s
 
     # --- one check of one import -----------------------------------------
@@ -235,22 +271,28 @@ class Subscriber:
         Returns what the pass did, or ``None`` when no pass ran: the manifest
         is the one applied last (and ``full`` is not set), or the check failed.
         """
+        return self._run_check(name, full)[1]
+
+    def _checked(self, name: str, full: bool) -> bool:
+        return self._run_check(name, full)[0]
+
+    def _run_check(self, name: str, full: bool) -> tuple[bool, Optional[ImportResult]]:
         with self._lock:
             state = self._states.get(name)
             classifier = self._classifier
         if state is None:
-            return None
+            return False, None
         try:
             result = self._check(state, classifier, full)
         except ImportFailed as failure:
             self._failed(state, failure.reason, str(failure))
-            return None
+            return False, None
         except Exception as exc:
             log.exception("import %s: check failed unexpectedly", name)
             self._failed(state, REASON_INTERNAL, str(exc))
-            return None
+            return False, None
         self._succeeded(state, result)
-        return result
+        return True, result
 
     def _check(self, state: _State, classifier: Classifier, full: bool) -> Optional[ImportResult]:
         imported = state.imported
