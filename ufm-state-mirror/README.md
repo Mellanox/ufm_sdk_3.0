@@ -122,6 +122,61 @@ State sharing (classifier `schemaVersion: 2`) and classifier reload add:
   still reads from the keys of the `entries` classifier (see "Migration from an
   `entries` classifier"). 0 once the migration is complete.
 
+Imports add one series per import (label `import`). No label carries a file
+path, a message or a revision:
+
+- `state_mirror_import_required` — 1 if the classifier marks the import as
+  required.
+- `state_mirror_import_synced` — 1 once, since the sidecar started, the whole
+  view was compared with a complete manifest and equals it. This is what
+  readiness waits for; it does not go back to 0.
+- `state_mirror_import_complete` — 1 if the manifest that was applied last is
+  complete. 0 means the owner could not publish one of its files.
+- `state_mirror_import_failing` — 1 if the last check failed. The view keeps
+  its last good copy.
+- `state_mirror_import_applied_epoch`, `state_mirror_import_applied_revision`
+  — the manifest that was applied last. Compare the revision with the owner's
+  `state_mirror_export_revision`.
+- `state_mirror_import_lag_seconds` — seconds since the last check that
+  succeeded, or since the import started if none did. About one poll interval
+  when all is well. A check succeeds when it finds the manifest that was
+  applied last, or when it ran the pass. A full check that failed is repeated
+  at every poll until it succeeds, so a poll cannot succeed while the view is
+  known to differ from its manifest, and the lag keeps growing.
+- Three times, as Unix seconds (0 if never):
+  `state_mirror_import_last_check_timestamp_seconds` (last check that
+  succeeded), `state_mirror_import_last_applied_timestamp_seconds` (last time a
+  newer manifest was applied; old for an export that does not change, which is
+  normal) and `state_mirror_import_last_verified_timestamp_seconds` (last time
+  every file of the view was compared with the manifest).
+- `state_mirror_import_failures_total{reason="..."}` — failed checks by
+  reason: the reasons of "Imports" plus `stale_manifest` and `internal`.
+- `state_mirror_import_full_check_failures_total` — full checks that failed.
+- `state_mirror_import_passes_total`,
+  `state_mirror_import_unchanged_checks_total` — checks that compared the view
+  with the manifest, and polls that found the manifest unchanged and read
+  nothing else.
+- `state_mirror_import_files_total{result="written"|"unchanged"|"removed"}` —
+  what the passes did. `unchanged` counts the files that already had the
+  content the manifest lists and were not written again.
+
+And for the sidecar as a whole:
+
+- `state_mirror_imports_ready` — 1 once every required import was in sync
+  (the import part of `/ready`).
+- `state_mirror_import_loop_last_run_timestamp_seconds` — when the import
+  loop last went through its imports. It stops moving if the loop is stuck;
+  the lag of every import grows then as well.
+- `state_mirror_import_events_enabled`, `state_mirror_import_events_connected`
+  — whether the sidecar listens for manifest changes, and whether that
+  connection is up. Not connected is not a failure of the imports: the poll
+  finds the changes.
+- `state_mirror_import_events_connects_total`,
+  `state_mirror_import_events_received_total`,
+  `state_mirror_import_events_failures_total` — connections made (each is
+  followed by a full check), announcements that matched an import, and
+  connections that failed.
+
 The Helm chart ships an optional `ServiceMonitor` + `PrometheusRule`
 (`stateMirror.metrics.*`) that alert on these.
 
@@ -139,6 +194,19 @@ increase(state_mirror_backend_errors_total{reason="toolarge"}[5m]) > 0
 
 This alert covers ConfigMap backend object-size failures where StateMirror is
 still running, but newer snapshots are not durable.
+
+For imports the contract has two alerts:
+
+| Alert | Expression | For | Severity |
+| --- | --- | --- | --- |
+| `StateMirrorRequiredImportNotSynced` | `state_mirror_import_required == 1 and state_mirror_import_synced == 0` | 5m | critical |
+| `StateMirrorImportLagging` | `state_mirror_import_lag_seconds > 120` | 2m | warning |
+
+`StateMirrorImportLagging` fires about 4 minutes after the last check that
+succeeded: 120 seconds until the lag passes the threshold, and 2 minutes more
+of `for`. It does not make the pod unready. The rules only see the sidecars
+whose `/metrics` Prometheus scrapes: a chart that runs a subscribing sidecar
+(a plugin) needs a `ServiceMonitor` or `PodMonitor` for it.
 
 ## Classifier reload
 
