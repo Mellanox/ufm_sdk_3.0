@@ -32,6 +32,7 @@ from state_mirror.handlers import make_handler
 from state_mirror.health import HealthState, render_metrics
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import Manifest, Publisher, read_manifest
+from state_mirror.subscriber import REASON_NOT_PUBLISHED, ImportFailed, import_once
 
 OLD_VERSION = "6.9.0"
 NEW_VERSION = "7.0.1"
@@ -202,6 +203,68 @@ def installed(any_store, tmp_path):
     before = checksums(tmp_path)
     lose_pod(tmp_path)
     return any_store, tmp_path, before
+
+
+def import_all(store, views):
+    """A plugin imports the UFM exports ``conf`` and ``tree`` into ``views``."""
+    views.mkdir(exist_ok=True)
+    classifier = Classifier.from_dict(
+        {
+            "schemaVersion": 2,
+            "deploymentId": "fabric-a",
+            "owner": "plugin:warden",
+            "imports": [
+                {"name": name, "from": f"ufm/{name}", "destination": str(views / name)}
+                for name in ("conf", "tree")
+            ],
+        },
+        view_roots=[str(views)],
+    )
+    return [import_once(store, classifier, imported) for imported in classifier.imports]
+
+
+class TestImportAfterMigration:
+    """A subscriber of the new release reads what the migration republished."""
+
+    def test_migrated_exports_are_imported_byte_for_byte(self, installed, tmp_path_factory):
+        store, root, before = installed
+        Pod(store, root).run()
+        views = tmp_path_factory.mktemp("plugin") / "views"
+
+        results = import_all(store, views)
+
+        assert [sorted(r.created) for r in results] == [["a.conf", "b.conf"], ["sub/y", "x"]]
+        assert checksums(views) == before
+
+    def test_nothing_is_imported_before_the_migration_has_published(
+        self, installed, tmp_path_factory
+    ):
+        """The sidecar has started and has not republished the old state yet."""
+        store, root, _before = installed
+        Pod(store, root).restore().start_sidecar()
+        views = tmp_path_factory.mktemp("plugin") / "views"
+
+        with pytest.raises(ImportFailed) as failure:
+            import_all(store, views)
+
+        assert failure.value.reason == REASON_NOT_PUBLISHED
+        assert checksums(views) == {}
+
+    def test_objects_of_the_old_release_are_never_imported(self, installed, tmp_path_factory):
+        """Only bodies under the owner's own keys, with owner metadata, are read."""
+        store, root, _before = installed
+        Pod(store, root).run()
+        read = []
+        real_get = store.get
+        store.get = lambda key: read.append(key) or real_get(key)
+        try:
+            import_all(store, tmp_path_factory.mktemp("plugin") / "views")
+        finally:
+            store.get = real_get
+
+        assert read
+        assert all(key.startswith(NEW) for key in read)
+        assert not set(read) & set(OLD_KEYS)
 
 
 class TestCleanMigration:

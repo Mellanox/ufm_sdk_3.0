@@ -1,9 +1,12 @@
 # Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
 #
 # Schema version 2 classifier for a plugin pod that owns its /config and /data
-# and imports the UFM export "opensm" into a read-only view. The view must be
-# inside one of the directories mounted for imported files. The chart names them
-# in STATE_MIRROR_VIEW_ROOTS (separated by ':'); here /opt/ufm/files/conf/opensm.
+# and imports the UFM export "opensm" into a read-only view. A view root is a
+# volume the sidecar mounts for imported files; the chart names the view roots in
+# STATE_MIRROR_VIEW_ROOTS (separated by ':'), here /views. Each import has its
+# own directory below a view root, and the application mounts that directory (a
+# subPath of the volume) read-only. The sidecar stages files in
+# <view root>/.state-mirror, which the application does not mount.
 schemaVersion: 2
 deploymentId: cw-fabric-a-ufm-1
 owner: plugin:port-warden
@@ -19,5 +22,5 @@ exports:
 imports:
   - name: opensm-config
     from: ufm/opensm
-    destination: /opt/ufm/files/conf/opensm
+    destination: /views/opensm
     required: true
