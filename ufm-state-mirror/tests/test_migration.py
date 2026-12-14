@@ -255,6 +255,29 @@ class TestImportAfterMigration:
         assert failure.value.reason == REASON_NOT_PUBLISHED
         assert checksums(views) == {}
 
+    def test_first_scan_with_a_failed_write_is_imported_as_incomplete(
+        self, installed, tmp_path_factory
+    ):
+        """The manifest lists what was written and says that it is not everything."""
+        store, root, before = installed
+        broken = FailingStore(store, {NEW + "conf:b.conf", NEW + "tree:sub/y"})
+        pod = Pod(broken, root).restore().start_sidecar()
+        assert not pod.scan().succeeded
+        assert [pod.manifest(name).complete for name in ("conf", "tree")] == [False, False]
+        views = tmp_path_factory.mktemp("plugin") / "views"
+
+        results = import_all(store, views)
+
+        assert [r.complete for r in results] == [False, False]
+        assert sorted(checksums(views)) == ["conf/a.conf", "tree/x"]
+
+        broken.broken.clear()
+        assert pod.scan().succeeded
+        results = import_all(store, views)
+
+        assert [r.complete for r in results] == [True, True]
+        assert checksums(views) == before
+
     def test_objects_of_the_old_release_are_never_imported(self, installed, tmp_path_factory):
         """Only bodies under the owner's own keys, with owner metadata, are read."""
         store, root, _before = installed
