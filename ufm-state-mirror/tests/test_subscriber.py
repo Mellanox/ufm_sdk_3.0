@@ -575,6 +575,212 @@ class TestFirstPublication:
         assert _snapshot(views / "conf") == {}
 
 
+class _RefusingStore:
+    """A store on which every write of the keys in ``refused`` fails."""
+
+    def __init__(self, store):
+        self._store = store
+        self.refused = set()
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    def put(self, key, body, meta, *args, **kwargs):
+        if key in self.refused:
+            raise wire.WireError(f"{key}: encoded object exceeds the limit", reason="toolarge")
+        return self._store.put(key, body, meta, *args, **kwargs)
+
+
+class TestIncompleteManifest:
+    """The owner could not publish a file: its manifest lists the others and says so."""
+
+    @pytest.fixture
+    def store(self, any_store):
+        return _RefusingStore(any_store)
+
+    @pytest.fixture
+    def owner(self, store, tmp_path):
+        root = tmp_path / "ufm"
+        (root / "tree" / "sub").mkdir(parents=True)
+        (root / "a.conf").write_bytes(b"one")
+        (root / "tree" / "x").write_bytes(b"xx")
+        (root / "tree" / "sub" / "y").write_bytes(b"yyy")
+        owner = Owner(root, store)
+        owner.publish()
+        return owner
+
+    def _scan(self, owner):
+        owner.mirror.full_scan()
+        return read_manifest(owner.store, UFM, "conf")
+
+    def test_scan_without_a_failure_marks_the_manifest_complete(self, owner):
+        assert read_manifest(owner.store, UFM, "conf").complete is True
+
+    def test_file_that_cannot_be_published_marks_the_manifest_incomplete(self, owner, store):
+        before = read_manifest(owner.store, UFM, "conf")
+        (owner.root / "tree" / "new").write_bytes(b"new")
+        store.refused = {PREFIX + "tree/new"}
+
+        manifest = self._scan(owner)
+
+        assert manifest.complete is False
+        assert "tree/new" not in manifest.files
+        assert manifest.revision == before.revision + 1
+
+        # The same failure again changes nothing: no manifest write per scan.
+        assert self._scan(owner).revision == manifest.revision
+
+        store.refused = set()
+        manifest = self._scan(owner)
+        assert manifest.complete is True
+        assert "tree/new" in manifest.files
+
+    def test_file_that_cannot_be_read_marks_the_manifest_incomplete(self, owner):
+        if os.geteuid() == 0:
+            pytest.skip("root reads a file of any mode")
+        (owner.root / "tree" / "secret").write_bytes(b"s")
+        os.chmod(owner.root / "tree" / "secret", 0)
+        try:
+            manifest = self._scan(owner)
+        finally:
+            os.chmod(owner.root / "tree" / "secret", 0o600)
+
+        assert manifest.complete is False
+        assert "tree/secret" not in manifest.files
+        assert self._scan(owner).complete is True
+
+    def test_incomplete_manifest_adds_and_updates_and_removes_nothing(self, owner, store, views):
+        _run(owner.store, views)
+        (views / "conf" / "stray").write_bytes(b"stray")
+        (owner.root / "a.conf").write_bytes(b"two")
+        (owner.root / "tree" / "added").write_bytes(b"added")
+        (owner.root / "tree" / "new").write_bytes(b"new")
+        store.refused = {PREFIX + "tree/new"}
+        owner.mirror._mark_delete(
+            owner.mirror._resolver.resolve(str(owner.root / "tree" / "x")),
+            str(owner.root / "tree" / "x"),
+        )
+        (owner.root / "tree" / "x").unlink()
+        manifest = self._scan(owner)
+        assert manifest.complete is False
+        assert sorted(manifest.files) == ["a.conf", "tree/added", "tree/sub/y"]
+
+        result = _run(owner.store, views)
+
+        assert result.complete is False
+        assert (result.created, result.updated, result.removed) == (
+            ("tree/added",),
+            ("a.conf",),
+            (),
+        )
+        conf = views / "conf"
+        assert (conf / "a.conf").read_bytes() == b"two"
+        # Neither the file the owner deleted nor a stray one is removed yet.
+        assert (conf / "tree" / "x").read_bytes() == b"xx"
+        assert (conf / "stray").read_bytes() == b"stray"
+
+        store.refused = set()
+        assert self._scan(owner).complete is True
+        result = _run(owner.store, views)
+
+        assert result.complete is True
+        assert result.created == ("tree/new",)
+        assert sorted(result.removed) == ["stray", "tree/x"]
+        assert _snapshot(conf) == _snapshot(owner.root)
+
+    def test_first_import_from_an_incomplete_manifest_says_so(self, owner, store, views):
+        (owner.root / "tree" / "new").write_bytes(b"new")
+        store.refused = {PREFIX + "tree/new"}
+        self._scan(owner)
+
+        result = _run(owner.store, views)
+
+        assert result.complete is False
+        assert sorted(result.created) == ["a.conf", "tree/sub/y", "tree/x"]
+
+    def test_manifest_without_the_mark_is_not_complete(self, owner):
+        """As a manifest written before the mark existed."""
+        body, _meta = owner.store.get(MANIFEST_KEY)
+        data = json.loads(body)
+        del data["complete"]
+
+        assert Manifest.from_body(json.dumps(data).encode(), MANIFEST_KEY).complete is False
+
+    def test_restarted_publisher_keeps_the_mark_until_its_scan(self, owner, store):
+        restarted = Owner(owner.root, store)
+        manifest = read_manifest(store, UFM, "conf")
+        assert (manifest.epoch, manifest.complete) == (2, True)
+
+        (owner.root / "tree" / "new").write_bytes(b"new")
+        store.refused = {PREFIX + "tree/new"}
+        restarted.mirror.full_scan()
+        Owner(owner.root, store)  # and the next start keeps "incomplete"
+
+        assert read_manifest(store, UFM, "conf").complete is False
+
+    def test_export_that_left_the_classifier_empties_the_view(self, owner, views):
+        """Its empty manifest is complete: the files are gone on purpose."""
+        _run(owner.store, views)
+        other = Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [
+                    {
+                        "name": "other",
+                        "root": str(owner.root / "tree"),
+                        "sharedRoot": "/opt/ufm/files/other",
+                        "members": [{"path": "x", "handler": "blob"}],
+                    }
+                ],
+            }
+        )
+        owner.mirror.reload(other)
+        owner.mirror.full_scan()
+        manifest = read_manifest(owner.store, UFM, "conf")
+        assert (manifest.files, manifest.complete) == ({}, True)
+
+        result = _run(owner.store, views)
+
+        assert sorted(result.removed) == ["a.conf", "tree/sub/y", "tree/x"]
+
+    def test_member_changed_by_a_reload_is_incomplete_until_it_is_scanned(self, owner, views):
+        _run(owner.store, views)
+        changed = Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [
+                    {
+                        "name": "conf",
+                        "root": str(owner.root),
+                        "sharedRoot": "/opt/ufm/files/conf",
+                        "members": [
+                            {"path": "a.conf", "handler": "blob"},
+                            {"path": "tree", "handler": "directory", "recursive": False},
+                        ],
+                    }
+                ],
+            }
+        )
+        owner.mirror.reload(changed)
+        owner.mirror._publisher.commit()
+        manifest = read_manifest(owner.store, UFM, "conf")
+        assert (sorted(manifest.files), manifest.complete) == (["a.conf"], False)
+
+        # A subscriber that reads it now keeps the files of the changed member.
+        result = _run(owner.store, views)
+        assert result.removed == ()
+        assert (views / "conf" / "tree" / "x").read_bytes() == b"xx"
+
+        owner.mirror.full_scan()
+        manifest = read_manifest(owner.store, UFM, "conf")
+        assert (sorted(manifest.files), manifest.complete) == (["a.conf", "tree/x"], True)
+        assert _run(owner.store, views).removed == ("tree/sub/y",)
+
+
 class TestInterruptedUpdate:
     def test_failed_rename_leaves_a_view_the_next_pass_repairs(self, owner, views, monkeypatch):
         _run(owner.store, views)
