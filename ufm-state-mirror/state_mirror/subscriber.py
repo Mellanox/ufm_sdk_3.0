@@ -40,12 +40,18 @@ What the view guarantees:
   updated. Nothing is rolled back; the next pass that succeeds makes the view
   equal to the manifest.
 
+A manifest that is marked incomplete lists what the owner could publish; a file
+it leaves out may still exist at the owner (unreadable, too large for the
+backend, or not written yet). Its files are added and updated as usual and
+step 4 is skipped: nothing is removed on the word of an incomplete manifest.
+The result says that the pass was incomplete.
+
 A manifest with revision 0 is the one a publisher writes when it starts, before
 it has published anything. It lists no files because the owner has not scanned
 them yet, not because the export is empty, so it is treated like a missing
 manifest: the pass fails with ``not_published`` and the view is left as it is.
-The publisher writes revision 1 after its first complete scan, also for an
-export that has no files.
+The publisher writes revision 1 after its first scan without a failure, also
+for an export that has no files.
 
 The staging directory is ``<view root>/.state-mirror/staging/<import>``. It is
 on the same file system as the view, so the rename is atomic, and it is outside
@@ -134,6 +140,9 @@ class ImportResult:
     updated: tuple[str, ...] = ()
     removed: tuple[str, ...] = ()
     unchanged: int = 0
+    # False when the manifest was incomplete: nothing was removed, and a file
+    # that is missing from the view may still exist at the owner.
+    complete: bool = True
 
     @property
     def changed(self) -> bool:
@@ -252,7 +261,9 @@ class _Pass:
                 _place(staging_fd, self._staged[path], dest_fd, path)
             for path in remode:
                 _chmod(dest_fd, path, self._mode(files[path]))
-            removed = _remove_unlisted(dest_fd, set(files))
+            # An incomplete manifest leaves out files the owner could not
+            # publish; they may well exist. Nothing is removed on its word.
+            removed = _remove_unlisted(dest_fd, set(files)) if manifest.complete else []
         except OSError as exc:
             raise self._fail(REASON_LOCAL, f"cannot update the view: {exc}") from exc
 
@@ -264,11 +275,12 @@ class _Pass:
             updated=tuple(updated),
             removed=tuple(removed),
             unchanged=unchanged,
+            complete=manifest.complete,
         )
         if result.changed or remode:
             log.info(
                 "import %s: applied %s/%s revision %d (epoch %d): "
-                "%d created, %d updated, %d removed, %d unchanged",
+                "%d created, %d updated, %d removed, %d unchanged%s",
                 self.name,
                 self.source.owner,
                 self.imported.export,
@@ -278,6 +290,7 @@ class _Pass:
                 len(updated),
                 len(removed),
                 unchanged,
+                "" if manifest.complete else "; the manifest is incomplete, nothing was removed",
             )
         return result
 
@@ -336,6 +349,13 @@ class _Pass:
                 REASON_NOT_PUBLISHED,
                 f"{self.source.owner} has started but has not completed the first "
                 f"publication of export {export!r} (manifest revision {manifest.revision})",
+            )
+        if manifest.withheld:
+            # The list is kept for the owner's restore only; a reader sees nothing.
+            raise self._fail(
+                REASON_NOT_PUBLISHED,
+                f"{self.source.owner} withholds export {export!r}: "
+                "its ownership claim is rejected",
             )
         return manifest
 

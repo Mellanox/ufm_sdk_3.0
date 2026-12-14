@@ -383,9 +383,26 @@ read: they have no owner metadata and are not under the owner's keys.
 **Revision 0.** The manifest a publisher writes at its first start has revision
 0 and no files, because the owner has not scanned them yet. A subscriber does
 not apply it: an existing view stays as it is and the pass fails with
-`not_published`. After its first complete scan the publisher writes revision 1
-for every export, also for one without files, so from revision 1 on an empty
-file list means the export is empty and the view is emptied.
+`not_published`. After its first scan without a failure the publisher writes
+revision 1 for every export, also for one without files.
+
+**Incomplete manifests.** Every manifest carries `complete`: whether the
+owner's last full scan of the export published every file. It is `false` when
+a file could not be read locally, when the backend refused one (too large for
+a ConfigMap, for example), when a write failed, and between a classifier
+reload that changed a member and the scan that follows it. The manifest then
+lists only what was published, and a file it leaves out may still exist at
+the owner. A manifest without the field counts as incomplete.
+
+A subscriber adds and updates the files of an incomplete manifest and removes
+nothing: not a file the list leaves out, not a file `include` no longer
+selects, not a stray file. The result of the pass says it was incomplete, so
+that an import is not taken as done on such a manifest. The next complete
+manifest removes what has to go. As long as the owner has a file it cannot
+publish, its manifest stays incomplete and deletions at the owner do not reach
+the views; the owner's own failure metrics show the cause. Only a complete
+manifest with an empty file list means the export is empty and empties the
+view.
 
 **What the view guarantees.**
 

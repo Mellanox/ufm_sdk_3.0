@@ -393,6 +393,7 @@ class Mirror:
             return MirrorResult()
         aggregate = MirrorResult()
         failed: set[str] = set()
+        failed_exports: set[str] = set()
         for handler in self._handlers:
             self.state.heartbeat()
             # A full scan also checks that the stored snapshot is still this
@@ -408,8 +409,14 @@ class Mirror:
                 failed.add(handler.entry.path)
             else:
                 self._settled(handler)
+            if not result.succeeded and handler.entry.export:
+                failed_exports.add(handler.entry.export)
         flushed = self.flush_pending_deletes(self._waiting_groups(failed))
         aggregate = aggregate.plus(flushed)
+        if self._publisher is not None:
+            # Decides which manifests are marked complete, and gives an export
+            # without files its first manifest revision.
+            self._publisher.scan_finished(failed_exports)
         self._complete_migration(aggregate)
         aggregate = aggregate.plus(self._publish_manifests(heartbeat=True))
         aggregate = aggregate.plus(self._scan_unexpected_deletes())
@@ -439,9 +446,6 @@ class Mirror:
         if self._publisher is None:
             return
         if scan.succeeded:
-            # An export without files gets its first manifest revision here, so
-            # that subscribers can tell it from one that was not scanned yet.
-            self._publisher.complete_first_publication()
             for name in self._publisher.complete_migration():
                 log.info(
                     "export %s is published under its own keys; restore no longer reads "
