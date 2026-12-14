@@ -108,6 +108,11 @@ class RedisStore(Store):
     def __init__(self, client):
         self._client = client
 
+    @property
+    def client(self):
+        """The client the store writes through, for a subscription to its events."""
+        return self._client
+
     def get(self, key: str) -> Optional[tuple[bytes, Meta]]:
         return wire.read_and_verify(self._client, key)
 
@@ -140,11 +145,14 @@ else
 end
 redis.call('SET', KEYS[1], ARGV[4])
 redis.call('SET', KEYS[2], ARGV[5])
-if ARGV[6] ~= '' then redis.call('PUBLISH', ARGV[6], ARGV[7]) end
+if ARGV[6] ~= '' then redis.pcall('PUBLISH', ARGV[6], ARGV[7]) end
 return 1
 """
         # The announcement is sent by the same script as the write, so a reader
-        # never hears of a revision that is not stored yet.
+        # never hears of a revision that is not stored yet. It is sent with
+        # pcall: the write is done at that point, and an announcement that is
+        # refused (no permission for the channel) must not make it look failed.
+        # A reader that hears nothing finds the write at its next poll.
         channel, payload = event or ("", b"")
         expected_body, expected_meta = expected or (b"", None)
         try:

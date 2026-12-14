@@ -339,12 +339,24 @@ so a lost, repeated or unrelated event cannot make a view wrong.
   `state-mirror.nvidia.com/kind=manifest`). This needs the `watch` verb on
   ConfigMaps. The API server ends a watch after 5 minutes and the sidecar
   starts the next one, which also ends a connection that died silently.
+- On Redis/Valkey the owner announces a manifest on the channel
+  `ufm:<deploymentId>:owner:<owner>:state-mirror:events`, by the same script
+  that writes the manifest, so an announcement is never ahead of what is
+  stored. The message is `{"export", "epoch", "revision"}`; only `export` is
+  used. A write succeeds also when its announcement is refused. The sidecar
+  subscribes to the channel of every owner it imports from, on a connection
+  of its own (through Sentinel when it is configured), and pings it every 10
+  seconds; no answer in 10 seconds ends the connection. redis-py makes a lost
+  subscription again by itself and says nothing; the sidecar treats that as a
+  lost connection too. With ACLs the sidecar needs permission for the
+  channels (`&ufm:<deploymentId>:owner:*`).
 - Events can be missed while there is no connection. So the sidecar connects
   first and runs a full check of every import after it, in that order, and
   does the same every time the connection is made again (also after "resource
   version too old", HTTP 410).
 - The poll keeps running. When events are switched off
-  (`STATE_MIRROR_IMPORT_EVENTS=off`), not permitted (HTTP 403) or failing, a
+  (`STATE_MIRROR_IMPORT_EVENTS=off`), not permitted (HTTP 403 for a watch, an
+  ACL error for a channel) or failing, a
   change is found within the poll interval. This is logged once, not on every
   attempt. A connection that failed is tried again after 1 second, doubling
   up to 30; one that is not permitted is tried again every 5 minutes.

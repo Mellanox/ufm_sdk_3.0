@@ -31,7 +31,7 @@ from state_mirror.k8s_client import K8sConfigMapApi  # noqa: E402
 from state_mirror.subscriber_loop import Targets  # noqa: E402
 
 SELECTOR = "state-mirror.nvidia.com/kind=manifest"
-KEY = "ufm:fabric-a:owner:ufm:_sm:manifest:conf"
+KEY = "ufm:fabric-a:owner:ufm:state-mirror:manifest:conf"
 
 
 def _event(kind, name, version, key=KEY):

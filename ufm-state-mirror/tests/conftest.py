@@ -39,6 +39,46 @@ class _Pipe:
                 self._store.pop(op[1], None)
 
 
+class _FakePubSub:
+    """One subscription connection of :class:`FakeRedis`, as redis-py's ``PubSub``."""
+
+    reconnected = False
+
+    def __init__(self, server):
+        self._server = server
+        self.channels = set()
+        self.queue = queue.Queue()
+        self.pings = 0
+
+    def subscribe(self, *channels):
+        if self._server.events_error is not None:
+            raise self._server.events_error
+        self._server.sessions.append(self)
+        for channel in channels:
+            self.channels.add(channel)
+            self.queue.put({"type": "subscribe", "channel": channel.encode(), "data": 1})
+
+    def get_message(self, timeout=0.0):
+        try:
+            item = self.queue.get(timeout=min(timeout, 0.02))
+        except queue.Empty:
+            if self._server.closed:
+                raise ConnectionError("the test is over") from None
+            return None
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def ping(self):
+        self.pings += 1
+        if not self._server.silent:
+            self.queue.put({"type": "pong", "channel": None, "data": b""})
+
+    def close(self):
+        if self in self._server.sessions:
+            self._server.sessions.remove(self)
+
+
 class FakeRedis:
     """Minimal in-memory stand-in for the subset of redis-py the sidecar uses."""
 
@@ -46,6 +86,24 @@ class FakeRedis:
         self.store = {}
         self.before_eval = None
         self.published = []
+        self.sessions = []
+        self.events_error = None  # raised by the next subscribe
+        self.events_muted = False  # a write is not announced: an event that was lost
+        self.silent = False  # the server answers nothing any more, and says nothing
+        self.closed = False
+
+    # --- publish/subscribe ---------------------------------------------------
+
+    def pubsub(self):
+        return _FakePubSub(self)
+
+    def drop_events(self, error=None):
+        """Break every subscription connection."""
+        for session in list(self.sessions):
+            session.queue.put(error or ConnectionError("Connection closed by server."))
+
+    def close(self):
+        self.closed = True
 
     def get(self, key):
         return self.store.get(key)
@@ -102,12 +160,18 @@ class FakeRedis:
         self.store[meta_key] = meta
         if channel:
             self.published.append((channel, payload))
+            if not (self.events_muted or self.silent):
+                for session in list(self.sessions):
+                    if channel in session.channels:
+                        session.queue.put({"type": "message", "channel": channel, "data": payload})
         return 1
 
 
 @pytest.fixture
 def fake_redis():
-    return FakeRedis()
+    server = FakeRedis()
+    yield server
+    server.close()
 
 
 class _FakeWatch:
@@ -131,8 +195,8 @@ class FakeConfigMapApi:
         self.list_selectors = []
         self.watches = []
         self.watch_calls = []
-        self.watch_error = None  # raised by the next watch_cms
-        self.watch_muted = False  # a write is not announced: an event that was lost
+        self.events_error = None  # raised by the next watch_cms
+        self.events_muted = False  # a write is not announced: an event that was lost
         self.closed = False
 
     def read_cm(self, name):
@@ -157,7 +221,7 @@ class FakeConfigMapApi:
             "binary_data": dict(binary_data),
         }
         self.next_resource_version += 1
-        if not self.watch_muted:
+        if not self.events_muted:
             self._announce(kind, name, self.objs[name])
 
     def write_cm_cas(
@@ -196,8 +260,8 @@ class FakeConfigMapApi:
     def watch_cms(self, label_selector, *, timeout_s):
         """One watch. The test ends it (``end_watches``) or makes it fail."""
         self.watch_calls.append(label_selector)
-        if self.watch_error is not None:
-            raise self.watch_error
+        if self.events_error is not None:
+            raise self.events_error
         watch = _FakeWatch(label_selector)
         self.watches.append(watch)
         try:
@@ -224,7 +288,7 @@ class FakeConfigMapApi:
                     {"type": kind, "name": name, "annotations": dict(obj["annotations"])}
                 )
 
-    def end_watches(self, error=None):
+    def drop_events(self, error=None):
         """End every open watch, as the API server does; with ``error``, make it fail."""
         for watch in list(self.watches):
             watch.queue.put(_FakeWatch.END if error is None else error)
