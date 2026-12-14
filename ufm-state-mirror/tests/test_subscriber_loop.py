@@ -226,6 +226,60 @@ class TestFullCheck:
         assert after == before
         assert _status(sub).passes_total == 2
 
+    def test_wake_for_a_full_check_repairs_a_view_whose_manifest_did_not_change(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        (views / "conf" / "tree" / "x").unlink()
+
+        sub.wake("ufm-conf")
+        sub.run_once(now=POLL)
+        assert not (views / "conf" / "tree" / "x").exists()
+
+        sub.wake("ufm-conf", full=True)
+        sub.run_once(now=2 * POLL)
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+        # Asked for once: the next check is a poll again.
+        (views / "conf" / "tree" / "x").unlink()
+        sub.run_once(now=3 * POLL)
+        assert not (views / "conf" / "tree" / "x").exists()
+
+    def test_wake_for_a_full_check_of_every_import(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        (views / "conf" / "a.conf").write_bytes(b"edited")
+
+        sub.wake(full=True)
+        sub.run_once(now=POLL)
+
+        assert (views / "conf" / "a.conf").read_bytes() == b"one"
+
+    def test_full_check_that_failed_is_repeated_at_the_next_poll(self, owner, views):
+        """A poll that finds the manifest unchanged does not stand in for it."""
+        _subscriber(owner.store, views).run_once(now=0.0)
+        # The sidecar restarts; the view and its checkpoint are still there.
+        sub = _subscriber(owner.store, views)
+        (views / "conf" / "tree" / "x").unlink()
+        body = owner.store.get(PREFIX + "tree/x")
+        owner.store.delete(PREFIX + "tree/x")
+
+        sub.run_once(now=0.0)
+        assert _status(sub).failure == subscriber.REASON_BODY_MISSING
+        sub.run_once(now=POLL)
+        assert _status(sub).failure == subscriber.REASON_BODY_MISSING
+        assert _status(sub).last_success_at is None
+
+        owner.store.put(PREFIX + "tree/x", *body)
+        sub.run_once(now=2 * POLL)
+        assert _status(sub).failure is None
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+
+    def test_wake_by_the_key_of_a_manifest(self, owner, views):
+        sub = _subscriber(owner.store, views)
+
+        assert sub.manifest_keys() == {MANIFEST_KEY}
+        assert sub.wake_manifest(MANIFEST_KEY) is True
+        assert sub.wake_manifest(MANIFEST_KEY + "-other") is False
+
     def test_next_full_check_is_one_interval_after_the_last(self, owner, views):
         sub = _subscriber(owner.store, views)
         sub.run_once(now=0.0)
