@@ -689,6 +689,63 @@ class TestIncompleteManifest:
         assert sorted(result.removed) == ["stray", "tree/x"]
         assert _snapshot(conf) == _snapshot(owner.root)
 
+    def _incomplete_with(self, owner, store, change):
+        """Publish ``change`` together with a file that cannot be published."""
+        change(owner)
+        (owner.root / "tree" / "new").write_bytes(b"new")
+        store.refused = {PREFIX + "tree/new"}
+        manifest = self._scan(owner)
+        assert manifest.complete is False
+        return manifest
+
+    def _refused_then_applied(self, owner, store, views, before):
+        with pytest.raises(ImportFailed) as failed:
+            _run(owner.store, views)
+        assert failed.value.reason == subscriber.REASON_INCOMPLETE
+        assert _snapshot(views / "conf") == before
+        assert os.listdir(_staging(views)) == []
+
+        store.refused = set()
+        assert self._scan(owner).complete is True
+        _run(owner.store, views)
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+
+    def test_incomplete_manifest_does_not_replace_a_directory_by_a_file(self, owner, store, views):
+        """It would remove the directory and the files below it."""
+        _run(owner.store, views)
+        before = _snapshot(views / "conf")
+
+        manifest = self._incomplete_with(owner, store, _directory_becomes_a_file)
+        assert "tree/sub" in manifest.files
+        assert "tree/sub/y" not in manifest.files
+
+        self._refused_then_applied(owner, store, views, before)
+        assert (views / "conf" / "tree" / "sub").read_bytes() == b"a file now"
+
+    def test_incomplete_manifest_does_not_replace_a_file_by_a_directory(self, owner, store, views):
+        """It would remove the file that is where the directory must be."""
+        _run(owner.store, views)
+        before = _snapshot(views / "conf")
+
+        manifest = self._incomplete_with(owner, store, _file_becomes_a_directory)
+        assert "tree/x/z" in manifest.files
+        assert "tree/x" not in manifest.files
+
+        self._refused_then_applied(owner, store, views, before)
+        assert (views / "conf" / "tree" / "x" / "z").read_bytes() == b"below"
+
+    def test_incomplete_manifest_leaves_an_empty_directory(self, owner, store, views):
+        _run(owner.store, views)
+
+        self._incomplete_with(owner, store, lambda owner: _mark_deleted(owner, "tree/sub/y"))
+        _run(owner.store, views)
+        assert (views / "conf" / "tree" / "sub" / "y").read_bytes() == b"yyy"
+
+        store.refused = set()
+        self._scan(owner)
+        _run(owner.store, views)
+        assert not (views / "conf" / "tree" / "sub").exists()
+
     def test_first_import_from_an_incomplete_manifest_says_so(self, owner, store, views):
         (owner.root / "tree" / "new").write_bytes(b"new")
         store.refused = {PREFIX + "tree/new"}
@@ -780,6 +837,130 @@ class TestIncompleteManifest:
         manifest = read_manifest(owner.store, UFM, "conf")
         assert (sorted(manifest.files), manifest.complete) == (["a.conf", "tree/x"], True)
         assert _run(owner.store, views).removed == ("tree/sub/y",)
+
+
+def _mark_deleted(owner, relpath):
+    """Delete a file at the owner, seen by its watcher, without publishing yet."""
+    path = owner.root / relpath
+    owner.mirror._mark_delete(owner.mirror._resolver.resolve(str(path)), str(path))
+    path.unlink()
+
+
+def _directory_becomes_a_file(owner):
+    _mark_deleted(owner, "tree/sub/y")
+    (owner.root / "tree" / "sub").rmdir()
+    (owner.root / "tree" / "sub").write_bytes(b"a file now")
+
+
+def _file_becomes_a_directory(owner):
+    _mark_deleted(owner, "tree/x")
+    (owner.root / "tree" / "x").mkdir()
+    (owner.root / "tree" / "x" / "z").write_bytes(b"below")
+
+
+def _directories(root):
+    return sorted(
+        os.path.relpath(os.path.join(base, name), root)
+        for base, dirs, _names in os.walk(root)
+        for name in dirs
+    )
+
+
+class TestPathChangesKind:
+    """With a complete manifest the view follows a path that changed its kind."""
+
+    def test_directory_that_became_a_file(self, owner, views):
+        _run(owner.store, views)
+        _directory_becomes_a_file(owner)
+        owner.publish()
+
+        result = _run(owner.store, views)
+
+        assert result.complete is True
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+        assert (views / "conf" / "tree" / "sub").read_bytes() == b"a file now"
+
+    def test_file_that_became_a_directory(self, owner, views):
+        _run(owner.store, views)
+        _file_becomes_a_directory(owner)
+        owner.publish()
+
+        _run(owner.store, views)
+
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+        assert _directories(views / "conf") == _directories(owner.root)
+
+
+class TestEmptyDirectories:
+    """A manifest lists files only: a directory without one is not in the view."""
+
+    def test_directory_whose_last_file_was_deleted_is_removed(self, owner, views):
+        _run(owner.store, views)
+
+        owner.delete("tree/sub/y")
+        result = _run(owner.store, views)
+
+        assert result.removed == ("tree/sub/y",)
+        assert _directories(views / "conf") == ["tree"]
+
+    def test_every_directory_that_became_empty_is_removed_and_no_other(self, owner, views):
+        deep = owner.root / "tree" / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        (deep / "file").write_bytes(b"deep")
+        (owner.root / "tree" / "a" / "keep").write_bytes(b"keep")
+        owner.publish()
+        _run(owner.store, views)
+        assert "tree/a/b/c" in _directories(views / "conf")
+
+        owner.delete("tree/a/b/c/file")
+        _run(owner.store, views)
+
+        assert _directories(views / "conf") == ["tree", "tree/a", "tree/sub"]
+        assert (views / "conf" / "tree" / "a" / "keep").read_bytes() == b"keep"
+
+    def test_export_without_files_leaves_the_destination_empty_and_in_place(self, owner, views):
+        _run(owner.store, views)
+        inode = os.stat(views / "conf").st_ino
+
+        for path in ("a.conf", "tree/x", "tree/sub/y"):
+            owner.delete(path)
+        result = _run(owner.store, views)
+
+        assert sorted(result.removed) == ["a.conf", "tree/sub/y", "tree/x"]
+        assert os.listdir(views / "conf") == []
+        assert os.stat(views / "conf").st_ino == inode
+
+    def test_file_that_comes_back_gets_its_directory_again(self, owner, views):
+        _run(owner.store, views)
+        owner.delete("tree/sub/y")
+        _run(owner.store, views)
+
+        (owner.root / "tree" / "sub" / "y").write_bytes(b"back")
+        owner.publish()
+        _run(owner.store, views)
+
+        assert (views / "conf" / "tree" / "sub" / "y").read_bytes() == b"back"
+
+    def test_empty_directory_made_by_hand_is_removed(self, owner, views):
+        _run(owner.store, views)
+        (views / "conf" / "tree" / "by-hand" / "deeper").mkdir(parents=True)
+
+        _run(owner.store, views)
+
+        assert _directories(views / "conf") == _directories(owner.root)
+
+    def test_directory_that_cannot_be_removed_fails_the_pass(self, owner, views, monkeypatch):
+        _run(owner.store, views)
+        owner.delete("tree/sub/y")
+
+        def refuse(name, dir_fd=None):
+            raise PermissionError(errno.EACCES, "Permission denied", name)
+
+        monkeypatch.setattr(os, "rmdir", refuse)
+        with pytest.raises(ImportFailed) as failed:
+            _run(owner.store, views)
+
+        assert failed.value.reason == subscriber.REASON_LOCAL
 
 
 class TestInterruptedUpdate:

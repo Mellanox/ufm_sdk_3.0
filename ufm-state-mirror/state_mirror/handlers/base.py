@@ -48,7 +48,9 @@ def path_exists(path: str) -> bool:
     try:
         os.stat(path)
         return True
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
+        # Not a directory: a directory of the path is a file now, so nothing
+        # can be at the path. That is absence as well, not a failure.
         return False
 
 

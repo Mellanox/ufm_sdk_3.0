@@ -103,13 +103,14 @@ class _DownStore:
     def __init__(self, store):
         self._store = store
         self.down = False
+        self.reason = "connection"
 
     def __getattr__(self, name):
         return getattr(self._store, name)
 
     def get(self, key):
         if self.down:
-            raise wire.WireError(f"{key}: read failed", reason="connection")
+            raise wire.WireError(f"{key}: read failed", reason=self.reason)
         return self._store.get(key)
 
 
@@ -422,6 +423,71 @@ class TestNoOp:
 def _counts(sub):
     status = _status(sub)
     return status.files_written_total, status.files_unchanged_total, status.files_removed_total
+
+
+class TestDeletion:
+    """Found at the next poll; an event brings it sooner (see test_events)."""
+
+    def test_deletion_and_restore_are_found_by_the_poll(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+
+        owner.delete("tree/sub/y")
+        sub.run_once(now=POLL)
+        assert not (views / "conf" / "tree" / "sub").exists()
+
+        (owner.root / "tree" / "sub" / "y").write_bytes(b"back")
+        owner.publish()
+        sub.run_once(now=2 * POLL)
+        assert (views / "conf" / "tree" / "sub" / "y").read_bytes() == b"back"
+
+    @pytest.mark.parametrize("reason", ["forbidden", "timeout", "conn"])
+    def test_backend_that_refuses_or_fails_removes_nothing(self, owner, views, reason):
+        store = _DownStore(owner.store)
+        store.reason = reason
+        sub = _subscriber(store, views)
+        sub.run_once(now=0.0)
+        before = _snapshot(views / "conf")
+        owner.delete("tree/x")
+
+        store.down = True
+        sub.run_once(now=POLL)
+        sub.run_once(now=FULL)
+
+        assert _status(sub).failure == subscriber.REASON_BACKEND
+        assert _snapshot(views / "conf") == before
+
+    def test_manifest_that_is_gone_removes_nothing(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        before = _snapshot(views / "conf")
+
+        owner.store.delete(MANIFEST_KEY)
+        sub.run_once(now=POLL)
+        sub.run_once(now=FULL)
+
+        assert _status(sub).failure == subscriber.REASON_NOT_PUBLISHED
+        assert _snapshot(views / "conf") == before
+
+    def test_incomplete_manifest_that_needs_a_path_replaced_is_not_applied(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        before = _snapshot(views / "conf")
+        applied = _status(sub).applied
+
+        def directory_is_listed_as_a_file(manifest):
+            manifest.files["tree"] = manifest.files.pop("tree/x")
+            del manifest.files["tree/sub/y"]
+            manifest.revision += 1
+            manifest.complete = False
+
+        _rewrite_manifest(owner.store, directory_is_listed_as_a_file)
+        sub.run_once(now=POLL)
+
+        assert _status(sub).failure == subscriber.REASON_INCOMPLETE
+        assert _status(sub).applied == applied
+        assert _checkpoint(views)["revision"] == applied[1]
+        assert _snapshot(views / "conf") == before
 
 
 class TestIntervals:
