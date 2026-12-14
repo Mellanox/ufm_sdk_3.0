@@ -696,8 +696,13 @@ class Publisher:
         that no longer lists them has been written.
         """
         state = self._exports[export]
-        below = path.rstrip("/") + "/"
-        targets = [p for p in state.files if p == path or p.startswith(below)]
+        if path in state.files:
+            # A file was deleted. Files that are listed below its name were
+            # published after it: a directory took the name. They stay.
+            targets = [path]
+        else:
+            below = path.rstrip("/") + "/"
+            targets = [p for p in state.files if p.startswith(below)]
         for target in targets:
             entry = state.files.pop(target)
             state.removed_keys.append(entry.key or state.export.key_prefix + target)
