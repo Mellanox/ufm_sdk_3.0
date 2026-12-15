@@ -6,8 +6,7 @@
 # so two deployments, or UFM and a plugin, can share one backend.
 schemaVersion: 2
 deploymentId: cw-fabric-a-ufm-1
-owner:
-  type: ufm
+owner: ufm
 exports:
   - name: opensm
     root: /opt/ufm/files/conf/opensm

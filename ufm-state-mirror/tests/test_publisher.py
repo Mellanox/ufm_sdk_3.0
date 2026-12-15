@@ -47,7 +47,7 @@ def _classifier(root, baseline="skip"):
         {
             "schemaVersion": 2,
             "deploymentId": "fabric-a",
-            "owner": {"type": "ufm"},
+            "owner": "ufm",
             "exports": [
                 {
                     "name": "conf",
@@ -222,7 +222,7 @@ class TestManifest:
             {
                 "schemaVersion": 2,
                 "deploymentId": "fabric-a",
-                "owner": {"type": "ufm"},
+                "owner": "ufm",
                 "exports": [
                     {
                         "name": "conf",

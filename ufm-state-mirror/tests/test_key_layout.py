@@ -50,7 +50,7 @@ def _classifier(root, deployment_id, owner=None):
         {
             "schemaVersion": 2,
             "deploymentId": deployment_id,
-            "owner": owner or {"type": "ufm"},
+            "owner": owner or "ufm",
             "exports": [
                 {
                     "name": "opensm",
@@ -133,7 +133,7 @@ class TestKeyLayout:
         assert keys.scope_of(key) is None
 
     def test_every_key_of_a_version_2_classifier_is_under_the_owner_prefix(self, tmp_path):
-        classifier = _classifier(tmp_path, "fabric-a", {"type": "plugin", "name": "ndt"})
+        classifier = _classifier(tmp_path, "fabric-a", "plugin:ndt")
         for entry in classifier.entries:
             key = entry.redis_key or entry.redis_key_prefix
             assert key.startswith("ufm:fabric-a:owner:plugin:ndt:opensm:")
@@ -190,7 +190,7 @@ class TestTwoDeploymentsOneBackend:
         _seed(tmp_path / "ufm", "ufm")
         _seed(tmp_path / "ndt", "ndt")
         ufm = _classifier(tmp_path / "ufm", "fabric-a")
-        ndt = _classifier(tmp_path / "ndt", "fabric-a", {"type": "plugin", "name": "ndt"})
+        ndt = _classifier(tmp_path / "ndt", "fabric-a", "plugin:ndt")
         _mirror(ufm, any_store)
         _mirror(ndt, any_store)
         assert not set(any_store.list_keys(ufm.owner_prefix)) & set(
@@ -273,7 +273,7 @@ def _directory_classifier(root, members):
         {
             "schemaVersion": 2,
             "deploymentId": "fabric-a",
-            "owner": {"type": "plugin", "name": "ndt"},
+            "owner": "plugin:ndt",
             "exports": [
                 {
                     "name": "config",
