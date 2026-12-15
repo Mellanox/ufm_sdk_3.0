@@ -85,6 +85,95 @@ Arguments: path, name.
 {{- end }}
 
 {{/*
+Rules for the state sharing values of one plugin. They are fail calls, and the
+helper is called from the Deployment template, so they also run when the plugin
+brings its own classifier ConfigMap (the schema checks only the shape of the
+values). Arguments: root, name, k8sName, plugin.
+*/}}
+{{- define "ufm-plugin.stateMirror.validate" -}}
+{{- $root := .root -}}
+{{- $name := .name -}}
+{{- $k8sName := .k8sName -}}
+{{- $plugin := .plugin -}}
+{{- $own := $plugin.stateMirror | default dict -}}
+{{- $nameRule := "^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$" -}}
+{{- /* 1: the deployment ID, and the owner name that comes from the plugin name */ -}}
+{{- if not (regexMatch $nameRule (toString ($root.Values.stateMirror.deploymentId | default ""))) -}}
+{{- fail (printf "plugin %s: stateMirror.deploymentId is required when a plugin uses state sharing: lowercase letters, digits and \"-\", at most 48 characters, got %q" $name ($root.Values.stateMirror.deploymentId | default "")) -}}
+{{- end -}}
+{{- if not (regexMatch $nameRule $k8sName) -}}
+{{- fail (printf "plugin %s: the Kubernetes name %q is the owner name of its state, so it must be lowercase letters, digits and \"-\", at most 48 characters" $name $k8sName) -}}
+{{- end -}}
+{{- /* 14: two plugin names that give one Kubernetes name would share one owner */ -}}
+{{- range $other, $otherPlugin := $root.Values.plugins.entries -}}
+{{- if and (ne $other $name) (eq ($other | replace "_" "-") $k8sName) -}}
+{{- fail (printf "plugin %s: the plugin names %q and %q give the same Kubernetes name %q" $name $name $other $k8sName) -}}
+{{- end -}}
+{{- end -}}
+{{- /* 14: the sidecar shares the pod network with the plugin */ -}}
+{{- $ports := list -}}
+{{- if $plugin.port -}}{{- $ports = append $ports (toString $plugin.port) -}}{{- end -}}
+{{- if $plugin.healthPort -}}{{- $ports = append $ports (toString $plugin.healthPort) -}}{{- end -}}
+{{- range $plugin.ports | default list -}}{{- $ports = append $ports (toString .) -}}{{- end -}}
+{{- if has (toString $root.Values.stateMirror.metricsPort) $ports -}}
+{{- fail (printf "plugin %s: stateMirror.metricsPort %v is also a port of the plugin; they share the pod network" $name $root.Values.stateMirror.metricsPort) -}}
+{{- end -}}
+{{- /* 14: the chart renders the exports; an own classifier would ignore them */ -}}
+{{- if and $own.classifierConfigMap $plugin.publishers -}}
+{{- fail (printf "plugin %s: publishers cannot be used with stateMirror.classifierConfigMap; put the exports in that ConfigMap" $name) -}}
+{{- end -}}
+{{- /* 7, 8, 9, 10: publishers */ -}}
+{{- $pubNames := list -}}
+{{- $pubPaths := list -}}
+{{- range $i, $pub := $plugin.publishers -}}
+{{- if eq $pub.name "state-mirror" -}}
+{{- fail (printf "plugin %s: publishers[%d]: the name \"state-mirror\" is reserved for the control objects" $name $i) -}}
+{{- end -}}
+{{- if has $pub.name $pubNames -}}
+{{- fail (printf "plugin %s: publishers[%d]: the name %q is used twice" $name $i $pub.name) -}}
+{{- end -}}
+{{- $pubNames = append $pubNames $pub.name -}}
+{{- $path := clean $pub.path -}}
+{{- if not (or (eq $path "/config") (hasPrefix "/config/" $path) (eq $path "/data") (hasPrefix "/data/" $path)) -}}
+{{- fail (printf "plugin %s: publishers[%d] (%s): path %q must be /config, /data or inside one of them (the only volumes the plugin and the state-mirror containers share)" $name $i $pub.name $pub.path) -}}
+{{- end -}}
+{{- range $other := $pubPaths -}}
+{{- if or (eq $path $other) (hasPrefix (printf "%s/" $other) $path) (hasPrefix (printf "%s/" $path) $other) -}}
+{{- fail (printf "plugin %s: publishers[%d] (%s): path %q overlaps the path %q of another publisher" $name $i $pub.name $path $other) -}}
+{{- end -}}
+{{- end -}}
+{{- $pubPaths = append $pubPaths $path -}}
+{{- end -}}
+{{- /* 2, 3, 4, 5, 6: subscribers */ -}}
+{{- $subNames := list -}}
+{{- $mounts := list -}}
+{{- range $i, $sub := $plugin.subscribers -}}
+{{- if not $sub.mountPath -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s) needs a mountPath, also when it is not required: the directory the plugin reads the import from" $name $i $sub.name) -}}
+{{- end -}}
+{{- if has $sub.name $subNames -}}
+{{- fail (printf "plugin %s: subscribers[%d]: the name %q is used twice" $name $i $sub.name) -}}
+{{- end -}}
+{{- $subNames = append $subNames $sub.name -}}
+{{- $mount := toString $sub.mountPath -}}
+{{- if not (regexMatch "^/[^\\s]*[^/\\s]$" $mount) -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s): mountPath %q must be an absolute path without a trailing \"/\"" $name $i $sub.name $mount) -}}
+{{- end -}}
+{{- range $volume := list "/config" "/data" "/log" -}}
+{{- if or (eq $mount $volume) (hasPrefix (printf "%s/" $volume) $mount) (hasPrefix (printf "%s/" $mount) $volume) -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s): mountPath %q overlaps %s, a volume of the plugin" $name $i $sub.name $mount $volume) -}}
+{{- end -}}
+{{- end -}}
+{{- range $other := $mounts -}}
+{{- if or (eq $mount $other) (hasPrefix (printf "%s/" $other) $mount) (hasPrefix (printf "%s/" $mount) $other) -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s): mountPath %q overlaps the mountPath %q of another subscriber" $name $i $sub.name $mount $other) -}}
+{{- end -}}
+{{- end -}}
+{{- $mounts = append $mounts $mount -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 The classifier of one plugin (schemaVersion 2). The owner is plugin:<Kubernetes
 name of the plugin>. An import's view is /views/<import name>; /views is the
 directory given to the engine in STATE_MIRROR_VIEW_ROOTS. Arguments: root, name,
