@@ -48,7 +48,7 @@ def _classifier(root, members, deployment_id="fabric-a", owner=None):
         {
             "schemaVersion": 2,
             "deploymentId": deployment_id,
-            "owner": owner or {"type": "ufm"},
+            "owner": owner or "ufm",
             "exports": [
                 {
                     "name": "conf",
@@ -180,7 +180,7 @@ class TestWrittenObjects:
         classifier = _classifier(
             tmp_path,
             [{"path": "plugins", "handler": "directory", "recursive": True}],
-            owner={"type": "plugin", "name": "ndt"},
+            owner="plugin:ndt",
         )
         (handler,) = _handlers(classifier, fake_redis, publication)
         assert handler.mirror().writes == 1

@@ -239,6 +239,104 @@ as a directory: a ConfigMap mounted with `subPath` is never updated.
 - A delete that was observed but not yet sent to the backend is dropped when
   the reload changes or removes its entry. That file stays in the backend.
 
+## Classifier format (`schemaVersion: 2`)
+
+A version 2 classifier names an owner, the files it publishes (`exports`) and
+the exports of other owners it reads (`imports`). An unknown field is an error
+unless its name starts with `x-`.
+
+```yaml
+schemaVersion: 2
+deploymentId: cw-fabric-a-ufm-1     # the same in every pod of one deployment
+owner: plugin:port-warden           # or: ufm
+exports:
+  - name: config                    # short form: one file or one directory
+    source: /config
+    handler: directory
+    recursive: true
+imports:
+  - name: opensm-config
+    from: ufm/opensm                # <owner>/<export>
+    destination: /opt/ufm/files/conf/opensm
+    include: [opensm.conf]
+    required: true
+    fileMode: "0644"
+```
+
+Several files under one export name use `root` and `members` in place of
+`source`:
+
+```yaml
+exports:
+  - name: opensm
+    root: /opt/ufm/files/conf/opensm
+    members:
+      - {path: opensm.conf, handler: blob}
+      - {path: guid2lid, handler: atomic_blob}
+```
+
+Complete files are in `examples/classifier-v2-*.yaml`.
+
+Top level:
+
+| Field | Required | Meaning |
+|-------|----------|---------|
+| `schemaVersion` | yes | `2`. |
+| `deploymentId` | yes | Names the deployment; part of every backend key. Lowercase letters, digits and `-`, 1 to 48 characters. Two pods share files only when it is equal. |
+| `owner` | yes | `ufm` or `plugin:<name>`, as in logs, metadata and the ownership index. |
+| `exports` | one of the two | Files this owner publishes. |
+| `imports` | one of the two | Exports of other owners copied into local views. |
+
+An export:
+
+| Field | Required | Meaning |
+|-------|----------|---------|
+| `name` | yes | Name of the export. `state-mirror` is reserved. |
+| `source` | short form | Absolute path of the one file or directory. Takes the member fields below, except `path`, on the export itself. |
+| `root` | long form | Absolute directory that the member paths are relative to. |
+| `members` | long form | Non-empty list of members. |
+| `sharedRoot` | no | The path under `/opt/ufm/files` that the root stands for, used for the ownership claim. Default: the root itself when it is under `/opt/ufm/files`; for a plugin, `/config` and `/data` stand for `/opt/ufm/files/conf/plugins/<name>` and `/opt/ufm/files/data/plugins/<name>`. |
+
+A member:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `path` | required | Path relative to the root; `.` is the root itself. |
+| `handler` | required | `blob`, `atomic_blob`, `directory` or `sqlite`. |
+| `recursive` | `false` | For a directory: also the files of its subdirectories. |
+| `key` | the path | Text of the backend key below the export prefix. Set it to rename `path` and keep the stored state. |
+| `rateLimitMs` | `100` | Shortest time between two publications of the file. |
+| `pollIntervalMs` | `200` | For `sqlite`: how often the database is checked for a change. |
+| `snapshotMethod` | _(none)_ | For `sqlite`: how the snapshot is taken, for example `online_backup`. |
+| `baseline` | `skip` | What a first install starts with: `skip`, `empty` or `image`. |
+| `baselinePath` | _(none)_ | The file to copy when `baseline` is `image`. |
+| `legacyKey` | _(none)_ | The key the path had in an `entries` classifier (see the migration section). |
+
+An import:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `name` | required | Name of the import in this classifier. |
+| `from` | required | `<owner>/<export>`, for example `ufm/opensm` or `plugin:ndt/config`. Not this classifier's own owner. |
+| `destination` | required | Absolute directory of the local view. It must be inside a directory of `STATE_MIRROR_VIEW_ROOTS`, which the chart sets to the volumes mounted for imports. |
+| `include` | every file | Which files of the export to copy, as paths relative to the export root. |
+| `required` | `false` | Whether the pod is ready only when this import has an owner. |
+| `fileMode` | the published mode | Permission bits of the copied files, as a quoted octal string such as `"0644"`. |
+
+`notify` is refused: this release has no change hook.
+
+The member fields are the fields of an `entries` classifier under these names:
+
+| `entries` classifier | Version 2 member |
+|----------------------|------------------|
+| `path` (absolute) | `path` (relative to `root`), or `source` |
+| `handler`, `recursive`, `baseline` | the same |
+| `redis_key`, `redis_key_prefix` | `key` (optional; the deployment, owner and export are added by the engine) |
+| `rate_limit_ms` | `rateLimitMs` |
+| `poll_interval_ms` | `pollIntervalMs` |
+| `snapshot_method` | `snapshotMethod` |
+| `baseline_path` | `baselinePath` |
+
 ## File ownership (classifier `schemaVersion: 2`)
 
 Before a sidecar publishes an export it writes a claim for it into the index of
@@ -595,6 +693,7 @@ exports:
 | `STATE_MIRROR_MIGRATION_REPORT_CONFIGMAP` | _(none)_ | UFM, version 2 classifier. Name of the ConfigMap that gets the inventory of the old keys (`report.json`). See "Inventory of the old keys". |
 | `STATE_MIRROR_FAIL_ON_UNCOVERED_LEGACY_KEYS` | `false` | Preflight and restore. Refuse to go on when an old key is not taken over by any export. |
 | `STATE_MIRROR_CLAIMANT` | _(set by the chart)_ | Names the install. The deployment ID record is kept per claimant; see "Deployment ID record". |
+| `STATE_MIRROR_VIEW_ROOTS` | _(none)_ | Directories an import may write its view below, separated by `:`. The chart sets it to the volumes it mounts for imports. Without it every import is refused. |
 | `STATE_MIRROR_DEPLOYMENT_ID` | _(none)_ | Default of `--deployment-id` for `python -m state_mirror.index`. |
 | `STATE_MIRROR_BACKEND` | `configmap` | Install-wide storage backend: `configmap` (default, etcd-backed) or `redis` (BYO). Invalid values fail closed at startup. |
 | `STATE_MIRROR_LOG_LEVEL` | `INFO` | Log level. |

@@ -22,6 +22,7 @@ import os
 import pytest
 
 from state_mirror.classifier import (
+    VIEW_ROOTS_ENV,
     Baseline,
     Classifier,
     ClassifierError,
@@ -43,7 +44,7 @@ def _ufm_doc(**over):
     doc = {
         "schemaVersion": 2,
         "deploymentId": "fabric-a",
-        "owner": {"type": "ufm"},
+        "owner": "ufm",
         "exports": [
             {
                 "name": "opensm",
@@ -62,8 +63,7 @@ def _ufm_doc(**over):
 def _import(**over):
     item = {
         "name": "opensm-config",
-        "owner": {"type": "ufm"},
-        "export": "opensm",
+        "from": "ufm/opensm",
         "destination": VIEW,
     }
     item.update(copy.deepcopy(over))
@@ -74,8 +74,7 @@ def _plugin_doc(**over):
     doc = {
         "schemaVersion": 2,
         "deploymentId": "fabric-a",
-        "owner": {"type": "plugin", "name": "port-warden"},
-        "viewRoots": [VIEW_ROOT],
+        "owner": "plugin:port-warden",
         "exports": [
             {
                 "name": "config",
@@ -89,9 +88,15 @@ def _plugin_doc(**over):
     return doc
 
 
-def _rejects(doc, match):
+@pytest.fixture(autouse=True)
+def _view_roots(monkeypatch):
+    """The view root the chart would set for the plugin of ``_plugin_doc``."""
+    monkeypatch.setenv(VIEW_ROOTS_ENV, VIEW_ROOT)
+
+
+def _rejects(doc, match, view_roots=None):
     with pytest.raises(ClassifierError, match=match):
-        Classifier.from_dict(doc)
+        Classifier.from_dict(doc, view_roots=view_roots)
 
 
 class TestLoad:
@@ -193,27 +198,14 @@ class TestLoad:
         assert imported.include == ()
         assert imported.required is False
         assert imported.file_mode is None
-        assert imported.notify.enabled is False
-        assert imported.notify.method == "POST"
-        assert imported.notify.events == ("create", "update", "delete")
-        assert imported.notify.notify_on_initial_sync is False
-        assert imported.notify.debounce_milliseconds == 500
-        assert imported.notify.timeout_seconds == 5
-        assert imported.notify.failure_policy == "report"
 
-    def test_import_with_include_mode_and_hook(self):
+    def test_import_with_include_and_mode(self):
         doc = _plugin_doc(
             imports=[
                 _import(
                     include=["opensm.conf", "*.conf"],
                     required=True,
                     fileMode="0640",
-                    notify={
-                        "enabled": True,
-                        "url": "http://127.0.0.1:9338/cert_refresh",
-                        "events": ["update"],
-                        "debounceMilliseconds": 100,
-                    },
                 )
             ]
         )
@@ -221,15 +213,10 @@ class TestLoad:
         assert imported.include == ("opensm.conf", "*.conf")
         assert imported.required is True
         assert imported.file_mode == 0o640
-        assert imported.notify.enabled is True
-        assert imported.notify.url == "http://127.0.0.1:9338/cert_refresh"
-        assert imported.notify.events == ("update",)
-        assert imported.notify.debounce_milliseconds == 100
 
     def test_fields_starting_with_x_are_notes(self):
         doc = _plugin_doc()
         doc["x-note"] = "anything"
-        doc["owner"]["x-team"] = "ufm"
         doc["exports"][0]["x-phase"] = 3
         doc["exports"][0]["members"][0]["x-writer"] = "init.sh"
         doc["imports"][0]["x-why"] = "reads opensm.conf"
@@ -358,7 +345,7 @@ class TestValidationErrors:
     # 1 -- two imports have the same name.
     def test_01_duplicate_import_name(self):
         doc = _plugin_doc(imports=[_import(), _import(destination="/views/other")])
-        _rejects(doc, "import 'opensm-config': duplicate import name")
+        _rejects(doc, "import 'opensm-config': duplicate import name", [VIEW, "/views"])
 
     # 2 -- two import destinations are equal, or one is inside the other.
     @pytest.mark.parametrize("second", [VIEW, VIEW + "/sub"])
@@ -411,13 +398,12 @@ class TestValidationErrors:
     # 6 -- a path is both export and import.
     @pytest.mark.parametrize("destination", ["/config", "/config/opensm"])
     def test_06_import_destination_inside_an_export(self, destination):
-        doc = _plugin_doc(viewRoots=["/"], imports=[_import(destination=destination)])
-        _rejects(doc, "overlaps '/config', which export 'config' publishes")
+        doc = _plugin_doc(imports=[_import(destination=destination)])
+        _rejects(doc, "overlaps '/config', which export 'config' publishes", ["/config"])
 
     def test_06_export_inside_an_import_destination(self):
-        doc = _plugin_doc(viewRoots=["/"], imports=[_import(destination="/config")])
-        doc["exports"][0]["root"] = "/config/sub"
-        _rejects(doc, "overlaps '/config/sub', which export 'config' publishes")
+        doc = _plugin_doc(imports=[_import(destination="/")])
+        _rejects(doc, "overlaps '/config', which export 'config' publishes", ["/"])
 
     # 7 -- schemaVersion is missing or is not 2 while exports or imports is present.
     @pytest.mark.parametrize("version", [None, 1, "2", True])
@@ -462,24 +448,19 @@ class TestValidationErrors:
         assert Classifier.from_dict(_ufm_doc(deploymentId="a" * 48)).deployment_id == "a" * 48
 
     # 11 -- the owner is wrong.
-    def test_11_unknown_owner_type(self):
-        _rejects(_ufm_doc(owner={"type": "operator"}), "owner: 'type' must be 'ufm' or 'plugin'")
+    @pytest.mark.parametrize(
+        "owner", ["operator", "plugin", "plugin:", "ufm:x", "UFM", {"type": "ufm"}, None]
+    )
+    def test_11_owner_is_not_ufm_or_a_plugin(self, owner):
+        _rejects(_ufm_doc(owner=owner), "owner: (must be 'ufm' or 'plugin:<name>'|'name' must be)")
 
     def test_11_missing_owner(self):
         doc = _ufm_doc()
         del doc["owner"]
-        _rejects(doc, "owner: must be a mapping")
-
-    def test_11_plugin_without_name(self):
-        _rejects(_plugin_doc(owner={"type": "plugin"}), "owner: 'name' must be")
-
-    def test_11_ufm_with_name(self):
-        _rejects(
-            _ufm_doc(owner={"type": "ufm", "name": "x"}), "'name' is not allowed when type is 'ufm'"
-        )
+        _rejects(doc, "owner: must be 'ufm' or 'plugin:<name>', got None")
 
     def test_11_plugin_name_breaks_the_character_rule(self):
-        _rejects(_plugin_doc(owner={"type": "plugin", "name": "Port_Warden"}), "owner: 'name' must")
+        _rejects(_plugin_doc(owner="plugin:Port_Warden"), "owner: 'name' must")
 
     # 12 -- two exports have the same name; an export is named state-mirror.
     def test_12_duplicate_export_name(self):
@@ -506,17 +487,17 @@ class TestValidationErrors:
     def test_name_with_a_trailing_newline_is_rejected(self):
         """A YAML block value (``deploymentId: |``) ends with a newline."""
         _rejects(_ufm_doc(deploymentId="fabric-a\n"), "'deploymentId' must be")
-        _rejects(_plugin_doc(owner={"type": "plugin", "name": "port-warden\n"}), "'name' must")
+        _rejects(_plugin_doc(owner="plugin:port-warden\n"), "'name' must")
         doc = _ufm_doc()
         doc["exports"][0]["name"] = "opensm\n"
         _rejects(doc, "exports\\[0\\]: 'name' must be")
         _rejects(_plugin_doc(imports=[_import(name="opensm-config\n")]), "'name' must be")
-        _rejects(_plugin_doc(imports=[_import(export="opensm\n")]), "'export' must be")
+        _rejects(_plugin_doc(imports=[_import(**{"from": "ufm/opensm\n"})]), "'export' must be")
 
     def test_import_of_the_reserved_export_name_is_rejected(self):
         """No owner can publish it, so a required import would never be ready."""
-        doc = _plugin_doc(imports=[_import(export="state-mirror", required=True)])
-        _rejects(doc, "'export' cannot be the reserved name 'state-mirror'")
+        doc = _plugin_doc(imports=[_import(**{"from": "ufm/state-mirror"}, required=True)])
+        _rejects(doc, "'from' cannot name the reserved export 'state-mirror'")
 
     # 13 -- an export root is not absolute; a member path is absolute or leaves root.
     def test_13_relative_export_root(self):
@@ -589,81 +570,64 @@ class TestValidationErrors:
         doc["exports"][0]["root"] = "/config"
         _rejects(doc, "'root' '/config' is outside /opt/ufm/files; set 'sharedRoot'")
 
-    # 16 -- an import destination is outside every viewRoots item.
+    # 16 -- an import destination is outside every view root the chart set.
     def test_16_destination_outside_view_roots(self):
         _rejects(
             _plugin_doc(imports=[_import(destination="/opt/ufm/files/conf/telemetry")]),
-            "is not inside any of 'viewRoots' \\(/views\\)",
+            "is not inside any view root \\(STATE_MIRROR_VIEW_ROOTS: /opt/ufm/files/conf/opensm\\)",
         )
 
-    def test_16_no_view_roots(self):
-        doc = _plugin_doc()
-        del doc["viewRoots"]
-        _rejects(doc, "is not inside any of 'viewRoots' \\(none given\\)")
+    def test_16_no_view_roots(self, monkeypatch):
+        monkeypatch.delenv(VIEW_ROOTS_ENV)
+        _rejects(
+            _plugin_doc(), "is not inside any view root \\(STATE_MIRROR_VIEW_ROOTS: not set\\)"
+        )
 
     def test_16_relative_view_root(self):
-        _rejects(_plugin_doc(viewRoots=["views"]), "'viewRoots\\[0\\]' 'views' must be an absolute")
+        _rejects(_plugin_doc(), "STATE_MIRROR_VIEW_ROOTS: 'view root' 'views' must be", ["views"])
 
-    # 17 -- an import refers to the classifier's own owner.
+    def test_16_view_roots_are_read_from_the_environment(self, monkeypatch):
+        monkeypatch.setenv(VIEW_ROOTS_ENV, f"/views{os.pathsep}{VIEW}")
+        assert Classifier.from_dict(_plugin_doc()).view_roots == ("/views", VIEW)
+
+    def test_16_view_roots_are_not_a_classifier_field(self):
+        _rejects(
+            _plugin_doc(viewRoots=[VIEW]),
+            "'viewRoots' is not a classifier field: the chart sets STATE_MIRROR_VIEW_ROOTS",
+        )
+
+    # 17 -- an import refers to the classifier's own owner, or 'from' is malformed.
     def test_17_import_from_own_owner(self):
-        doc = _plugin_doc(imports=[_import(owner={"type": "plugin", "name": "port-warden"})])
+        doc = _plugin_doc(imports=[_import(**{"from": "plugin:port-warden/config"})])
         _rejects(doc, "cannot refer to the classifier's own owner \\(plugin:port-warden\\)")
 
     def test_17_import_from_another_plugin_is_accepted(self):
-        doc = _plugin_doc(imports=[_import(owner={"type": "plugin", "name": "other"})])
-        assert Classifier.from_dict(doc).imports[0].owner.label == "plugin:other"
+        doc = _plugin_doc(imports=[_import(**{"from": "plugin:other/config"})])
+        imported = Classifier.from_dict(doc).imports[0]
+        assert (imported.owner.label, imported.export) == ("plugin:other", "config")
+
+    @pytest.mark.parametrize(
+        "source", [None, "opensm", "ufm/", "/opensm", "ufm/a/b", "operator/opensm", ["ufm", "x"]]
+    )
+    def test_17_from_is_not_an_owner_and_an_export(self, source):
+        doc = _plugin_doc(imports=[_import(**{"from": source})])
+        _rejects(doc, "'from' (must be '<owner>/<export>'|owner: must be)|'export' must be")
+
+    @pytest.mark.parametrize("field", ["owner", "export"])
+    def test_17_owner_and_export_are_one_field(self, field):
+        doc = _plugin_doc(imports=[_import(**{field: "ufm"})])
+        _rejects(doc, "'owner' and 'export' are written as one field, 'from: <owner>/<export>'")
 
     # 18 -- an include pattern is absolute or contains '..'.
     @pytest.mark.parametrize("pattern", ["/etc/passwd", "../secret", "a/../../b"])
     def test_18_bad_include_pattern(self, pattern):
         _rejects(_plugin_doc(imports=[_import(include=[pattern])]), "'include' pattern")
 
-    # 19 -- the hook is wrong.
-    @pytest.mark.parametrize(
-        "url",
-        [
-            "http://10.0.0.5:9338/reload",
-            "https://127.0.0.1:9338/reload",
-            "http://127.0.0.1/reload",
-            "http://localhost.example.com:80/",
-            "http://user:pw@127.0.0.1:9338/",
-            "127.0.0.1:9338",
-            9338,
-        ],
-    )
-    def test_19_hook_url_is_not_loopback_http_with_a_port(self, url):
-        doc = _plugin_doc(imports=[_import(notify={"enabled": True, "url": url})])
-        _rejects(doc, "notify: 'url' .* must be http://127.0.0.1:<port> or http://localhost")
-
-    def test_19_localhost_url_is_accepted(self):
-        doc = _plugin_doc(
-            imports=[_import(notify={"enabled": True, "url": "http://localhost:8080/r"})]
-        )
-        assert Classifier.from_dict(doc).imports[0].notify.url == "http://localhost:8080/r"
-
-    def test_19_enabled_hook_needs_a_url(self):
-        _rejects(
-            _plugin_doc(imports=[_import(notify={"enabled": True})]),
-            "'url' is required when the hook is enabled",
-        )
-
-    def test_19_hook_method_not_allowed(self):
-        doc = _plugin_doc(imports=[_import(notify={"method": "DELETE"})])
-        _rejects(doc, "'method' 'DELETE' is not allowed")
-
-    def test_19_hook_event_not_allowed(self):
-        doc = _plugin_doc(imports=[_import(notify={"events": ["rename"]})])
-        _rejects(doc, "event 'rename' is not allowed")
-
-    def test_19_hook_failure_policy_not_allowed(self):
-        doc = _plugin_doc(imports=[_import(notify={"failurePolicy": "required"})])
-        _rejects(doc, "'failurePolicy' 'required' is not allowed")
-
-    @pytest.mark.parametrize("field", ["debounceMilliseconds", "timeoutSeconds"])
-    @pytest.mark.parametrize("value", [0, -1, "5", True])
-    def test_19_hook_number_is_not_positive(self, field, value):
-        doc = _plugin_doc(imports=[_import(notify={field: value})])
-        _rejects(doc, f"'{field}' must be")
+    # 19 -- a change hook is asked for; this release has none.
+    @pytest.mark.parametrize("notify", [{"url": "http://127.0.0.1:9338/reload"}, {}, None])
+    def test_19_notify_is_not_supported_yet(self, notify):
+        doc = _plugin_doc(imports=[_import(notify=notify)])
+        _rejects(doc, "import 'opensm-config': 'notify' is not supported yet")
 
     # 20 -- a member rule of today is broken.
     def test_20_image_baseline_without_path(self):
@@ -727,10 +691,6 @@ class TestValidationErrors:
     # 21 -- a field is unknown and does not start with 'x-'.
     def test_21_unknown_top_level_field(self):
         _rejects(_ufm_doc(instanceId="fabric-a"), "classifier: unknown field 'instanceId'")
-
-    def test_21_unknown_owner_field(self):
-        doc = _ufm_doc(owner={"type": "ufm", "instance": "1"})
-        _rejects(doc, "owner: unknown field 'instance'")
 
     def test_21_unknown_export_field(self):
         doc = _ufm_doc()

@@ -64,7 +64,7 @@ def new_doc(root, legacy=True):
     return {
         "schemaVersion": 2,
         "deploymentId": "fabric-a",
-        "owner": {"type": "ufm"},
+        "owner": "ufm",
         "exports": [
             {
                 "name": "conf",

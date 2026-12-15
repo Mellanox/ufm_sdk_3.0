@@ -37,7 +37,6 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Iterable, Optional
-from urllib.parse import urlsplit
 
 import yaml
 
@@ -68,10 +67,10 @@ SHARED_FILES_ROOT = "/opt/ufm/files"
 # A plugin's own volumes and the directory each one stands for in the UFM tree.
 PLUGIN_LOCAL_ROOTS = (("/config", "conf"), ("/data", "data"))
 
-NOTIFY_METHODS = ("POST",)
-NOTIFY_EVENTS = ("create", "update", "delete")
-NOTIFY_FAILURE_POLICIES = ("report",)
-NOTIFY_HOSTS = ("127.0.0.1", "localhost")
+# Directories below which an import may write its view, separated by ':'. The
+# chart sets it from the volumes it mounts for imports. It is not a field of
+# the classifier: a guard written in the file it guards would always pass.
+VIEW_ROOTS_ENV = "STATE_MIRROR_VIEW_ROOTS"
 
 # Deployment ID, plugin name, export name and import name: lowercase letters,
 # digits and '-', 1 to 48 characters, starting and ending with a letter or digit.
@@ -264,20 +263,6 @@ class Export:
 
 
 @dataclass(frozen=True)
-class Notify:
-    """Optional local HTTP call after an imported file changes (HLD 10.5)."""
-
-    enabled: bool = False
-    method: str = "POST"
-    url: Optional[str] = None
-    events: tuple[str, ...] = NOTIFY_EVENTS
-    notify_on_initial_sync: bool = False
-    debounce_milliseconds: int = 500
-    timeout_seconds: int = 5
-    failure_policy: str = "report"
-
-
-@dataclass(frozen=True)
 class Import:
     """An export of another owner, copied into a local read-only view."""
 
@@ -288,7 +273,6 @@ class Import:
     include: tuple[str, ...] = ()
     required: bool = False
     file_mode: Optional[int] = None
-    notify: Notify = field(default_factory=Notify)
 
 
 @dataclass
@@ -323,12 +307,15 @@ class Classifier:
         return Identity(self.deployment_id, self.owner.label)
 
     @staticmethod
-    def from_dict(doc: dict[str, Any]) -> "Classifier":
+    def from_dict(doc: dict[str, Any], view_roots: Optional[list[str]] = None) -> "Classifier":
+        """Validate ``doc``. ``view_roots`` defaults to the ``VIEW_ROOTS_ENV`` setting."""
         if not isinstance(doc, dict):
             raise ClassifierError("classifier document must be a mapping")
         version = doc.get("schemaVersion")
         if _is_version(version, SCHEMA_VERSION_SHARING) or "exports" in doc or "imports" in doc:
-            return _SharingParser(doc).parse()
+            if view_roots is None:
+                view_roots = view_roots_from_env()
+            return _SharingParser(doc, view_roots).parse()
         if version is not None and not _is_version(version, SCHEMA_VERSION_ENTRIES):
             raise ClassifierError(
                 f"unsupported schemaVersion {version!r} "
@@ -524,8 +511,7 @@ def _filesystem_path_overlap(a: Entry, b: Entry) -> bool:
 
 # --- schema version 2: owner, exports and imports ----------------------------
 
-_TOP_FIELDS = ("schemaVersion", "deploymentId", "owner", "viewRoots", "exports", "imports")
-_OWNER_FIELDS = ("type", "name")
+_TOP_FIELDS = ("schemaVersion", "deploymentId", "owner", "exports", "imports")
 _MEMBER_FIELDS = (
     "path",
     "handler",
@@ -543,26 +529,21 @@ _EXPORT_FIELDS = ("name", "root", "sharedRoot", "members")
 _EXPORT_SHORT_FIELDS = ("name", "source", "sharedRoot") + tuple(
     f for f in _MEMBER_FIELDS if f != "path"
 )
-_IMPORT_FIELDS = (
-    "name",
-    "owner",
-    "export",
-    "destination",
-    "include",
-    "required",
-    "fileMode",
-    "notify",
-)
-_NOTIFY_FIELDS = (
-    "enabled",
-    "method",
-    "url",
-    "events",
-    "notifyOnInitialSync",
-    "debounceMilliseconds",
-    "timeoutSeconds",
-    "failurePolicy",
-)
+_IMPORT_FIELDS = ("name", "from", "destination", "include", "required", "fileMode")
+# Fields that are refused with an explanation instead of "unknown field".
+_TOP_HINTS = {
+    "viewRoots": f"'viewRoots' is not a classifier field: the chart sets {VIEW_ROOTS_ENV}",
+}
+_IMPORT_HINTS = {
+    "owner": "'owner' and 'export' are written as one field, 'from: <owner>/<export>'",
+    "export": "'owner' and 'export' are written as one field, 'from: <owner>/<export>'",
+    "notify": "'notify' is not supported yet: this release has no change hook",
+}
+
+
+def view_roots_from_env() -> list[str]:
+    """The view roots the chart configured; none when the variable is unset."""
+    return [root for root in os.environ.get(VIEW_ROOTS_ENV, "").split(os.pathsep) if root]
 
 
 def _is_version(value: Any, expected: int) -> bool:
@@ -606,13 +587,14 @@ class _SharingParser:
     reports all mistakes together, as the ``entries`` loader does for overlaps.
     """
 
-    def __init__(self, doc: dict[str, Any]):
+    def __init__(self, doc: dict[str, Any], view_roots: list[str]):
         self._doc = doc
+        self._view_roots_setting = view_roots
         self._errors: list[str] = []
 
     def parse(self) -> Classifier:
         doc = self._doc
-        self._unknown_fields(doc, _TOP_FIELDS + ("entries",), "classifier")
+        self._unknown_fields(doc, _TOP_FIELDS + ("entries",), "classifier", _TOP_HINTS)
         if not _is_version(doc.get("schemaVersion"), SCHEMA_VERSION_SHARING):
             self._errors.append(
                 f"'exports' and 'imports' require schemaVersion: {SCHEMA_VERSION_SHARING} "
@@ -626,7 +608,7 @@ class _SharingParser:
 
         deployment_id = self._name(doc.get("deploymentId"), "deploymentId", "classifier")
         owner = self._owner(doc.get("owner"), "owner")
-        view_roots = self._view_roots(doc.get("viewRoots"))
+        view_roots = self._view_roots(self._view_roots_setting)
         exports = self._exports(doc.get("exports"), deployment_id, owner)
         imports = self._imports(doc.get("imports"), owner, view_roots)
         if not exports and not imports and self._is_list_or_absent("exports", "imports"):
@@ -652,20 +634,16 @@ class _SharingParser:
     # --- owner -----------------------------------------------------------
 
     def _owner(self, raw: Any, ctx: str) -> Optional[Owner]:
-        if not self._mapping(raw, _OWNER_FIELDS, ctx):
-            return None
-        owner_type = raw.get("type")
-        if owner_type not in (OWNER_UFM, OWNER_PLUGIN):
+        """``ufm`` or ``plugin:<name>``, the form used in logs, metadata and the index."""
+        if raw == OWNER_UFM:
+            return Owner(OWNER_UFM)
+        prefix = OWNER_PLUGIN + ":"
+        if not isinstance(raw, str) or not raw.startswith(prefix):
             self._errors.append(
-                f"{ctx}: 'type' must be '{OWNER_UFM}' or '{OWNER_PLUGIN}', got {owner_type!r}"
+                f"{ctx}: must be '{OWNER_UFM}' or '{OWNER_PLUGIN}:<name>', got {raw!r}"
             )
             return None
-        if owner_type == OWNER_UFM:
-            if raw.get("name") is not None:
-                self._errors.append(f"{ctx}: 'name' is not allowed when type is '{OWNER_UFM}'")
-                return None
-            return Owner(OWNER_UFM)
-        name = self._name(raw.get("name"), "name", ctx)
+        name = self._name(raw[len(prefix) :], "name", ctx)
         return Owner(OWNER_PLUGIN, name) if name else None
 
     # --- exports ---------------------------------------------------------
@@ -883,8 +861,8 @@ class _SharingParser:
 
     def _view_roots(self, raw: Any) -> list[str]:
         roots = []
-        for index, item in enumerate(self._list(raw, "viewRoots")):
-            root = self._abs_path(item, f"viewRoots[{index}]", "classifier")
+        for item in raw:
+            root = self._abs_path(item, "view root", VIEW_ROOTS_ENV)
             if root is not None:
                 roots.append(root)
         return roots
@@ -924,24 +902,23 @@ class _SharingParser:
         view_roots: list[str],
     ) -> Optional[Import]:
         before = len(self._errors)
-        self._unknown_fields(raw, _IMPORT_FIELDS, ctx)
-        source_owner = self._owner(raw.get("owner"), f"{ctx}: owner")
+        self._unknown_fields(raw, _IMPORT_FIELDS, ctx, _IMPORT_HINTS)
+        source_owner, export = self._source(raw.get("from"), ctx)
         if source_owner is not None and owner is not None and source_owner == owner:
             self._errors.append(
                 f"{ctx}: an import cannot refer to the classifier's own owner ({owner.label})"
             )
-        export = self._name(raw.get("export"), "export", ctx)
         if export == RESERVED_EXPORT_NAME:
             # No owner can publish an export with this name, so the import
             # could never be satisfied.
             self._errors.append(
-                f"{ctx}: 'export' cannot be the reserved name '{RESERVED_EXPORT_NAME}'"
+                f"{ctx}: 'from' cannot name the reserved export '{RESERVED_EXPORT_NAME}'"
             )
         destination = self._abs_path(raw.get("destination"), "destination", ctx)
         if destination is not None and not any(_inside(r, destination) for r in view_roots):
             self._errors.append(
-                f"{ctx}: destination {destination!r} is not inside any of 'viewRoots' "
-                f"({', '.join(view_roots) or 'none given'})"
+                f"{ctx}: destination {destination!r} is not inside any view root "
+                f"({VIEW_ROOTS_ENV}: {os.pathsep.join(view_roots) or 'not set'})"
             )
         elif destination is not None:
             problem = view_layout_problem(destination, view_roots)
@@ -950,7 +927,6 @@ class _SharingParser:
         include = self._include(raw.get("include"), ctx)
         required = self._collect(lambda: _coerce_bool(raw.get("required", False), "required", ctx))
         file_mode = self._file_mode(raw.get("fileMode"), ctx)
-        notify = self._notify(raw.get("notify"), f"{ctx}: notify")
         if len(self._errors) > before or name is None:
             return None
         return Import(
@@ -961,8 +937,18 @@ class _SharingParser:
             include=tuple(include),
             required=required,
             file_mode=file_mode,
-            notify=notify,
         )
+
+    def _source(self, raw: Any, ctx: str) -> tuple[Optional[Owner], Optional[str]]:
+        """The export an import reads: ``<owner>/<export>``, as ``index show`` prints it."""
+        if not isinstance(raw, str) or raw.count("/") != 1:
+            self._errors.append(
+                f"{ctx}: 'from' must be '<owner>/<export>', such as 'ufm/opensm' "
+                f"or 'plugin:ndt/config'; got {raw!r}"
+            )
+            return None, None
+        owner, export = raw.split("/")
+        return self._owner(owner, f"{ctx}: 'from' owner"), self._name(export, "export", ctx)
 
     def _include(self, raw: Any, ctx: str) -> list[str]:
         patterns = []
@@ -992,60 +978,6 @@ class _SharingParser:
             return None
         return int(raw, 8)
 
-    def _notify(self, raw: Any, ctx: str) -> Notify:
-        if raw is None:
-            return Notify()
-        if not self._mapping(raw, _NOTIFY_FIELDS, ctx):
-            return Notify()
-        enabled = self._collect(lambda: _coerce_bool(raw.get("enabled", False), "enabled", ctx))
-        method = raw.get("method", "POST")
-        if method not in NOTIFY_METHODS:
-            self._errors.append(
-                f"{ctx}: 'method' {method!r} is not allowed (allowed: {', '.join(NOTIFY_METHODS)})"
-            )
-        url = raw.get("url")
-        if url is None:
-            if enabled:
-                self._errors.append(f"{ctx}: 'url' is required when the hook is enabled")
-        elif not _is_loopback_url(url):
-            self._errors.append(
-                f"{ctx}: 'url' {url!r} must be http://127.0.0.1:<port> or http://localhost:<port>"
-            )
-        events = self._list(raw.get("events", list(NOTIFY_EVENTS)), f"{ctx}: events")
-        for event in events:
-            if event not in NOTIFY_EVENTS:
-                self._errors.append(
-                    f"{ctx}: event {event!r} is not allowed (allowed: {', '.join(NOTIFY_EVENTS)})"
-                )
-        policy = raw.get("failurePolicy", "report")
-        if policy not in NOTIFY_FAILURE_POLICIES:
-            self._errors.append(
-                f"{ctx}: 'failurePolicy' {policy!r} is not allowed "
-                f"(allowed: {', '.join(NOTIFY_FAILURE_POLICIES)})"
-            )
-        return Notify(
-            enabled=bool(enabled),
-            method=method,
-            url=url,
-            events=tuple(e for e in events if isinstance(e, str)),
-            notify_on_initial_sync=bool(
-                self._collect(
-                    lambda: _coerce_bool(
-                        raw.get("notifyOnInitialSync", False), "notifyOnInitialSync", ctx
-                    )
-                )
-            ),
-            debounce_milliseconds=self._collect(
-                lambda: _coerce_positive_int(
-                    raw.get("debounceMilliseconds", 500), "debounceMilliseconds", ctx
-                )
-            ),
-            timeout_seconds=self._collect(
-                lambda: _coerce_positive_int(raw.get("timeoutSeconds", 5), "timeoutSeconds", ctx)
-            ),
-            failure_policy=policy,
-        )
-
     def _check_export_import_overlap(self, exports: list[Export], imports: list[Import]) -> None:
         """One local path cannot be both published and an imported view."""
         for imported in imports:
@@ -1068,9 +1000,20 @@ class _SharingParser:
             self._errors.append(str(exc))
             return None
 
-    def _unknown_fields(self, raw: dict[str, Any], allowed: tuple[str, ...], ctx: str) -> None:
+    def _unknown_fields(
+        self,
+        raw: dict[str, Any],
+        allowed: tuple[str, ...],
+        ctx: str,
+        hints: Optional[dict[str, str]] = None,
+    ) -> None:
         for name in raw:
             if name in allowed or (isinstance(name, str) and name.startswith("x-")):
+                continue
+            if hints and name in hints:
+                message = f"{ctx}: {hints[name]}"
+                if message not in self._errors:
+                    self._errors.append(message)
                 continue
             self._errors.append(
                 f"{ctx}: unknown field {name!r} (a field for notes must start with 'x-')"
@@ -1119,21 +1062,3 @@ class _SharingParser:
             self._errors.append(f"{ctx}: '{field_name}' must be a non-empty string")
             return None
         return raw
-
-
-def _is_loopback_url(url: Any) -> bool:
-    """Loopback HTTP with an explicit port, the only hook target allowed (HLD 10.5)."""
-    if not isinstance(url, str):
-        return False
-    try:
-        parts = urlsplit(url)
-        port = parts.port
-    except ValueError:
-        return False
-    return (
-        parts.scheme == "http"
-        and parts.hostname in NOTIFY_HOSTS
-        and port is not None
-        and not parts.username
-        and not parts.password
-    )
