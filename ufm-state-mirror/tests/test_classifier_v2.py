@@ -207,7 +207,7 @@ class TestLoad:
                 _import(
                     include=["opensm.conf", "*.conf"],
                     required=True,
-                    fileMode=0o640,
+                    fileMode="0640",
                     notify={
                         "enabled": True,
                         "url": "http://127.0.0.1:9338/cert_refresh",
@@ -696,9 +696,33 @@ class TestValidationErrors:
     def test_20_required_is_not_a_boolean(self):
         _rejects(_plugin_doc(imports=[_import(required="yes")]), "'required' must be a boolean")
 
-    @pytest.mark.parametrize("mode", [-1, 0o10000, "0644", True])
-    def test_20_file_mode_out_of_range(self, mode):
-        _rejects(_plugin_doc(imports=[_import(fileMode=mode)]), "'fileMode' must be an integer")
+    @pytest.mark.parametrize(
+        "mode", [-1, 420, 644, True, "0o644", "644 ", "0644\n", "888", "64", "00644", ""]
+    )
+    def test_20_file_mode_is_not_a_quoted_octal_string(self, mode):
+        """A number is refused: unquoted 644 in YAML is decimal, the mode 1204."""
+        _rejects(
+            _plugin_doc(imports=[_import(fileMode=mode)]),
+            "'fileMode' must be a quoted octal string",
+        )
+
+    @pytest.mark.parametrize(("text", "mode"), [("0644", 0o644), ("600", 0o600), ("4755", 0o4755)])
+    def test_20_file_mode_as_text(self, text, mode):
+        c = Classifier.from_dict(_plugin_doc(imports=[_import(fileMode=text)]))
+        assert c.imports[0].file_mode == mode
+
+    @pytest.mark.parametrize(
+        ("text", "accepted"), [('"0644"', True), ("0644", False), ("644", False)]
+    )
+    def test_20_file_mode_as_yaml_reads_it(self, text, accepted):
+        """Unquoted, YAML gives 420 for 0644 and the decimal 644 for 644."""
+        import yaml
+
+        doc = _plugin_doc(imports=[_import(fileMode=yaml.safe_load(f"mode: {text}")["mode"])])
+        if accepted:
+            assert Classifier.from_dict(doc).imports[0].file_mode == 0o644
+        else:
+            _rejects(doc, "'fileMode' must be a quoted octal string")
 
     # 21 -- a field is unknown and does not start with 'x-'.
     def test_21_unknown_top_level_field(self):

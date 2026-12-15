@@ -80,6 +80,7 @@ NOTIFY_HOSTS = ("127.0.0.1", "localhost")
 # the newline would become part of every backend key.
 _NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$")
 _NAME_RULE = "lowercase letters, digits and '-', 1 to 48 characters"
+_FILE_MODE_RE = re.compile(r"[0-7]{3,4}")
 
 
 class ClassifierError(ValueError):
@@ -980,12 +981,16 @@ class _SharingParser:
     def _file_mode(self, raw: Any, ctx: str) -> Optional[int]:
         if raw is None:
             return None
-        if isinstance(raw, bool) or not isinstance(raw, int) or not 0 <= raw <= 0o7777:
+        # A number is refused: YAML reads 0644 as octal (420) but 644 as the
+        # decimal 644, which is the mode 1204, and the two cannot be told apart
+        # after parsing. Only the digits as text are unambiguous.
+        if not isinstance(raw, str) or not _FILE_MODE_RE.fullmatch(raw):
             self._errors.append(
-                f"{ctx}: 'fileMode' must be an integer between 0 and 0o7777, got {raw!r}"
+                f"{ctx}: 'fileMode' must be a quoted octal string of 3 or 4 digits, "
+                f'such as "0644"; got {raw!r}'
             )
             return None
-        return raw
+        return int(raw, 8)
 
     def _notify(self, raw: Any, ctx: str) -> Notify:
         if raw is None:
