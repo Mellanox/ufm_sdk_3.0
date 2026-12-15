@@ -575,7 +575,8 @@ exports:
 | `REDIS_SENTINEL_HOSTS` | _(empty)_ | `host:port,...`; enables Sentinel discovery. |
 | `REDIS_MASTER_NAME` | `ufm` | Sentinel master name. |
 | `REDIS_HOST` / `REDIS_PORT` | `localhost` / `6379` | Direct (non-Sentinel) endpoint. |
-| `REDIS_PASSWORD`, `REDIS_SENTINEL_PASSWORD` | _(none)_ | Auth. |
+| `REDIS_USERNAME`, `REDIS_PASSWORD` | _(none)_ | Auth of the Redis connection. Without a user name the default user is used. A per-owner ACL user needs the user name. |
+| `REDIS_SENTINEL_USERNAME`, `REDIS_SENTINEL_PASSWORD` | _(none)_ | Auth of the Sentinel connection only (a separate account from the data connection). |
 | `REDIS_USE_TLS`, `REDIS_CA_CERT` | `false` / _(none)_ | TLS. |
 
 ## Development
