@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Rules for the state sharing values (ufm-plugin.stateMirror.validate): each wrong
+# use must stop the render with a message that says what is wrong, and valid
+# values must still render. Needs only helm; run it from anywhere:
+#
+#   ufm-plugin-helm-template/tests/validation.sh
+set -u
+
+CHART="$(cd "$(dirname "$0")/.." && pwd)"
+VALUES="${CHART}/ci-values-state-sharing.yaml"
+PASS=0
+FAIL=0
+
+# bad <description> <expected message> <helm args...>
+bad() {
+  local desc="$1" expected="$2"
+  shift 2
+  local out
+  if out=$(helm template test "${CHART}" -f "${VALUES}" -n ufm-enterprise "$@" 2>&1); then
+    echo "  FAIL: ${desc} (rendered)"
+    FAIL=$((FAIL + 1))
+  elif echo "${out}" | grep -qF -- "${expected}"; then
+    echo "  PASS: ${desc}"
+    PASS=$((PASS + 1))
+  else
+    echo "  FAIL: ${desc} (expected: ${expected})"
+    echo "${out}" | head -3 | sed 's/^/        /'
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+# good <description> <helm args...>
+good() {
+  local desc="$1"
+  shift
+  if helm template test "${CHART}" -f "${VALUES}" -n ufm-enterprise "$@" >/dev/null 2>&1; then
+    echo "  PASS: ${desc}"
+    PASS=$((PASS + 1))
+  else
+    echo "  FAIL: ${desc} (did not render)"
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+SUBS='plugins.entries.plugin_subs.subscribers'
+PUBS='plugins.entries.plugin_subs.publishers'
+sub() { # sub <name> <mountPath>
+  printf '{"name":"%s","export":"opensm","mountPath":"%s"}' "$1" "$2"
+}
+pub() { # pub <name> <path>
+  printf '{"name":"%s","path":"%s"}' "$1" "$2"
+}
+
+echo "--- 1: the deployment ID and the owner name"
+bad "no deployment ID" "stateMirror.deploymentId is required" --set stateMirror.deploymentId=
+bad "bad deployment ID" "stateMirror.deploymentId is required" --set stateMirror.deploymentId=Fabric_A
+bad "deployment ID of 49 characters" "stateMirror.deploymentId is required" \
+  --set "stateMirror.deploymentId=$(printf 'a%.0s' $(seq 1 49))"
+bad "plugin name too long for an owner" "is the owner name of its state" \
+  --set-json "plugins.entries={\"$(printf 'a%.0s' $(seq 1 49))\":{\"image\":\"x\",\"tag\":\"1\",\"subscribers\":[$(sub a /opt/a)]}}"
+
+echo "--- 2, 3, 4, 5, 6: subscribers"
+bad "two subscribers with one name" "the name \"a\" is used twice" \
+  --set-json "${SUBS}=[$(sub a /opt/a),$(sub a /opt/b)]"
+bad "equal mountPath" "overlaps the mountPath" --set-json "${SUBS}=[$(sub a /opt/a),$(sub b /opt/a)]"
+bad "mountPath inside another" "overlaps the mountPath" --set-json "${SUBS}=[$(sub a /opt/a),$(sub b /opt/a/b)]"
+bad "mountPath above another" "overlaps the mountPath" --set-json "${SUBS}=[$(sub a /opt/a/b),$(sub b /opt/a)]"
+bad "relative mountPath" "must be an absolute path" --set-json "${SUBS}=[$(sub a opt/a)]"
+bad "mountPath with a trailing slash" "must be an absolute path" --set-json "${SUBS}=[$(sub a /opt/a/)]"
+bad "mountPath is /config" "overlaps /config" --set-json "${SUBS}=[$(sub a /config)]"
+bad "mountPath inside /data" "overlaps /data" --set-json "${SUBS}=[$(sub a /data/x)]"
+bad "mountPath inside /log" "overlaps /log" --set-json "${SUBS}=[$(sub a /log/x)]"
+bad "mountPath is /" "must be an absolute path" --set-json "${SUBS}=[$(sub a /)]"
+bad "no mountPath, required" "needs a mountPath" \
+  --set-json "${SUBS}=[{\"name\":\"a\",\"export\":\"e\",\"required\":true}]"
+bad "no mountPath, not required" "needs a mountPath" \
+  --set-json "${SUBS}=[{\"name\":\"a\",\"export\":\"e\",\"required\":false}]"
+
+echo "--- 7, 8, 9, 10: publishers"
+bad "publisher named state-mirror" "is reserved" --set-json "${PUBS}=[$(pub state-mirror /config)]"
+bad "two publishers with one name" "the name \"x\" is used twice" \
+  --set-json "${PUBS}=[$(pub x /config),$(pub x /data)]"
+bad "equal publisher paths" "overlaps the path" --set-json "${PUBS}=[$(pub x /config),$(pub y /config)]"
+bad "publisher path inside another" "overlaps the path" --set-json "${PUBS}=[$(pub x /data),$(pub y /data/r)]"
+bad "publisher path above another" "overlaps the path" --set-json "${PUBS}=[$(pub x /data/r),$(pub y /data)]"
+bad "handler that is not known" "handler" \
+  --set-json "${PUBS}=[{\"name\":\"x\",\"path\":\"/config\",\"handler\":\"tar\"}]"
+bad "publisher path outside /config and /data" "must be /config, /data or inside one of them" \
+  --set-json "${PUBS}=[$(pub x /etc)]"
+bad "publisher path in /log" "must be /config, /data or inside one of them" \
+  --set-json "${PUBS}=[$(pub x /log)]"
+
+echo "--- 12, 14: modes, ports, names"
+bad "state sharing with the PVC mode" "state sharing needs ufmFiles.mode=configmap" --set ufmFiles.mode=pvc
+bad "publishers with an own classifier" "publishers cannot be used with stateMirror.classifierConfigMap" \
+  --set plugins.entries.plugin_both.stateMirror.classifierConfigMap=mine
+bad "metrics port is a plugin port" "also a port of the plugin" --set stateMirror.metricsPort=8080
+bad "metrics port is an extra plugin port" "also a port of the plugin" \
+  --set stateMirror.metricsPort=9090 --set-json 'plugins.entries.plugin_subs.ports=[9090]'
+bad "two plugin names, one Kubernetes name" "give the same Kubernetes name" \
+  --set-json 'plugins.entries.plugin-subs={"image":"x","tag":"1","port":8090}'
+
+echo "--- the rules also run with an own classifier ConfigMap"
+bad "duplicate subscriber with an own classifier" "is used twice" \
+  --set plugins.entries.plugin_subs.stateMirror.classifierConfigMap=mine \
+  --set-json "${SUBS}=[$(sub a /opt/a),$(sub a /opt/b)]"
+bad "overlapping mounts with an own classifier" "overlaps the mountPath" \
+  --set plugins.entries.plugin_subs.stateMirror.classifierConfigMap=mine \
+  --set-json "${SUBS}=[$(sub a /opt/a),$(sub b /opt/a/b)]"
+
+echo "--- valid values still render"
+good "the CI values"
+good "sibling mountPaths" --set-json "${SUBS}=[$(sub a /opt/a),$(sub b /opt/ab)]"
+good "a mountPath next to a volume name" --set-json "${SUBS}=[$(sub a /configs),$(sub b /database)]"
+good "sibling publisher paths" --set-json "${PUBS}=[$(pub x /data/a),$(pub y /data/ab)]"
+good "an own classifier with subscribers" \
+  --set plugins.entries.plugin_subs.stateMirror.classifierConfigMap=mine
+good "a plugin that does not use state sharing is not checked" \
+  --set-json 'plugins.entries.plugin_plain.ports=[9090]' --set stateMirror.metricsPort=9100
+
+echo ""
+echo "Validation rules: ${PASS} passed, ${FAIL} failed"
+[ "${FAIL}" -eq 0 ]
