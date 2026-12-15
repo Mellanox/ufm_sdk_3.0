@@ -159,6 +159,7 @@ class SqliteHandler(BaseHandler):
     def mirror(self) -> MirrorResult:
         # Each mirror() reports the snapshot cost only if it actually snapshots.
         self.last_snapshot_seconds = None
+        self.check_inside_export_root()
         if not path_exists(self.entry.path):
             log.debug("mirror: sqlite db %s does not exist yet, skipping", self.entry.path)
             return MirrorResult()
@@ -201,6 +202,7 @@ class SqliteHandler(BaseHandler):
         Fails closed (raises) on an integrity-check failure so the init
         container never lets UFM start on a corrupt DB.
         """
+        self.check_inside_export_root()
         if not self.is_listed():
             log.info("restore: %s is not in its export manifest, skipping", self.entry.path)
             return False

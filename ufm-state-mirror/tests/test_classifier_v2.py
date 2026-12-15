@@ -513,6 +513,11 @@ class TestValidationErrors:
         _rejects(_plugin_doc(imports=[_import(name="opensm-config\n")]), "'name' must be")
         _rejects(_plugin_doc(imports=[_import(export="opensm\n")]), "'export' must be")
 
+    def test_import_of_the_reserved_export_name_is_rejected(self):
+        """No owner can publish it, so a required import would never be ready."""
+        doc = _plugin_doc(imports=[_import(export="state-mirror", required=True)])
+        _rejects(doc, "'export' cannot be the reserved name 'state-mirror'")
+
     # 13 -- an export root is not absolute; a member path is absolute or leaves root.
     def test_13_relative_export_root(self):
         doc = _ufm_doc()

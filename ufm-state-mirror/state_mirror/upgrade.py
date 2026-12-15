@@ -321,7 +321,7 @@ def _stored_keys(raw_keys: set[str], key: str, is_directory: bool) -> set[str]:
     if is_directory:
         return {
             candidate[: -len(wire.META_SUFFIX)]
-            if candidate.endswith(wire.META_SUFFIX)
+            if candidate[len(key) :].endswith(wire.META_SUFFIX)
             else candidate
             for candidate in raw_keys
             if candidate.startswith(key)
