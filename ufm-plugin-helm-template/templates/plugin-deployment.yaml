@@ -18,6 +18,9 @@
 {{- if and $sharing $useUfmFilesPvc }}
   {{- fail (printf "plugin %s: state sharing needs ufmFiles.mode=configmap" $name) }}
 {{- end }}
+{{- if $sharing }}
+  {{- include "ufm-plugin.stateMirror.validate" (dict "root" $ "name" $name "k8sName" $k8sName "plugin" $plugin) }}
+{{- end }}
 {{- $restartThreshold := $.Values.watchdog.restartThreshold | default 3 }}
 {{- if and $plugin.watchdog $plugin.watchdog.restartThreshold }}
   {{- $restartThreshold = $plugin.watchdog.restartThreshold }}
