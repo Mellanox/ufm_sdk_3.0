@@ -26,7 +26,7 @@ import stat
 from contextlib import suppress
 from typing import Optional
 
-from state_mirror import keys, wire
+from state_mirror import keys, restore_owner, wire
 from state_mirror.handlers.base import BaseHandler, MirrorResult
 
 log = logging.getLogger(__name__)
@@ -164,15 +164,29 @@ class DirectoryHandler(BaseHandler):
             raise wire.WireError(f"directory child has out-of-root path {relpath!r}")
         return parts
 
-    def _open_parent(self, relpath: str, *, create: bool) -> tuple[int, str]:
-        """Open a child's parent via no-follow directory descriptors."""
+    def _open_parent(
+        self, relpath: str, *, create: bool, meta: Optional[wire.Meta] = None, allowed=None
+    ) -> tuple[int, str]:
+        """Open a child's parent via no-follow directory descriptors.
+
+        With ``meta`` (restore), a directory that is created gets the mode and
+        owner the metadata records for it, after the checks of ``restore_owner``.
+        """
         parts = self._validate_relpath(relpath)
         flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         parent_fd = os.open(self.entry.path, flags)
         try:
-            for part in parts[:-1]:
+            for i, part in enumerate(parts[:-1]):
                 created = False
+                recorded = restore_owner.NOTHING
                 if create:
+                    rel = os.sep.join(parts[: i + 1])
+                    if meta is not None:
+                        # Checked before the directory is created, so a refused value
+                        # leaves nothing behind.
+                        recorded = restore_owner.for_dir(
+                            meta, rel, os.path.join(self.entry.path, relpath), allowed
+                        )
                     try:
                         os.mkdir(part, DEFAULT_RESTORED_DIR_MODE, dir_fd=parent_fd)
                         created = True
@@ -181,7 +195,12 @@ class DirectoryHandler(BaseHandler):
                 next_fd = os.open(part, flags, dir_fd=parent_fd)
                 try:
                     if created:
-                        os.fchmod(next_fd, DEFAULT_RESTORED_DIR_MODE)
+                        restore_owner.apply(
+                            next_fd,
+                            recorded,
+                            os.path.join(self.entry.path, *parts[: i + 1]),
+                            default_mode=DEFAULT_RESTORED_DIR_MODE,
+                        )
                 except Exception:
                     os.close(next_fd)
                     raise
@@ -199,7 +218,10 @@ class DirectoryHandler(BaseHandler):
         body, meta = result
         self._verify_owner(meta, self._key_for_rel(relpath))
         self.compare_with_manifest(self._key_for_rel(relpath), body, relpath)
-        parent_fd, name = self._open_parent(relpath, create=True)
+        where = os.path.join(self.entry.path, relpath)
+        allowed = restore_owner.allowed_owners()
+        recorded = restore_owner.for_file(meta, where, allowed)
+        parent_fd, name = self._open_parent(relpath, create=True, meta=meta, allowed=allowed)
         tmp = name + ".statemirror.tmp"
         prev = None
         try:
@@ -214,7 +236,9 @@ class DirectoryHandler(BaseHandler):
             fd = os.open(tmp, flags, 0o666, dir_fd=parent_fd)
             try:
                 if prev is None:
-                    os.fchmod(fd, DEFAULT_RESTORED_FILE_MODE)
+                    restore_owner.apply(
+                        fd, recorded, where, default_mode=DEFAULT_RESTORED_FILE_MODE
+                    )
                 with os.fdopen(fd, "wb") as fh:
                     fd = -1
                     fh.write(body)

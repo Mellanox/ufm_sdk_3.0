@@ -755,6 +755,7 @@ exports:
 | `STATE_MIRROR_IMPORT_EVENTS` | `auto` | `auto`: hear of a new manifest from the backend, sooner than the poll. `off`: poll only. |
 | `POD_UID` | `$HOSTNAME` | Written to the publisher record, to tell which pod holds the epoch. |
 | `STATE_MIRROR_VIEW_ROOTS` | _(none)_ | Directories an import may write its view below, separated by `:`. The chart sets it to the volumes it mounts for imports. Without it every import is refused. |
+| `STATE_MIRROR_RESTORE_OWNERS` | _(none)_ | Restore only. Comma-separated `uid:gid` pairs that restore may assign to a new file or directory. Without it any valid owner is accepted. See "File mode and owner on restore". |
 | `STATE_MIRROR_DEPLOYMENT_ID` | _(none)_ | Default of `--deployment-id` for `python -m state_mirror.index`. |
 | `STATE_MIRROR_BACKEND` | `configmap` | Install-wide storage backend: `configmap` (default, etcd-backed) or `redis` (BYO). Invalid values fail closed at startup. |
 | `STATE_MIRROR_LOG_LEVEL` | `INFO` | Log level. |
@@ -766,6 +767,42 @@ exports:
 | `REDIS_USERNAME`, `REDIS_PASSWORD` | _(none)_ | Auth of the Redis connection. Without a user name the default user is used. A per-owner ACL user needs the user name. |
 | `REDIS_SENTINEL_USERNAME`, `REDIS_SENTINEL_PASSWORD` | _(none)_ | Auth of the Sentinel connection only (a separate account from the data connection). |
 | `REDIS_USE_TLS`, `REDIS_CA_CERT` | `false` / _(none)_ | TLS. |
+
+## File mode and owner on restore
+
+For a version 2 export the sidecar records the `mode`, `uid` and `gid` of every
+file in its metadata, and, for a directory member, the mode and owner of the
+directories above the file (`dirs`). A change of mode or owner without a change
+of content is published.
+
+Restore applies them to a file or directory that **does not exist yet**:
+
+- A new file gets the recorded mode. When restore runs as root it also gets the
+  recorded owner. A new directory is handled the same way. This keeps a private
+  file (for example `0600`, not root) from coming back readable by everyone and
+  owned by root.
+- A file that exists keeps the mode and owner on disk, as before.
+- Metadata without the new fields (written by an older release, or by a
+  classifier without an owner) behaves as before: `0644` for a file, `0755` for a
+  directory, owned by the restore user.
+
+The recorded values are not trusted. On the ConfigMap backend any StateMirror
+account in the namespace can rewrite another owner's metadata, and restore runs
+as root. Before it applies anything, restore refuses a recorded:
+
+- mode with a setuid, setgid or sticky bit, or any bit above `0777`;
+- `uid` or `gid` that is not a whole number in `0` .. `4294967294`, or only one of the two;
+- owner outside `STATE_MIRROR_RESTORE_OWNERS`, when that list is set.
+
+A refused value is never applied. Restore of the entry fails and the log names
+the file and the value, so the pod stays in its init phase. The check runs for
+every file whose metadata has the fields, also when the file exists and the
+value would not have been applied.
+
+**What this does not stop.** An account that can rewrite the metadata can also
+rewrite the body. The checks keep a root restore from being the way to plant a
+setuid file or to hand a file to another user; they do not make owners
+isolated (that needs per-owner Redis ACL users).
 
 ## Development
 
