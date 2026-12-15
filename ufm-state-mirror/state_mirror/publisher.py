@@ -455,7 +455,7 @@ class Publisher:
         retired: dict[str, _ExportState] = {}
         for key in self._store.list_keys(prefix):
             name = key[len(prefix) :]
-            if key.endswith(wire.META_SUFFIX) or name in self._exports:
+            if name.endswith(wire.META_SUFFIX) or name in self._exports:
                 continue
             state = _ExportState(Export(name, "", "", "", ()), key)
             manifest = self._load(state)
@@ -958,7 +958,7 @@ class Publisher:
                 stored = [
                     key
                     for key in self._store.list_keys(entry.redis_key_prefix)
-                    if not key.endswith(wire.META_SUFFIX)
+                    if not key[len(entry.redis_key_prefix) :].endswith(wire.META_SUFFIX)
                 ]
             else:
                 present = self._store.get_meta(entry.redis_key) is not None

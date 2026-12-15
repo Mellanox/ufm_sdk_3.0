@@ -174,10 +174,12 @@ return 1
         # Redis server for the scan, which is unacceptable on a shared/large
         # keyspace. ``scan_iter`` walks the keyspace incrementally without
         # blocking other clients (called on directory restore and per full-scan).
-        keys = []
-        for key in self._client.scan_iter(match=prefix + "*"):
-            keys.append(key.decode() if isinstance(key, (bytes, bytearray)) else key)
-        return keys
+        # The prefix is literal text: a path such as ``cfg[1]/`` must not be
+        # read as a character class by MATCH.
+        found = []
+        for key in self._client.scan_iter(match=_glob_escape(prefix) + "*"):
+            found.append(key.decode() if isinstance(key, (bytes, bytearray)) else key)
+        return found
 
     def probe(self) -> None:
         self._client.ping()
@@ -269,6 +271,14 @@ def list_selector(prefix: str) -> str:
         if scope.owner is not None:
             selector += f",{OWNER_LABEL}={owner_label_value(scope.owner)}"
     return selector
+
+
+_GLOB_SPECIAL = re.compile(r"([\\*?\[\]])")
+
+
+def _glob_escape(text: str) -> str:
+    """``text`` as a Redis MATCH pattern that matches only ``text`` itself."""
+    return _GLOB_SPECIAL.sub(r"\\\1", text)
 
 
 class ConfigMapApi(Protocol):

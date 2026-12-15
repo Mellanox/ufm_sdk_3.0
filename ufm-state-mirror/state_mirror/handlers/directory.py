@@ -67,9 +67,13 @@ class DirectoryHandler(BaseHandler):
     def _iter_redis_relpaths(self):
         prefix = self.entry.redis_key_prefix
         for key in self.store.list_keys(prefix):
-            if key.endswith(wire.META_SUFFIX):
+            relpath = key[len(prefix) :]
+            # Tested on the path below the prefix, not on the whole key: a
+            # prefix ends with ':', so the body of a file named ``meta`` right
+            # under it has a key that ends with ':meta' too.
+            if relpath.endswith(wire.META_SUFFIX):
                 continue
-            yield key[len(prefix) :]
+            yield relpath
 
     def restore(self) -> bool:
         """Restore children only after every backend path passes containment.
@@ -78,6 +82,7 @@ class DirectoryHandler(BaseHandler):
         corrupt key escapes the configured root, no earlier safe child should
         already have been written before the entry fails closed.
         """
+        self.check_inside_export_root()
         count = 0
         children = [rel for rel in self._iter_redis_relpaths() if self.is_listed(rel)]
         for relpath in children:
@@ -197,7 +202,17 @@ class DirectoryHandler(BaseHandler):
         reads = 0
         failures: list[BaseException] = []
         try:
+            self.check_inside_export_root()
             for relpath, full in self._iter_local_files():
+                if relpath.endswith(wire.META_SUFFIX):
+                    # Its key would be the metadata key of the file without
+                    # the suffix, and restore could not tell the two apart.
+                    log.error(
+                        "mirror: %s is not mirrored: a file name cannot end with %r",
+                        full,
+                        wire.META_SUFFIX,
+                    )
+                    continue
                 try:
                     body = self._read_file_nofollow(relpath)
                     key = self._key_for_rel(relpath)

@@ -905,6 +905,12 @@ class _SharingParser:
                 f"{ctx}: an import cannot refer to the classifier's own owner ({owner.label})"
             )
         export = self._name(raw.get("export"), "export", ctx)
+        if export == RESERVED_EXPORT_NAME:
+            # No owner can publish an export with this name, so the import
+            # could never be satisfied.
+            self._errors.append(
+                f"{ctx}: 'export' cannot be the reserved name '{RESERVED_EXPORT_NAME}'"
+            )
         destination = self._abs_path(raw.get("destination"), "destination", ctx)
         if destination is not None and not any(_inside(r, destination) for r in view_roots):
             self._errors.append(

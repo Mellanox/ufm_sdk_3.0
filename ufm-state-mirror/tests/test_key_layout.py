@@ -12,6 +12,8 @@
 
 """Deployment and owner in backend keys, and in ConfigMap labels."""
 
+import shutil
+
 import pytest
 
 from state_mirror import keys, restore, wire
@@ -264,3 +266,156 @@ class TestConfigMapLabels:
 
     def test_selector_for_a_prefix_without_an_owner(self):
         assert list_selector("ufm:cfg:plugins:") == f"{MANAGED_BY_LABEL}=state-mirror"
+
+
+def _directory_classifier(root, members):
+    return Classifier.from_dict(
+        {
+            "schemaVersion": 2,
+            "deploymentId": "fabric-a",
+            "owner": {"type": "plugin", "name": "ndt"},
+            "exports": [
+                {
+                    "name": "config",
+                    "root": str(root),
+                    "sharedRoot": "/opt/ufm/files/conf/plugins/ndt",
+                    "members": members,
+                }
+            ],
+        }
+    )
+
+
+def _tree(root):
+    return {
+        str(path.relative_to(root)): path.read_text()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+class TestDirectoryRoundTrip:
+    """What a directory member mirrors is what restore brings back."""
+
+    def _round_trip(self, classifier, store, root, files):
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+        _mirror(classifier, store)
+        shutil.rmtree(root)
+        root.mkdir()
+        assert restore.run(classifier, store, UFM_VERSION) == 0
+        assert _tree(root) == files
+
+    def test_file_named_meta_right_under_the_export_root(self, any_store, tmp_path):
+        """Its body key ends with ':meta', like every metadata key."""
+        root = tmp_path / "config"
+        classifier = _directory_classifier(
+            root, [{"path": ".", "handler": "directory", "recursive": True}]
+        )
+        files = {"meta": "body of meta", "normal.txt": "normal", "sub/meta": "nested"}
+        self._round_trip(classifier, any_store, root, files)
+
+    @pytest.mark.parametrize(
+        "member",
+        [
+            {"path": "cfg[1]", "handler": "directory", "recursive": True},
+            {"path": "cfg", "handler": "directory", "recursive": True, "key": "k[1]*?/"},
+        ],
+        ids=["prefix-from-the-path", "prefix-from-an-explicit-key"],
+    )
+    def test_prefix_with_glob_characters(self, any_store, tmp_path, member):
+        """Redis must read the prefix as text, not as a MATCH pattern."""
+        root = tmp_path / "config"
+        classifier = _directory_classifier(root, [member])
+        files = {f"{member['path']}/a.conf": "a", f"{member['path']}/sub/b.conf": "b"}
+        self._round_trip(classifier, any_store, root, files)
+
+    def test_file_name_that_ends_like_a_metadata_key_is_not_mirrored(
+        self, any_store, tmp_path, caplog
+    ):
+        root = tmp_path / "config"
+        classifier = _directory_classifier(
+            root, [{"path": ".", "handler": "directory", "recursive": True}]
+        )
+        root.mkdir()
+        (root / "a.conf").write_text("a")
+        (root / "a.conf:meta").write_text("not metadata")
+        _mirror(classifier, any_store)
+        assert "a file name cannot end with ':meta'" in caplog.text
+        shutil.rmtree(root)
+        root.mkdir()
+        assert restore.run(classifier, any_store, UFM_VERSION) == 0
+        assert _tree(root) == {"a.conf": "a"}
+
+
+class TestExportRootBoundary:
+    """A member is read and written inside its export root only."""
+
+    def _classifier(self, root, baseline="skip"):
+        return _directory_classifier(
+            root,
+            [
+                {"path": "opensm.conf", "handler": "blob"},
+                {"path": "sub/seed.conf", "handler": "blob", "baseline": baseline},
+            ],
+        )
+
+    def test_member_replaced_by_a_symlink_after_load_is_not_published(self, any_store, tmp_path):
+        root = tmp_path / "config"
+        outside = tmp_path / "outside.conf"
+        outside.write_text("secret")
+        root.mkdir()
+        (root / "opensm.conf").write_text("first")
+        classifier = self._classifier(root)
+        entry = classifier.entries[0]
+        handler = make_handler(
+            entry, any_store, UFM_VERSION, WRITTEN_BY, publication=_Publication(classifier.identity)
+        )
+        assert handler.mirror().succeeded
+
+        (root / "opensm.conf").unlink()
+        (root / "opensm.conf").symlink_to(outside)
+        with pytest.raises(OSError, match="outside the root"):
+            handler.mirror()
+        body, _meta = any_store.get(entry.redis_key)
+        assert body == b"first"
+
+    def test_symlink_that_stays_inside_the_root_is_followed(self, any_store, tmp_path):
+        root = tmp_path / "config"
+        root.mkdir()
+        (root / "real.conf").write_text("inside")
+        (root / "opensm.conf").symlink_to(root / "real.conf")
+        classifier = self._classifier(root)
+        entry = classifier.entries[0]
+        handler = make_handler(
+            entry, any_store, UFM_VERSION, WRITTEN_BY, publication=_Publication(classifier.identity)
+        )
+        assert handler.mirror().succeeded
+        assert any_store.get(entry.redis_key)[0] == b"inside"
+
+    def test_restore_does_not_seed_a_baseline_through_a_symlinked_parent(self, any_store, tmp_path):
+        root = tmp_path / "config"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        root.mkdir()
+        (root / "sub").symlink_to(outside, target_is_directory=True)
+        assert restore.run(self._classifier(root, baseline="empty"), any_store, UFM_VERSION) == 1
+        assert list(outside.iterdir()) == []
+
+    def test_restore_does_not_write_a_stored_body_through_a_symlinked_parent(
+        self, any_store, tmp_path
+    ):
+        root = tmp_path / "config"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (root / "sub").mkdir(parents=True)
+        (root / "sub" / "seed.conf").write_text("stored")
+        (root / "opensm.conf").write_text("first")
+        classifier = self._classifier(root)
+        _mirror(classifier, any_store)
+
+        shutil.rmtree(root / "sub")
+        (root / "sub").symlink_to(outside, target_is_directory=True)
+        assert restore.run(classifier, any_store, UFM_VERSION) == 1
+        assert list(outside.iterdir()) == []
