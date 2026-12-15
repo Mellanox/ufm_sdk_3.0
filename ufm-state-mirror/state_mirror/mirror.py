@@ -31,6 +31,7 @@ import time
 from collections import OrderedDict
 from contextlib import suppress
 
+from state_mirror import identity, inventory
 from state_mirror.classifier import (
     SCHEMA_VERSION_SHARING,
     Classifier,
@@ -101,6 +102,7 @@ class Mirror:
         # export manifests; without it the mirror behaves exactly as before.
         self._publisher = publisher
         self._swept_unlisted = False
+        self._identity_written = False
         # ``_declared`` is the classifier as written; ``_classifier`` is the one
         # in use, which leaves out the exports whose ownership claim was rejected.
         self._declared = classifier
@@ -961,7 +963,29 @@ class Mirror:
             log.warning("UNSUPPORTED poll-only mode enabled; readiness may pass without watchdog")
         watcher_gate = watchers_ok or self.state.allow_poll_only
         self.state.mark_initial_reconcile(result.succeeded and claims_ok)
+        if result.succeeded and claims_ok:
+            self._write_identity()
         return result.succeeded and watcher_gate and claims_ok
+
+    def _write_identity(self) -> None:
+        """Record the deployment ID after a successful start (see ``identity``).
+
+        Failing to write it is logged and does not affect readiness: the record
+        only guards a later start against a changed ID.
+        """
+        if self._claims is None or self._declared.identity is None or self._identity_written:
+            return
+        try:
+            identity.write(
+                self.store,
+                self._claims.claimant,
+                self._declared.identity,
+                ufm_version=self._ufm_version,
+                written_by=self._written_by,
+            )
+            self._identity_written = True
+        except Exception:
+            log.exception("could not write the identity record; will try again at the next start")
 
     def _start_publisher(self) -> bool:
         """Take the publisher epoch before the first body is written."""
@@ -1042,6 +1066,16 @@ class Mirror:
                 log.exception("mirror loop iteration failed; retrying")
 
 
+def _set_uncovered_gauge(state: HealthState, classifier: Classifier, store) -> None:
+    """Set ``state_mirror_legacy_uncovered_keys`` from a read-only inventory."""
+    if not inventory.applies(classifier):
+        return
+    try:
+        state.set_legacy_uncovered_keys(inventory.compute(classifier, store).uncovered)
+    except Exception:
+        log.exception("could not make the inventory of old keys")
+
+
 def main() -> int:
     from state_mirror.backends import backend_from_env, build_store
     from state_mirror.logconfig import setup_logging
@@ -1067,6 +1101,7 @@ def main() -> int:
         classifier_file, classifier = ClassifierFile.load(classifier_path)
         store = build_store(backend_from_env())
         publisher = None
+        _set_uncovered_gauge(state, classifier, store)
         claimant = default_claimant(classifier)
         claims = Claims.for_classifier(
             classifier, store, ufm_version=ufm_version, written_by=written_by, claimant=claimant

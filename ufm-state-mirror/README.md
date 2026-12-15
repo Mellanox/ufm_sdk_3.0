@@ -121,6 +121,8 @@ State sharing (classifier `schemaVersion: 2`) and classifier reload add:
 - `state_mirror_legacy_migration_pending` — number of exports that restore
   still reads from the keys of the `entries` classifier (see "Migration from an
   `entries` classifier"). 0 once the migration is complete.
+- `state_mirror_legacy_uncovered_keys` — stored objects of the old layout that no
+  export takes over (see "Inventory of the old keys"). UFM owner only.
 
 Imports add one series per import (label `import`). No label carries a file
 path, a message or a revision:
@@ -568,6 +570,9 @@ exports:
 | `STATE_MIRROR_IMPORT_EVENTS` | `auto` | `auto`: hear of a new manifest from the backend, sooner than the poll. `off`: poll only. |
 | `POD_UID` | `$HOSTNAME` | Written to the publisher record, to tell which pod holds the epoch. |
 | `STATE_MIRROR_RESTORE_OWNERS` | _(none)_ | Restore only. Comma-separated `uid:gid` pairs that restore may assign to a new file or directory. Without it any valid owner is accepted. See "File mode and owner on restore". |
+| `STATE_MIRROR_MIGRATION_REPORT_CONFIGMAP` | _(none)_ | UFM, version 2 classifier. Name of the ConfigMap that gets the inventory of the old keys (`report.json`). See "Inventory of the old keys". |
+| `STATE_MIRROR_FAIL_ON_UNCOVERED_LEGACY_KEYS` | `false` | Preflight and restore. Refuse to go on when an old key is not taken over by any export. |
+| `STATE_MIRROR_CLAIMANT` | _(set by the chart)_ | Names the install. The deployment ID record is kept per claimant; see "Deployment ID record". |
 | `STATE_MIRROR_DEPLOYMENT_ID` | _(none)_ | Default of `--deployment-id` for `python -m state_mirror.index`. |
 | `STATE_MIRROR_BACKEND` | `configmap` | Install-wide storage backend: `configmap` (default, etcd-backed) or `redis` (BYO). Invalid values fail closed at startup. |
 | `STATE_MIRROR_LOG_LEVEL` | `INFO` | Log level. |
@@ -579,6 +584,47 @@ exports:
 | `REDIS_USERNAME`, `REDIS_PASSWORD` | _(none)_ | Auth of the Redis connection. Without a user name the default user is used. A per-owner ACL user needs the user name. |
 | `REDIS_SENTINEL_USERNAME`, `REDIS_SENTINEL_PASSWORD` | _(none)_ | Auth of the Sentinel connection only (a separate account from the data connection). |
 | `REDIS_USE_TLS`, `REDIS_CA_CERT` | `false` / _(none)_ | TLS. |
+
+## Inventory of the old keys
+
+Turning state sharing on moves UFM from an `entries` classifier to a version 2
+classifier. A member takes an old key over through `legacyKey`. Any old key that
+no member names stays where it is, is never deleted, and is not read by the new
+release. The inventory lists every old key (`ufm:` keys that are not in the new
+layout) and its fate:
+
+- `taken over`: an export reads it through `legacyKey`;
+- `not covered`: nothing reads it. For example `ufm:plugins/ndt/data.db`, when
+  the new classifier does not list the plugin directory.
+
+It runs in `upgrade preflight`, in `restore` and when the sidecar starts, for the
+UFM owner only. It only reads. It is written to the log, to the gauge
+`state_mirror_legacy_uncovered_keys` (number of stored objects not covered) and,
+when `STATE_MIRROR_MIGRATION_REPORT_CONFIGMAP` is set, to `report.json` in that
+ConfigMap. A report that cannot be written is logged and does not stop the start.
+
+With `--fail-on-uncovered` (or `STATE_MIRROR_FAIL_ON_UNCOVERED_LEGACY_KEYS=true`)
+preflight and restore stop when something is not covered.
+
+## Deployment ID record
+
+After a successful start the sidecar stores one record per claimant:
+`ufm:state-mirror:identity:<hash of the claimant>`, holding the deployment ID and
+the owner. A later preflight or restore that finds another deployment ID refuses
+to go on, because the state kept under the old ID would no longer be read.
+
+- First start with sharing on: no record, nothing is compared.
+- Same ID: nothing changes.
+- Without `STATE_MIRROR_CLAIMANT` the check is skipped, as is the record.
+- Two installs on one backend have different claimants, so they never collide.
+
+If the ID change is intended:
+
+```
+python -m state_mirror.index identity --reset --claimant <claimant>
+```
+
+This removes the record only; no state is deleted.
 
 ## File mode and owner on restore
 
