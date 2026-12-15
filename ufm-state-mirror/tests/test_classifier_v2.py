@@ -503,6 +503,16 @@ class TestValidationErrors:
         doc["exports"][0]["name"] = "open:sm"
         _rejects(doc, "exports\\[0\\]: 'name' must be")
 
+    def test_name_with_a_trailing_newline_is_rejected(self):
+        """A YAML block value (``deploymentId: |``) ends with a newline."""
+        _rejects(_ufm_doc(deploymentId="fabric-a\n"), "'deploymentId' must be")
+        _rejects(_plugin_doc(owner={"type": "plugin", "name": "port-warden\n"}), "'name' must")
+        doc = _ufm_doc()
+        doc["exports"][0]["name"] = "opensm\n"
+        _rejects(doc, "exports\\[0\\]: 'name' must be")
+        _rejects(_plugin_doc(imports=[_import(name="opensm-config\n")]), "'name' must be")
+        _rejects(_plugin_doc(imports=[_import(export="opensm\n")]), "'export' must be")
+
     # 13 -- an export root is not absolute; a member path is absolute or leaves root.
     def test_13_relative_export_root(self):
         doc = _ufm_doc()
