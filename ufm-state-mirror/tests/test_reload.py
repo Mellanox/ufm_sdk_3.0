@@ -47,7 +47,7 @@ def _doc(root, exports, **overrides):
     doc = {
         "schemaVersion": 2,
         "deploymentId": "fabric-a",
-        "owner": {"type": "ufm"},
+        "owner": "ufm",
         "exports": exports,
     }
     doc.update(overrides)
@@ -416,7 +416,7 @@ class TestRefused:
 
     @pytest.mark.parametrize(
         "overrides",
-        [{"deploymentId": "fabric-b"}, {"owner": {"type": "plugin", "name": "pdr"}}],
+        [{"deploymentId": "fabric-b"}, {"owner": "plugin:pdr"}],
         ids=["deployment", "owner"],
     )
     def test_identity_change_needs_a_restart(self, any_store, tree, overrides, caplog):

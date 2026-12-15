@@ -24,7 +24,7 @@ import yaml
 
 from state_mirror import index as index_mod
 from state_mirror import keys, restore, wire
-from state_mirror.classifier import Classifier
+from state_mirror.classifier import VIEW_ROOTS_ENV, Classifier
 from state_mirror.health import (
     LIVENESS_TIMEOUT_S,
     HealthState,
@@ -49,17 +49,19 @@ DEPLOYMENT = "fabric-a"
 INDEX_KEY = keys.index_key(DEPLOYMENT)
 SHARED = "/opt/ufm/files/conf/shared"
 
-UFM = {"type": "ufm"}
-PDR = {"type": "plugin", "name": "pdr"}
+UFM = "ufm"
+PDR = "plugin:pdr"
 PDR_KEYS = "ufm:fabric-a:owner:plugin:pdr:pdr:"
-TFS = {"type": "plugin", "name": "tfs"}
+TFS = "plugin:tfs"
 
 BLOB = {"path": "a.conf", "handler": "blob"}
 TREE = {"path": "tree", "handler": "directory", "recursive": True}
 
 
-def _label(owner):
-    return "ufm" if owner["type"] == "ufm" else f"plugin:{owner['name']}"
+@pytest.fixture(autouse=True)
+def _view_roots(monkeypatch):
+    """What the chart sets for a pod that imports."""
+    monkeypatch.setenv(VIEW_ROOTS_ENV, "/opt/ufm/shared")
 
 
 def _export(root, name, shared_root, members=(BLOB,)):
@@ -71,7 +73,7 @@ def _export(root, name, shared_root, members=(BLOB,)):
     }
 
 
-def _doc(owner, exports=(), imports=None, view_roots=None):
+def _doc(owner, exports=(), imports=None):
     doc = {
         "schemaVersion": 2,
         "deploymentId": DEPLOYMENT,
@@ -80,15 +82,13 @@ def _doc(owner, exports=(), imports=None, view_roots=None):
     }
     if imports:
         doc["imports"] = imports
-        doc["viewRoots"] = view_roots or ["/opt/ufm/shared"]
     return doc
 
 
 def _import(name, owner, export, required=False):
     return {
         "name": name,
-        "owner": owner,
-        "export": export,
+        "from": f"{owner}/{export}",
         "destination": f"/opt/ufm/shared/{name}",
         "required": required,
     }
@@ -100,7 +100,7 @@ class Sidecar:
     def __init__(self, root, store, doc, claimant):
         self.root = root
         self.store = store
-        self.owner = _label(doc["owner"])
+        self.owner = doc["owner"]
         self.path = root / f"classifier-{claimant.replace('/', '_')}.yaml"
         self.path.write_text(yaml.safe_dump(doc))
         self.state = HealthState(allow_poll_only=True)
@@ -179,7 +179,7 @@ def _ufm(tree, store, exports=None, claimant="ns/ufm/ufm"):
 
 
 def _plugin(tree, store, owner=PDR, exports=None, claimant=None, imports=None):
-    name = owner["name"]
+    name = owner.split(":")[1]
     exports = [_export(tree, name, SHARED)] if exports is None else exports
     return Sidecar(tree, store, _doc(owner, exports, imports), claimant or f"ns/{name}/{name}")
 
@@ -830,7 +830,7 @@ class TestSubscriptions:
         subscriber = _plugin(
             tree,
             any_store,
-            {"type": "plugin", "name": "reader"},
+            "plugin:reader",
             exports=[],
             imports=[_import("pdr-conf", PDR, "pdr", required=True)],
         )
