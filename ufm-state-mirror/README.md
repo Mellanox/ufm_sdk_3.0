@@ -221,6 +221,9 @@ python -m state_mirror.index --deployment-id <id> release --owner plugin:<name>
 - A file whose name ends with `:meta` is not mirrored, and an error is logged:
   its key would be the metadata key of the file without that suffix. A file
   named `meta` is mirrored as any other.
+- An import's `fileMode` is a quoted octal string of 3 or 4 digits, such as
+  `"0644"`. A number is refused, because YAML reads an unquoted `644` as the
+  decimal 644, which is the mode `1204`.
 - An import cannot name the export `state-mirror`: the name is reserved, so no
   owner can publish it.
 
