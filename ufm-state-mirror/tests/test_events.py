@@ -21,6 +21,7 @@ import dataclasses
 import json
 import logging
 import os
+import threading
 import time
 
 import pytest
@@ -74,15 +75,37 @@ def _not_permitted(backend):
     return NoPermissionError("this user has no permissions to access one of the channels")
 
 
+class _Wakeup(threading.Event):
+    """The wake-up event of the import loop, which also tells when the loop is idle."""
+
+    waiting = False
+
+    def wait(self, timeout=None):
+        self.waiting = True
+        try:
+            return super().wait(timeout)
+        finally:
+            self.waiting = False
+
+    def idle(self):
+        """The loop waits and nothing woke it: what was asked of it is done."""
+        return self.waiting and not self.is_set()
+
+
 class _Running:
     """The import loop and the listener of one plugin, both in their threads."""
 
     def __init__(self, store, views, backend, *, poll=NEVER):
         self.backend = backend
+        self.reported = None
         classifier, _imported = _plugin(views)
         self.sub = Subscriber(classifier, store, poll_interval_s=poll, reconcile_interval_s=NEVER)
-        self.listener = EventListener(self.sub, _source(backend))
+        self.sub._wakeup = self.wakeup = _Wakeup()
+        self.listener = EventListener(self.sub, _source(backend), on_status=self._status)
         self.view = views / "conf"
+
+    def _status(self, status):
+        self.reported = status
 
     def __enter__(self):
         self.sub.start()
@@ -95,13 +118,15 @@ class _Running:
         self.sub.stop()
 
     def connected(self):
-        """Wait for the connection and for the full check that follows it."""
-        _wait(lambda: self.listener.status().connected and self.status.passes_total >= 1)
-        state = self.sub._states["ufm-conf"]
-        passes = -1
-        while state.force_full or passes != self.status.passes_total:
-            passes = self.status.passes_total
-            time.sleep(0.05)
+        """Wait for the connection and for the full check that follows it.
+
+        The listener reports the connection after it asked for the full check,
+        and the import loop is idle again only after it finished that check and
+        counted it. A sleep in place of this is a race on a slow machine.
+        """
+        _wait(lambda: self.reported is not None and self.reported.connected)
+        _wait(self.wakeup.idle)
+        assert self.status.passes_total >= 1
         return self
 
     @property
@@ -517,6 +542,26 @@ class TestListener:
         listener._session(TARGETS)
 
         assert calls.count(("yield", None)) == 1
+
+    def test_connection_that_failed_is_not_reported_as_connected_while_waiting(self):
+        class Failing(events.EventSource):
+            name = "failing"
+
+            def scope(self, targets):
+                return targets.owners
+
+            def listen(self, targets):
+                yield READY
+                raise ConnectionResetError("reset")
+
+        listener = EventListener(_Recorder([]), Failing())
+        listener.start()
+        try:
+            # The next attempt is a second away: the status in between counts.
+            _wait(lambda: listener.status().failures_total == 1)
+            assert not listener.status().connected
+        finally:
+            listener.stop()
 
     def test_no_connection_while_there_is_nothing_to_import(self, views, cm_api, cm_store):
         classifier, _imported = _plugin(views)

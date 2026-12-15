@@ -162,12 +162,20 @@ class K8sConfigMapApi:
         after it is delivered, whenever the watch request itself is sent. Only
         its version is used, so one object is asked for.
 
+        ``None`` is yielded only after the API server accepted the watch
+        request. The list and the watch are separate permissions, so a watch
+        that is refused is raised before anything is yielded: the caller never
+        takes a connection that was refused for one that works.
+
         The API server ends the watch after ``timeout_s``. The read timeout is
         a little longer, so a connection that died without a word ends as well.
         A version that is too old for the server (410) is raised as any other
         failure; the caller starts again with a new list.
         """
-        from kubernetes import watch
+        import json
+
+        from kubernetes.client.exceptions import ApiException
+        from kubernetes.watch.watch import iter_resp_lines
 
         listing = self._api.list_namespaced_config_map(
             self._ns,
@@ -175,22 +183,35 @@ class K8sConfigMapApi:
             limit=1,
             _request_timeout=WATCH_REQUEST_TIMEOUT_S,
         )
-        yield None
-        stream = watch.Watch().stream(
-            self._api.list_namespaced_config_map,
+        # Returns when the answer has started; a refusal is raised here.
+        response = self._api.list_namespaced_config_map(
             self._ns,
             label_selector=label_selector,
             resource_version=listing.metadata.resource_version,
             timeout_seconds=int(timeout_s),
+            watch=True,
+            _preload_content=False,
             _request_timeout=(WATCH_REQUEST_TIMEOUT_S, timeout_s + WATCH_READ_GRACE_S),
         )
-        for event in stream:
-            meta = (event.get("raw_object") or {}).get("metadata") or {}
-            yield {
-                "type": event.get("type"),
-                "name": meta.get("name"),
-                "annotations": dict(meta.get("annotations") or {}),
-            }
+        try:
+            yield None
+            for line in iter_resp_lines(response):
+                event = json.loads(line)
+                obj = event.get("object") or {}
+                if event.get("type") == "ERROR":
+                    raise ApiException(
+                        status=obj.get("code"),
+                        reason=f"{obj.get('reason')}: {obj.get('message')}",
+                    )
+                meta = obj.get("metadata") or {}
+                yield {
+                    "type": event.get("type"),
+                    "name": meta.get("name"),
+                    "annotations": dict(meta.get("annotations") or {}),
+                }
+        finally:
+            response.close()
+            response.release_conn()
 
     @staticmethod
     def _to_dict(cm) -> dict:
