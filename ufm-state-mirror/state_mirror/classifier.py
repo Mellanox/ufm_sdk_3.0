@@ -69,7 +69,9 @@ NOTIFY_HOSTS = ("127.0.0.1", "localhost")
 
 # Deployment ID, plugin name, export name and import name: lowercase letters,
 # digits and '-', 1 to 48 characters, starting and ending with a letter or digit.
-# None of them can contain ':', so they are safe as backend key segments.
+# None of them can contain ':', so they are safe as backend key segments. The
+# whole string must match: '$' alone would let a trailing newline through, and
+# the newline would become part of every backend key.
 _NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$")
 _NAME_RULE = "lowercase letters, digits and '-', 1 to 48 characters"
 
@@ -1055,7 +1057,7 @@ class _SharingParser:
         return all(self._doc.get(f) is None or isinstance(self._doc.get(f), list) for f in fields)
 
     def _name(self, raw: Any, field_name: str, ctx: str) -> Optional[str]:
-        if not isinstance(raw, str) or not _NAME_RE.match(raw):
+        if not isinstance(raw, str) or not _NAME_RE.fullmatch(raw):
             self._errors.append(
                 f"{ctx}: '{field_name}' must be {_NAME_RULE}, "
                 f"starting and ending with a letter or digit; got {raw!r}"
