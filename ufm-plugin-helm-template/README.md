@@ -140,6 +140,84 @@ Each plugin is a map entry keyed by its canonical name (use underscores, e.g. `l
 | `strategy` | Deployment strategy: `Recreate` (default) or `RollingUpdate`. `Recreate` terminates the old pod before starting the new one — safer for single-replica plugins that share a PVC or lock resources. Set to `RollingUpdate` if you need zero-downtime upgrades. | No (default: Recreate) |
 | `watchdog` | Per-plugin watchdog override: `{ enabled, restartThreshold, timeWindowSeconds }`. | No |
 
+## State sharing
+
+A plugin can publish files to the other pods of the deployment and import files
+that UFM or another plugin publishes, through StateMirror (see the
+`ufm-state-mirror` README). It is off unless a plugin sets `publishers`,
+`subscribers` or `stateMirror.classifierConfigMap`; a plugin without them
+renders exactly as before. It needs `ufmFiles.mode: configmap` (the chart stops
+otherwise) and the same `stateMirror.deploymentId` and `stateMirror.backend` as
+the UFM release.
+
+```yaml
+stateMirror:
+  deploymentId: fabric-a          # the deployment ID of the UFM release
+  image: {tag: "1.0.0"}
+
+plugins:
+  entries:
+    ndt:
+      image: ndt
+      tag: "1.2.3"
+      publishers:
+        - name: config              # export name
+          path: /config             # /config, /data, or a path inside one of them
+          recursive: true
+        - name: reports
+          path: /data/reports
+          recursive: true
+      subscribers:
+        - name: opensm              # import name, unique in the plugin
+          owner: ufm                # ufm (default) or plugin:<k8s name>
+          export: opensm            # the export of that owner
+          include: [opensm.conf]    # optional; default: the whole export
+          mountPath: /opt/ufm/files/conf/opensm   # required; read-only directory
+          required: true            # the pod is not ready until it is in sync
+          fileMode: 0444            # optional
+```
+
+**Publisher.** `path` must be `/config`, `/data` or inside one: they are the
+only volumes the plugin and the StateMirror containers share. Its place in UFM's
+files tree (the claim) is `conf/plugins/<name>` or `data/plugins/<name>`
+(the real plugin name) plus the rest of the path. `handler` is `directory` unless
+you set `blob`, `atomic_blob` or `sqlite` for a single file.
+
+**Subscriber.** An import is a whole export, narrowed by `include`; it is
+copied into the `state-mirror-views` volume and the plugin container mounts that
+one directory (a `subPath`) read-only at `mountPath`. An export with a `sqlite`
+member cannot be imported.
+
+**The classifier** is rendered per plugin into the ConfigMap
+`<ufmFullname>-plugin-<k8s name>-state-mirror`: `owner` is the Kubernetes name of
+the plugin (`gnmi_telemetry` becomes `gnmi-telemetry`), `viewRoots` is `/views`
+and each import's `destination` is `/views/<import name>`. Set
+`stateMirror.classifierConfigMap` to use your own ConfigMap (key
+`state_mirror.yaml`) instead.
+
+**Pod order.** The plugin's init container, `state-mirror-restore` (puts the
+stored files back; it also runs for a plugin with subscribers only), then
+`state-mirror` (a native sidecar: publishes, fills the views). The plugin
+container starts when the sidecar is ready. So after a plugin upgrade the stored
+files win over what the new image's init wrote. `/log` is not kept.
+
+**Reload and restart.** A changed classifier is read by the running sidecar and
+does not replace the pod. The annotation `state-mirror/restart-key` is a hash of
+the schema version, the deployment ID, the owner and whether the plugin has any
+publisher, so the pod is replaced for exactly the changes a reload refuses: the
+first publisher of a plugin that only had subscribers, and a changed identity.
+Adding or removing a subscriber changes the mounts and so replaces the pod too.
+
+**File owner and mode.** A restored file gets the mode and owner recorded when it
+was published (`STATE_MIRROR_RESTORE_OWNERS` limits the owners); an imported file
+gets the recorded mode, or `fileMode`. Set `fileMode` when the plugin runs as
+another user than the sidecar and the owner's files are not world-readable.
+
+**Not in this chart yet.** The ServiceAccount, Role and Redis user for the
+backend are added by the RBAC step; until then the ConfigMap backend needs a
+Role granted by the cluster admin. Strict validation (overlapping paths, an
+unknown import) comes with the validation step.
+
 ## Incremental upgrades
 
 The map-based `plugins.entries` model lets you upgrade a single plugin without restating every other plugin.
