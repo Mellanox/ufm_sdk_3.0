@@ -28,7 +28,7 @@ import sqlite3
 import stat
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Optional, Protocol
 
 from state_mirror import wire
 from state_mirror.classifier import Baseline, Entry
@@ -120,12 +120,54 @@ class MirrorResult:
         )
 
 
+@dataclass(frozen=True)
+class PublishedFile:
+    """One file of an export as it is in the backend after a mirror pass."""
+
+    export: str
+    path: str  # relative to the export root
+    key: str  # backend key of the body
+    content_hash: str
+    size: int
+    mode: int
+
+
+class Publication(Protocol):
+    """What a handler needs from the publisher of a version 2 classifier.
+
+    The publisher owns the epoch and the export manifests; a handler asks it
+    for the numbers to stamp on a body and tells it which files are published.
+    """
+
+    identity: wire.Identity
+
+    def stamp(self, export: str) -> tuple[int, int]:
+        """Return the publisher epoch and the revision of the next manifest."""
+
+    def published(self, file: PublishedFile) -> None:
+        """Record that ``file`` is in the backend with this content."""
+
+
 class BaseHandler:
-    def __init__(self, entry: Entry, store: Store, ufm_version: str, written_by: str):
+    def __init__(
+        self,
+        entry: Entry,
+        store: Store,
+        ufm_version: str,
+        written_by: str,
+        *,
+        publication: Optional[Publication] = None,
+        identity: Optional[wire.Identity] = None,
+    ):
         self.entry = entry
         self.store = store
         self.ufm_version = ufm_version
         self.written_by = written_by
+        # Set for an export member of a version 2 classifier. ``publication`` is
+        # given to the runtime sidecar only: the restore init container reads
+        # with ``identity`` and never publishes.
+        self.publication = publication
+        self.identity = publication.identity if publication is not None else identity
 
     def restore(self) -> bool:
         """Materialize this entry's file(s) from the store.
@@ -137,7 +179,8 @@ class BaseHandler:
         if result is None:
             log.debug("restore: no stored object for %s", self.entry.path)
             return False
-        body, _meta = result
+        body, meta = result
+        self._verify_owner(meta, self.entry.redis_key)
         self._write_file(self.entry.path, body)
         log.info(
             "restore: wrote %s (%d bytes) from %s", self.entry.path, len(body), self.entry.redis_key
@@ -161,7 +204,10 @@ class BaseHandler:
         else:
             raise ValueError(f"unknown baseline {self.entry.baseline}")
         self._write_file(self.entry.path, body)
-        self._push(self.entry.redis_key, body)
+        if self.entry.export is None:
+            self._push(self.entry.redis_key, body)
+        # An export member is published by the runtime sidecar's first scan: the
+        # init container holds no publisher epoch and must not write.
         log.info(
             "bootstrap: seeded %s (%d bytes, baseline=%s)",
             self.entry.path,
@@ -179,8 +225,8 @@ class BaseHandler:
         if not path_exists(self.entry.path):
             log.debug("mirror: %s does not exist yet, skipping", self.entry.path)
             return MirrorResult()
-        body = self._read_file(self.entry.path)
-        sent = self._push_if_changed(self.entry.redis_key, body)
+        body, mode = self._read_file_and_mode(self.entry.path)
+        sent = self._ship(self.entry.redis_key, body, self.entry.path, mode=mode)
         if sent:
             log.info(
                 "mirror: shipped %s (%d bytes) -> %s",
@@ -228,27 +274,115 @@ class BaseHandler:
             return [], 1
         return [self.entry.redis_key], 1
 
-    def _push_if_changed(self, key: str, body: bytes) -> bool:
+    def _ship(
+        self,
+        key: str,
+        body: bytes,
+        fs_path: str,
+        child: Optional[str] = None,
+        mode: Optional[int] = None,
+    ) -> bool:
+        """Write ``body`` if it changed and report the file to the publisher.
+
+        ``child`` is the path below a directory entry. ``mode`` is the
+        permission bits of the file ``body`` was read from, when the caller
+        took them from the descriptor it read. Returns whether a body was
+        written. The file is reported whether or not it changed, so the export
+        manifest lists every file that is in the backend.
+        """
+        if self.publication is None:
+            return self._push_if_changed(key, body)
+        if mode is None:
+            # No descriptor to ask (a SQLite snapshot is taken by path). A
+            # single file is read through a symlink, so its mode is taken
+            # through the symlink too: the link's own mode says nothing about
+            # the file. A directory child is never a symlink.
+            status = os.stat(fs_path) if child is None else os.lstat(fs_path)
+            mode = stat.S_IMODE(status.st_mode)
+        file = PublishedFile(
+            export=self.entry.export,
+            path=self._export_path(child),
+            key=key,
+            content_hash=wire.content_hash(body),
+            size=len(body),
+            mode=mode,
+        )
+        sent = self._push_if_changed(key, body, file)
+        self.publication.published(file)
+        return sent
+
+    def _export_path(self, child: Optional[str] = None) -> str:
+        """Path relative to the export root, as the manifest names the file."""
+        if child is None:
+            return self.entry.export_path
+        return os.path.normpath(os.path.join(self.entry.export_path, child))
+
+    def _verify_owner(self, meta: wire.Meta, key: str) -> None:
+        """Fail closed on an object of another deployment or owner."""
+        if self.identity is not None:
+            wire.verify_identity(meta, key, self.identity)
+
+    def _push_if_changed(self, key: str, body: bytes, file: Optional[PublishedFile] = None) -> bool:
         meta = self.store.get_meta(key)
-        if meta is not None and meta.content_hash == wire.content_hash(body):
+        if (
+            meta is not None
+            and meta.content_hash == wire.content_hash(body)
+            and (file is None or self._describes(meta, file))
+        ):
             return False
-        self._push(key, body)
+        self._push(key, body, file)
         return True
 
-    def _push(self, key: str, body: bytes) -> None:
-        meta = wire.build_meta(
-            body,
-            handler=self.entry.handler.value,
-            ufm_version=self.ufm_version,
-            written_by=self.written_by,
+    def _describes(self, meta: wire.Meta, file: PublishedFile) -> bool:
+        """Whether stored metadata names ``file`` as the publisher will list it.
+
+        The manifest gets the file's current path and mode. A body whose bytes
+        are unchanged but whose metadata still has the old ones (after a chmod,
+        or after a member was renamed and kept its key) is written again, so
+        the two never disagree.
+        """
+        return (meta.identity, meta.export, meta.path, meta.mode) == (
+            self.identity,
+            file.export,
+            file.path,
+            file.mode,
         )
+
+    def _push(self, key: str, body: bytes, file: Optional[PublishedFile] = None) -> None:
+        if file is None:
+            meta = wire.build_meta(
+                body,
+                handler=self.entry.handler.value,
+                ufm_version=self.ufm_version,
+                written_by=self.written_by,
+            )
+        else:
+            epoch, revision = self.publication.stamp(file.export)
+            meta = wire.build_meta(
+                body,
+                handler=self.entry.handler.value,
+                ufm_version=self.ufm_version,
+                written_by=self.written_by,
+                identity=self.identity,
+                export=file.export,
+                path=file.path,
+                mode=file.mode,
+                epoch=epoch,
+                revision=revision,
+            )
         self.store.put(key, body, meta)
 
     @staticmethod
-    def _read_file(path: str) -> bytes:
+    def _read_file_and_mode(path: str) -> tuple[bytes, int]:
+        """Content and permission bits of ``path``, from one open descriptor.
+
+        Both describe the same file even when ``path`` is a symlink, or is
+        replaced while it is read.
+        """
         try:
             with open(path, "rb") as f:
-                return f.read()
+                mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+                return f.read(), mode
         except OSError as exc:
             log.error("read of %s failed: %s", path, exc)
             raise
