@@ -225,8 +225,8 @@ class BaseHandler:
         if not path_exists(self.entry.path):
             log.debug("mirror: %s does not exist yet, skipping", self.entry.path)
             return MirrorResult()
-        body = self._read_file(self.entry.path)
-        sent = self._ship(self.entry.redis_key, body, self.entry.path)
+        body, mode = self._read_file_and_mode(self.entry.path)
+        sent = self._ship(self.entry.redis_key, body, self.entry.path, mode=mode)
         if sent:
             log.info(
                 "mirror: shipped %s (%d bytes) -> %s",
@@ -274,27 +274,38 @@ class BaseHandler:
             return [], 1
         return [self.entry.redis_key], 1
 
-    def _ship(self, key: str, body: bytes, fs_path: str, child: Optional[str] = None) -> bool:
+    def _ship(
+        self,
+        key: str,
+        body: bytes,
+        fs_path: str,
+        child: Optional[str] = None,
+        mode: Optional[int] = None,
+    ) -> bool:
         """Write ``body`` if it changed and report the file to the publisher.
 
-        ``child`` is the path below a directory entry. Returns whether a body
-        was written. The file is reported whether or not it changed, so the
-        export manifest lists every file that is in the backend.
+        ``child`` is the path below a directory entry. ``mode`` is the
+        permission bits of the file ``body`` was read from, when the caller
+        took them from the descriptor it read. Returns whether a body was
+        written. The file is reported whether or not it changed, so the export
+        manifest lists every file that is in the backend.
         """
         if self.publication is None:
             return self._push_if_changed(key, body)
-        # The mode of the file whose content was read. A single file is read
-        # through a symlink, so its mode is taken through the symlink too: the
-        # link's own mode says nothing about the file. A directory child is
-        # never a symlink.
-        status = os.stat(fs_path) if child is None else os.lstat(fs_path)
+        if mode is None:
+            # No descriptor to ask (a SQLite snapshot is taken by path). A
+            # single file is read through a symlink, so its mode is taken
+            # through the symlink too: the link's own mode says nothing about
+            # the file. A directory child is never a symlink.
+            status = os.stat(fs_path) if child is None else os.lstat(fs_path)
+            mode = stat.S_IMODE(status.st_mode)
         file = PublishedFile(
             export=self.entry.export,
             path=self._export_path(child),
             key=key,
             content_hash=wire.content_hash(body),
             size=len(body),
-            mode=stat.S_IMODE(status.st_mode),
+            mode=mode,
         )
         sent = self._push_if_changed(key, body, file)
         self.publication.published(file)
@@ -362,10 +373,16 @@ class BaseHandler:
         self.store.put(key, body, meta)
 
     @staticmethod
-    def _read_file(path: str) -> bytes:
+    def _read_file_and_mode(path: str) -> tuple[bytes, int]:
+        """Content and permission bits of ``path``, from one open descriptor.
+
+        Both describe the same file even when ``path`` is a symlink, or is
+        replaced while it is read.
+        """
         try:
             with open(path, "rb") as f:
-                return f.read()
+                mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+                return f.read(), mode
         except OSError as exc:
             log.error("read of %s failed: %s", path, exc)
             raise
