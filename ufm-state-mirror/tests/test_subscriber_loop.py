@@ -279,6 +279,34 @@ class TestFullCheck:
         assert _status(sub).failure is None
         assert _snapshot(views / "conf") == _snapshot(owner.root)
 
+    def test_full_check_that_was_asked_for_and_failed_is_repeated_as_well(self, owner, views):
+        """Asked for between two scheduled ones, as after a reconnect of the events."""
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        (views / "conf" / "tree" / "x").unlink()
+        body = owner.store.get(PREFIX + "tree/x")
+        owner.store.delete(PREFIX + "tree/x")
+
+        sub.wake(full=True)
+        sub.run_once(now=POLL)
+        assert _status(sub).failure == subscriber.REASON_BODY_MISSING
+        success = _status(sub).last_success_at
+
+        for tick in range(2, 6):  # long before the next scheduled full check
+            sub.run_once(now=tick * POLL)
+            assert _status(sub).failure == subscriber.REASON_BODY_MISSING
+        assert _status(sub).last_success_at == success
+        assert not (views / "conf" / "tree" / "x").exists()
+
+        owner.store.put(PREFIX + "tree/x", *body)
+        sub.run_once(now=6 * POLL)
+        assert _status(sub).failure is None
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+        # Paid: the next check is a poll again.
+        (views / "conf" / "tree" / "x").unlink()
+        sub.run_once(now=7 * POLL)
+        assert not (views / "conf" / "tree" / "x").exists()
+
     def test_wake_by_the_key_of_a_manifest(self, owner, views):
         sub = _subscriber(owner.store, views)
 
