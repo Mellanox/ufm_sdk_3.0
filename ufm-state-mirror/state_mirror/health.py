@@ -85,6 +85,7 @@ class HealthState:
         self.backend_errors = {reason: 0 for reason in BACKEND_ERROR_REASONS}
         self.mirror_ops_total = 0
         self.full_scans_total = 0
+        self.watchdog_restarts_total = 0
         self.events_total = 0
         self.dropped_events_total = 0
         self.unexpected_deletes_total = 0
@@ -292,6 +293,10 @@ class HealthState:
     def add_mirror_ops(self, n: int) -> None:
         with self._lock:
             self.mirror_ops_total += n
+
+    def inc_watchdog_restarts(self) -> None:
+        with self._lock:
+            self.watchdog_restarts_total += 1
 
     def inc_full_scans(self) -> None:
         with self._lock:
@@ -532,6 +537,11 @@ def render_metrics(state: HealthState, now: float | None = None) -> str:
         "state_mirror_watchdog_active",
         "1 if the watchdog observer is running",
         int(snap["watchdog_active"]),
+    )
+    counter(
+        "state_mirror_watchdog_restarts_total",
+        "Times the watchdog observer stopped while running and was started again",
+        snap["watchdog_restarts_total"],
     )
     gauge(
         "state_mirror_last_write_timestamp_seconds",

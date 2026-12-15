@@ -76,6 +76,12 @@ The same image runs in two roles inside the UFM pod:
   without a backend failure. Local filesystem errors fail reconciliation but do
   not mark Redis or the Kubernetes API unreachable.
 - `state_mirror_watchdog_active` — 1 if the watchdog observer is running.
+- `state_mirror_watchdog_restarts_total` — times the observer stopped while the
+  sidecar was running and was started again. The observer stops as a whole when
+  a watched directory is removed (also when it is recreated right away). The
+  sidecar starts it again at once (then every 1 s, doubling to 60 s, while that
+  fails) and runs a full scan. A file deleted while no observer ran is not
+  seen: it stays in the backend, as for any deletion that was not observed.
 - `state_mirror_poll_only_enabled` — 1 only when the internal, unsupported
   poll-only readiness escape hatch was explicitly enabled.
 - `state_mirror_last_write_timestamp_seconds` — last successful store write.
