@@ -1,0 +1,295 @@
+#
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# This software product is a proprietary product of Nvidia Corporation and its affiliates
+# (the "Company") and all right, title, and interest in and to the software
+# product, including all associated intellectual property rights, are and
+# shall remain exclusively with the Company.
+#
+# This software product is governed by the End User License Agreement
+# provided with the software product.
+#
+
+"""Mode and owner of a restored file: recorded when published, checked when restored."""
+
+import json
+import os
+import stat
+
+import pytest
+
+from state_mirror import restore, restore_owner, wire
+from state_mirror.classifier import Classifier
+from state_mirror.handlers import make_handler
+from state_mirror.restore_owner import RestoreRefused
+from state_mirror.store import RedisStore
+
+UFM_VERSION = "7.0.1"
+WRITTEN_BY = "state-mirror:test"
+PLUGIN = wire.Identity("fabric-a", "plugin:ndt")
+PREFIX = "ufm:fabric-a:owner:plugin:ndt:"
+
+
+class FakePublication:
+    def __init__(self):
+        self.identity = PLUGIN
+        self.files = []
+
+    def stamp(self, export):
+        return 1, 1
+
+    def published(self, file):
+        self.files.append(file)
+
+
+def _classifier(root, members):
+    return Classifier.from_dict(
+        {
+            "schemaVersion": 2,
+            "deploymentId": "fabric-a",
+            "owner": "plugin:ndt",
+            "exports": [
+                {
+                    "name": "config",
+                    "root": str(root),
+                    "sharedRoot": "/opt/ufm/files/conf",
+                    "members": members,
+                }
+            ],
+        }
+    )
+
+
+def _handlers(classifier, client, publication=None):
+    store = RedisStore(client)
+    return [
+        make_handler(e, store, UFM_VERSION, WRITTEN_BY, publication=publication)
+        for e in classifier.entries
+    ]
+
+
+def _meta(client, relpath):
+    return json.loads(client.store[PREFIX + "config:" + relpath + wire.META_SUFFIX])
+
+
+def _set_meta(client, relpath, **fields):
+    key = PREFIX + "config:" + relpath + wire.META_SUFFIX
+    meta = json.loads(client.store[key])
+    meta.update(fields)
+    client.store[key] = json.dumps(meta).encode()
+
+
+def _mode(path):
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+def _publish_tree(client, root):
+    """A private file and a private directory, published by the plugin."""
+    (root / "plugins" / "secret").mkdir(parents=True)
+    os.chmod(root / "plugins" / "secret", 0o700)
+    (root / "plugins" / "secret" / "cv_credentials").write_bytes(b"token")
+    os.chmod(root / "plugins" / "secret" / "cv_credentials", 0o600)
+    classifier = _classifier(root, [{"path": "plugins", "handler": "directory", "recursive": True}])
+    publication = FakePublication()
+    (handler,) = _handlers(classifier, client, publication)
+    assert handler.mirror().succeeded
+    return classifier, handler
+
+
+def _wipe(root):
+    for child in (root / "plugins" / "secret").iterdir():
+        child.unlink()
+    (root / "plugins" / "secret").rmdir()
+
+
+class TestPublish:
+    def test_file_and_directory_mode_and_owner_are_recorded(self, fake_redis, tmp_path):
+        _publish_tree(fake_redis, tmp_path)
+        meta = _meta(fake_redis, "plugins/secret/cv_credentials")
+        assert meta["mode"] == 0o600
+        assert (meta["uid"], meta["gid"]) == (os.getuid(), os.getgid())
+        assert meta["dirs"] == {
+            "secret": {"mode": 0o700, "uid": os.getuid(), "gid": os.getgid()},
+        }
+
+    def test_a_chmod_alone_is_published(self, fake_redis, tmp_path):
+        classifier, handler = _publish_tree(fake_redis, tmp_path)
+        os.chmod(tmp_path / "plugins" / "secret" / "cv_credentials", 0o640)
+        assert handler.mirror().writes == 1
+        assert _meta(fake_redis, "plugins/secret/cv_credentials")["mode"] == 0o640
+
+    def test_a_chown_alone_is_published(self, fake_redis, tmp_path):
+        classifier, handler = _publish_tree(fake_redis, tmp_path)
+        _set_meta(fake_redis, "plugins/secret/cv_credentials", uid=os.getuid() + 1)
+        assert handler.mirror().writes == 1
+        assert _meta(fake_redis, "plugins/secret/cv_credentials")["uid"] == os.getuid()
+
+    def test_a_change_of_a_directory_alone_is_published(self, fake_redis, tmp_path):
+        classifier, handler = _publish_tree(fake_redis, tmp_path)
+        os.chmod(tmp_path / "plugins" / "secret", 0o750)
+        assert handler.mirror().writes == 1
+        assert _meta(fake_redis, "plugins/secret/cv_credentials")["dirs"]["secret"]["mode"] == 0o750
+
+    def test_an_export_without_an_owner_has_no_owner_fields(self, fake_redis, tmp_path):
+        meta = wire.build_meta(b"x", "blob", UFM_VERSION, WRITTEN_BY)
+        assert "uid" not in json.loads(meta.to_json())
+
+
+class TestRestore:
+    def test_new_private_file_and_directory_come_back_private(self, fake_redis, tmp_path):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        _wipe(tmp_path)
+        old_umask = os.umask(0o000)
+        try:
+            assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        finally:
+            os.umask(old_umask)
+        assert (tmp_path / "plugins" / "secret" / "cv_credentials").read_bytes() == b"token"
+        assert _mode(tmp_path / "plugins" / "secret" / "cv_credentials") == 0o600
+        assert _mode(tmp_path / "plugins" / "secret") == 0o700
+
+    def test_existing_file_keeps_the_mode_on_disk(self, fake_redis, tmp_path):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        os.chmod(tmp_path / "plugins" / "secret" / "cv_credentials", 0o660)
+        (tmp_path / "plugins" / "secret" / "cv_credentials").write_bytes(b"old")
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        assert (tmp_path / "plugins" / "secret" / "cv_credentials").read_bytes() == b"token"
+        assert _mode(tmp_path / "plugins" / "secret" / "cv_credentials") == 0o660
+
+    def test_old_metadata_behaves_as_before(self, fake_redis, tmp_path):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        for relpath in ("plugins/secret/cv_credentials",):
+            key = PREFIX + "config:" + relpath + wire.META_SUFFIX
+            meta = json.loads(fake_redis.store[key])
+            for field in ("mode", "uid", "gid", "dirs"):
+                meta.pop(field)
+            fake_redis.store[key] = json.dumps(meta).encode()
+        _wipe(tmp_path)
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        assert _mode(tmp_path / "plugins" / "secret" / "cv_credentials") == 0o644
+        assert _mode(tmp_path / "plugins" / "secret") == 0o755
+
+    def test_root_applies_the_recorded_owner_to_new_files_and_directories(
+        self, fake_redis, tmp_path, monkeypatch
+    ):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        _set_meta(fake_redis, "plugins/secret/cv_credentials", uid=1234, gid=5678)
+        _set_meta(
+            fake_redis,
+            "plugins/secret/cv_credentials",
+            dirs={"secret": {"mode": 0o700, "uid": 4321, "gid": 8765}},
+        )
+        _wipe(tmp_path)
+        chowned = []
+        monkeypatch.setattr(restore_owner.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(
+            restore_owner.os, "fchown", lambda fd, uid, gid: chowned.append((uid, gid))
+        )
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        assert sorted(chowned) == [(1234, 5678), (4321, 8765)]
+
+    def test_not_root_does_not_try_to_change_the_owner(self, fake_redis, tmp_path, monkeypatch):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        _set_meta(fake_redis, "plugins/secret/cv_credentials", uid=1234, gid=5678)
+        _wipe(tmp_path)
+        monkeypatch.setattr(restore_owner.os, "geteuid", lambda: 1000)
+
+        def fail(*_args):
+            raise AssertionError("fchown must not be called")
+
+        monkeypatch.setattr(restore_owner.os, "fchown", fail)
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+
+    def test_single_file_member_gets_the_recorded_mode(self, fake_redis, tmp_path):
+        target = tmp_path / "token.json"
+        target.write_bytes(b"t")
+        os.chmod(target, 0o600)
+        classifier = _classifier(tmp_path, [{"path": "token.json", "handler": "blob"}])
+        (handler,) = _handlers(classifier, fake_redis, FakePublication())
+        assert handler.mirror().succeeded
+        target.unlink()
+        old_umask = os.umask(0o000)
+        try:
+            assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        finally:
+            os.umask(old_umask)
+        assert _mode(target) == 0o600
+
+
+class TestRefusedValues:
+    @pytest.mark.parametrize(
+        ("field", "value", "text"),
+        [
+            ("mode", 0o4755, "setuid"),
+            ("mode", 0o2755, "setuid"),
+            ("mode", 0o1777, "setuid"),
+            ("mode", 0o10000, "out of range"),
+            ("mode", -1, "out of range"),
+            ("uid", -1, "out of range"),
+            ("uid", 2**32 - 1, "out of range"),
+            ("gid", 2**40, "out of range"),
+        ],
+    )
+    def test_a_bad_value_fails_restore_and_names_the_file(
+        self, fake_redis, tmp_path, caplog, field, value, text
+    ):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        _set_meta(fake_redis, "plugins/secret/cv_credentials", **{field: value})
+        _wipe(tmp_path)
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 1
+        assert not (tmp_path / "plugins" / "secret" / "cv_credentials").exists()
+        assert "cv_credentials" in caplog.text
+        assert text in caplog.text
+
+    def test_a_bad_directory_value_leaves_no_directory_behind(self, fake_redis, tmp_path):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        _set_meta(
+            fake_redis,
+            "plugins/secret/cv_credentials",
+            dirs={"secret": {"mode": 0o4755, "uid": 0, "gid": 0}},
+        )
+        _wipe(tmp_path)
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 1
+        assert not (tmp_path / "plugins" / "secret").exists()
+
+    def test_only_one_of_uid_and_gid_is_refused(self, fake_redis, tmp_path):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        _set_meta(fake_redis, "plugins/secret/cv_credentials", gid=None)
+        key = PREFIX + "config:plugins/secret/cv_credentials" + wire.META_SUFFIX
+        meta = json.loads(fake_redis.store[key])
+        meta.pop("gid")
+        fake_redis.store[key] = json.dumps(meta).encode()
+        _wipe(tmp_path)
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 1
+
+    def test_a_bad_value_fails_restore_even_for_a_file_that_exists(self, fake_redis, tmp_path):
+        # The value is checked whether or not it would be applied, so tampering is not silent.
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        _set_meta(fake_redis, "plugins/secret/cv_credentials", mode=0o4755)
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 1
+
+
+class TestAllowedOwners:
+    def test_owner_outside_the_list_is_refused(self, fake_redis, tmp_path, monkeypatch):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        _wipe(tmp_path)
+        monkeypatch.setenv(restore_owner.RESTORE_OWNERS_ENV, "1:1,2:2")
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 1
+        assert not (tmp_path / "plugins" / "secret" / "cv_credentials").exists()
+
+    def test_owner_in_the_list_is_restored(self, fake_redis, tmp_path, monkeypatch):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        _wipe(tmp_path)
+        monkeypatch.setenv(restore_owner.RESTORE_OWNERS_ENV, f"1:1, {os.getuid()}:{os.getgid()}")
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        assert (tmp_path / "plugins" / "secret" / "cv_credentials").exists()
+
+    def test_no_list_allows_any_valid_owner(self, monkeypatch):
+        monkeypatch.delenv(restore_owner.RESTORE_OWNERS_ENV, raising=False)
+        assert restore_owner.allowed_owners() is None
+
+    @pytest.mark.parametrize("value", ["1", "a:b", "1:", ":1", "1:2:3x"])
+    def test_a_bad_list_fails_closed(self, monkeypatch, value):
+        monkeypatch.setenv(restore_owner.RESTORE_OWNERS_ENV, value)
+        with pytest.raises(RestoreRefused, match="invalid item"):
+            restore_owner.allowed_owners()
