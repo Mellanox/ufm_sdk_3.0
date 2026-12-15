@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional, Protocol
 
-from state_mirror import wire
+from state_mirror import restore_owner, wire
 from state_mirror.classifier import Baseline, Entry
 from state_mirror.redis_errors import LOCAL_IO_REASON
 from state_mirror.store import Store
@@ -132,6 +132,15 @@ class PublishedFile:
     content_hash: str
     size: int
     mode: int
+    uid: Optional[int] = None
+    gid: Optional[int] = None
+    # Directories above the file, below the member root: (path, mode, uid, gid).
+    dirs: tuple[tuple[str, int, int, int], ...] = ()
+
+    def dirs_map(self) -> Optional[dict[str, dict[str, int]]]:
+        if not self.dirs:
+            return None
+        return {path: {"mode": mode, "uid": uid, "gid": gid} for path, mode, uid, gid in self.dirs}
 
 
 class Publication(Protocol):
@@ -190,7 +199,7 @@ class BaseHandler:
             return False
         body, meta = result
         self._verify_owner(meta, self.entry.redis_key)
-        self._write_file(self.entry.path, body)
+        self._write_file(self.entry.path, body, meta)
         log.info(
             "restore: wrote %s (%d bytes) from %s", self.entry.path, len(body), self.entry.redis_key
         )
@@ -292,17 +301,38 @@ class BaseHandler:
         """
         if self.publication is None:
             return self._push_if_changed(key, body)
+        info = os.lstat(fs_path)
         file = PublishedFile(
             export=self.entry.export,
             path=self.export_path_of(child),
             key=key,
             content_hash=wire.content_hash(body),
             size=len(body),
-            mode=stat.S_IMODE(os.lstat(fs_path).st_mode),
+            mode=stat.S_IMODE(info.st_mode),
+            uid=info.st_uid,
+            gid=info.st_gid,
+            dirs=self._dirs_above(child),
         )
         sent = self._push_if_changed(key, body, file)
         self.publication.published(file)
         return sent
+
+    def _dirs_above(self, child: Optional[str]) -> tuple[tuple[str, int, int, int], ...]:
+        """Mode and owner of the directories between the member root and ``child``."""
+        if not child:
+            return ()
+        parts = os.path.dirname(child).split(os.sep)
+        found = []
+        for i in range(1, len(parts) + 1):
+            rel = os.sep.join(parts[:i])
+            if not rel:
+                continue
+            try:
+                info = os.lstat(os.path.join(self.entry.path, rel))
+            except OSError:
+                return ()
+            found.append((rel, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid))
+        return tuple(found)
 
     def export_path_of(self, child: Optional[str] = None) -> str:
         """Path relative to the export root, as the manifest names the file."""
@@ -334,16 +364,18 @@ class BaseHandler:
         """Whether stored metadata names ``file`` as the publisher will list it.
 
         The manifest gets the file's current path and mode. A body whose bytes
-        are unchanged but whose metadata still has the old ones (after a chmod,
-        or after a member was renamed and kept its key) is written again, so
-        the two never disagree.
+        are unchanged but whose metadata still has the old ones (after a chmod
+        or a chown, or after a member was renamed and kept its key) is written
+        again, so the two never disagree.
         """
-        return (meta.identity, meta.export, meta.path, meta.mode) == (
+        return (meta.identity, meta.export, meta.path, meta.mode, meta.uid, meta.gid) == (
             self.identity,
             file.export,
             file.path,
             file.mode,
-        )
+            file.uid,
+            file.gid,
+        ) and (meta.dirs or None) == file.dirs_map()
 
     def _push(self, key: str, body: bytes, file: Optional[PublishedFile] = None) -> None:
         if file is None:
@@ -364,6 +396,9 @@ class BaseHandler:
                 export=file.export,
                 path=file.path,
                 mode=file.mode,
+                uid=file.uid,
+                gid=file.gid,
+                dirs=file.dirs_map(),
                 epoch=epoch,
                 revision=revision,
             )
@@ -379,7 +414,7 @@ class BaseHandler:
             raise
 
     @staticmethod
-    def _write_file(path: str, body: bytes) -> None:
+    def _write_file(path: str, body: bytes, meta: Optional[wire.Meta] = None) -> None:
         """Write atomically (tmp + os.replace) so readers never see a torn file.
 
         The tmp+rename creates a *new* inode owned by the writer. During the
@@ -388,11 +423,18 @@ class BaseHandler:
         to write its own state after a restart. So if the destination already
         exists we capture its uid/gid/mode first and re-apply them after the
         rename (HLD: restore must be transparent to the consumer).
+
+        A file that does not exist yet gets the mode and owner recorded in
+        ``meta``, after the checks of :mod:`state_mirror.restore_owner`.
         """
         directory = os.path.dirname(path)
         if directory:
             os.makedirs(directory, exist_ok=True)
         prev = BaseHandler._stat_or_none(path)
+        recorded = restore_owner.NOTHING
+        if meta is not None:
+            # Checked whether or not it is applied, so a tampered value is not silent.
+            recorded = restore_owner.for_file(meta, path, restore_owner.allowed_owners())
         tmp = path + ".statemirror.tmp"
         try:
             with open(tmp, "wb") as f:
@@ -407,6 +449,13 @@ class BaseHandler:
             raise
         if prev is not None:
             BaseHandler._reapply_identity(path, prev)
+        elif recorded is not restore_owner.NOTHING:
+            # A new file only; one that exists keeps the mode and owner on disk.
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                restore_owner.apply(fd, recorded, path, default_mode=0o644)
+            finally:
+                os.close(fd)
 
     @staticmethod
     def _stat_or_none(path: str) -> Optional[os.stat_result]:
@@ -454,5 +503,5 @@ class BaseHandler:
         if result is None:
             return None
         body, meta = result
-        BaseHandler._write_file(dest_path, body)
+        BaseHandler._write_file(dest_path, body, meta)
         return meta
