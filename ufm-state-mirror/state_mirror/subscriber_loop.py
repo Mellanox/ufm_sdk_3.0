@@ -282,9 +282,16 @@ class Subscriber:
                 full = state.force_full or now >= state.next_full
                 state.force_full = False
             succeeded = self._checked(name, full)
-            if full and succeeded:
-                # A full check that failed is owed: the next check is full again.
-                state.next_full = now + self.reconcile_interval_s
+            if not full:
+                continue
+            with self._lock:
+                if succeeded:
+                    state.next_full = now + self.reconcile_interval_s
+                else:
+                    # A full check that failed is owed, whether it was a
+                    # scheduled one or one that was asked for: the next check
+                    # is full again.
+                    state.force_full = True
 
     # --- one check of one import -----------------------------------------
 
