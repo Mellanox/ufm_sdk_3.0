@@ -283,13 +283,18 @@ class BaseHandler:
         """
         if self.publication is None:
             return self._push_if_changed(key, body)
+        # The mode of the file whose content was read. A single file is read
+        # through a symlink, so its mode is taken through the symlink too: the
+        # link's own mode says nothing about the file. A directory child is
+        # never a symlink.
+        status = os.stat(fs_path) if child is None else os.lstat(fs_path)
         file = PublishedFile(
             export=self.entry.export,
             path=self._export_path(child),
             key=key,
             content_hash=wire.content_hash(body),
             size=len(body),
-            mode=stat.S_IMODE(os.lstat(fs_path).st_mode),
+            mode=stat.S_IMODE(status.st_mode),
         )
         sent = self._push_if_changed(key, body, file)
         self.publication.published(file)
