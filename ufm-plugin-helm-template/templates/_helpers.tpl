@@ -125,9 +125,20 @@ at all). It replaces the pod for exactly those changes. Arguments: root, k8sName
 {{- printf "2|%s|%s|%t" (.root.Values.stateMirror.deploymentId | default "") .k8sName (not (empty .plugin.publishers)) | sha256sum -}}
 {{- end }}
 
-{{/* Storage backend env of the restore and mirror containers. Argument: root. */}}
+{{/*
+Storage backend env of the restore and mirror containers. Arguments: root,
+plugin. The Redis account of the plugin (stateMirror.redis) wins over the
+chart-wide redis.external values.
+*/}}
 {{- define "ufm-plugin.stateMirror.storageEnv" -}}
-{{- $sm := .Values.stateMirror -}}
+{{- $root := .root -}}
+{{- $sm := $root.Values.stateMirror -}}
+{{- $own := (.plugin.stateMirror | default dict).redis | default dict -}}
+{{- $ext := $root.Values.redis.external -}}
+{{- $username := $own.username | default $ext.username -}}
+{{- $secret := $own.existingSecret | default $ext.existingSecret -}}
+{{- $secretKey := $ext.existingSecretPasswordKey | default "redis-password" -}}
+{{- if $own.existingSecret }}{{- $secretKey = $own.existingSecretPasswordKey | default "redis-password" }}{{- end -}}
 - name: STATE_MIRROR_BACKEND
   value: {{ $sm.backend | quote }}
 {{- if eq $sm.backend "configmap" }}
@@ -136,32 +147,40 @@ at all). It replaces the pod for exactly those changes. Arguments: root, k8sName
     fieldRef:
       fieldPath: metadata.namespace
 {{- else if eq $sm.backend "redis" }}
-{{- if .Values.redis.external.sentinelHosts }}
+{{- if $ext.sentinelHosts }}
 - name: REDIS_SENTINEL_HOSTS
-  value: {{ join "," .Values.redis.external.sentinelHosts | quote }}
+  value: {{ join "," $ext.sentinelHosts | quote }}
 - name: REDIS_MASTER_NAME
-  value: {{ required "redis.external.masterName is required when redis.external.sentinelHosts is set" .Values.redis.external.masterName | quote }}
+  value: {{ required "redis.external.masterName is required when redis.external.sentinelHosts is set" $ext.masterName | quote }}
 {{- else }}
 - name: REDIS_HOST
-  value: {{ required "redis.external.host is required when stateMirror.backend=redis and no redis.external.sentinelHosts are given" .Values.redis.external.host | quote }}
+  value: {{ required "redis.external.host is required when stateMirror.backend=redis and no redis.external.sentinelHosts are given" $ext.host | quote }}
 - name: REDIS_PORT
-  value: {{ .Values.redis.external.port | quote }}
+  value: {{ $ext.port | quote }}
 {{- end }}
-{{- if .Values.redis.external.existingSecret }}
+{{- if $username }}
+- name: REDIS_USERNAME
+  value: {{ $username | quote }}
+{{- end }}
+{{- if $secret }}
 - name: REDIS_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ .Values.redis.external.existingSecret }}
-      key: {{ .Values.redis.external.existingSecretPasswordKey | default "redis-password" }}
+      name: {{ $secret }}
+      key: {{ $secretKey }}
 {{- end }}
-{{- if .Values.redis.external.existingSentinelSecret }}
+{{- if $ext.sentinelUsername }}
+- name: REDIS_SENTINEL_USERNAME
+  value: {{ $ext.sentinelUsername | quote }}
+{{- end }}
+{{- if $ext.existingSentinelSecret }}
 - name: REDIS_SENTINEL_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ .Values.redis.external.existingSentinelSecret }}
-      key: {{ .Values.redis.external.existingSentinelSecretPasswordKey | default "redis-password" }}
+      name: {{ $ext.existingSentinelSecret }}
+      key: {{ $ext.existingSentinelSecretPasswordKey | default "redis-password" }}
 {{- end }}
-{{- if .Values.redis.tls.enabled }}
+{{- if $root.Values.redis.tls.enabled }}
 - name: REDIS_USE_TLS
   value: "true"
 - name: REDIS_CA_CERT
@@ -192,14 +211,28 @@ at all). It replaces the pod for exactly those changes. Arguments: root, k8sName
   value: /views
 - name: STATE_MIRROR_LOG_TO_FILE
   value: "false"
-{{ include "ufm-plugin.stateMirror.storageEnv" .root }}
+{{ include "ufm-plugin.stateMirror.storageEnv" (dict "root" .root "plugin" .plugin) }}
 {{- end }}
 
-{{/* Mounts shared by both containers (the classifier and the Redis CA). Argument: root. */}}
+{{/* Name of the plugin's ServiceAccount, Role and RoleBinding (ConfigMap backend). Arguments: root, k8sName. */}}
+{{- define "ufm-plugin.stateMirror.serviceAccountName" -}}
+{{- printf "%s-plugin-%s-state-mirror" .root.Values.ufmFullname .k8sName -}}
+{{- end }}
+
+{{/*
+Mounts shared by the restore container and the sidecar, and by no other
+container of the pod: the classifier, the Redis CA and, for the ConfigMap
+backend, the Kubernetes API token. Argument: root.
+*/}}
 {{- define "ufm-plugin.stateMirror.commonMounts" -}}
 - name: state-mirror-classifier
   mountPath: /etc/state_mirror
   readOnly: true
+{{- if eq .Values.stateMirror.backend "configmap" }}
+- name: state-mirror-sa-token
+  mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+  readOnly: true
+{{- end }}
 {{- if and (eq .Values.stateMirror.backend "redis") .Values.redis.tls.enabled }}
 - name: redis-tls
   mountPath: /opt/ufm/redis-tls
