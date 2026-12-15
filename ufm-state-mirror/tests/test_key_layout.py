@@ -238,5 +238,29 @@ class TestConfigMapLabels:
             f"{MANAGED_BY_LABEL}=state-mirror,{DEPLOYMENT_LABEL}=fabric-a,{OWNER_LABEL}=ufm"
         )
 
+    def test_file_name_with_a_newline_is_listed_and_restored(self, any_store, tmp_path):
+        """The key of such a file must still be recognized as the owner's."""
+        root = tmp_path / "a"
+        _seed(root, "x")
+        (root / "cache" / "odd\nname").write_text("odd")
+        classifier = _classifier(root, "fabric-a")
+        _mirror(classifier, any_store)
+        prefix = "ufm:fabric-a:owner:ufm:opensm:cache/"
+        assert keys.scope_of(prefix + "odd\nname") == keys.KeyScope("fabric-a", "ufm")
+        listed = [k for k in any_store.list_keys(prefix) if not k.endswith(wire.META_SUFFIX)]
+        assert sorted(listed) == [prefix + "guid2lid", prefix + "odd\nname"]
+
+        for name in ("guid2lid", "odd\nname"):
+            (root / "cache" / name).unlink()
+        (directory,) = [e for e in classifier.entries if e.is_directory]
+        handler = make_handler(
+            directory, any_store, UFM_VERSION, WRITTEN_BY, identity=classifier.identity
+        )
+        assert handler.restore()
+        assert (root / "cache" / "odd\nname").read_text() == "odd"
+
+    def test_index_key_with_a_trailing_newline_has_no_scope(self):
+        assert keys.scope_of("ufm:fabric-a:state-mirror:index\n") is None
+
     def test_selector_for_a_prefix_without_an_owner(self):
         assert list_selector("ufm:cfg:plugins:") == f"{MANAGED_BY_LABEL}=state-mirror"
