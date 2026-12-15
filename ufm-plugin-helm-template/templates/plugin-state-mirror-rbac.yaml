@@ -1,0 +1,70 @@
+{{- /*
+State sharing with the ConfigMap backend: each plugin gets its own
+ServiceAccount, Role and RoleBinding. The Role covers ConfigMaps only (no
+Secrets, no Pods). It cannot be narrowed to the plugin's own objects, because
+the engine creates ConfigMaps whose names are not known at install time;
+separating one owner from another on this backend is not possible (design
+Mode A). The Redis/Valkey backend needs none of this: it is separated by ACL
+users.
+*/ -}}
+{{- if eq .Values.stateMirror.backend "configmap" }}
+{{- $ufmFullname := .Values.ufmFullname }}
+{{- $namespace := include "ufm-plugin.namespace" . }}
+{{- range $name := .Values.plugins.entries | keys | sortAlpha }}
+{{- $plugin := index $.Values.plugins.entries $name }}
+{{- $enabled := true }}{{- if hasKey $plugin "enabled" }}{{ $enabled = $plugin.enabled }}{{- end }}
+{{- if and $enabled $plugin.image $plugin.tag (include "ufm-plugin.usesStateSharing" $plugin) }}
+{{- $k8sName := $name | replace "_" "-" }}
+{{- $saName := include "ufm-plugin.stateMirror.serviceAccountName" (dict "root" $ "k8sName" $k8sName) }}
+{{- $importing := false }}
+{{- range $plugin.subscribers }}{{- $importing = true }}{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $saName }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/component: state-mirror
+    plugin-name: {{ $k8sName }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $saName }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/component: state-mirror
+    plugin-name: {{ $k8sName }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    {{- if $importing }}
+    {{- /* An importing sidecar watches the manifests of the exports it imports. */}}
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+    {{- else }}
+    verbs: ["get", "list", "create", "update", "delete"]
+    {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $saName }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/component: state-mirror
+    plugin-name: {{ $k8sName }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $saName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $saName }}
+    namespace: {{ $namespace }}
+{{- end }}
+{{- end }}
+{{- end }}
