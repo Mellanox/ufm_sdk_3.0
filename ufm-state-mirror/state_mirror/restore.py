@@ -149,6 +149,44 @@ def _manifests(classifier: Classifier, store: Store) -> dict:
     }
 
 
+def _sharing_checks(classifier: Classifier, store: Store) -> bool:
+    """The checks that run before anything is restored, also without the preflight.
+
+    The deployment ID must be the one this install last started with, and the old
+    keys that no export takes over are listed, reported and, when the install
+    asks for it, refuse the start. A refusal leaves the pod in its init phase
+    with the state untouched.
+    """
+    import os
+
+    from state_mirror import identity, inventory
+    from state_mirror.index import default_claimant
+
+    try:
+        if classifier.identity is not None:
+            identity.check(store, default_claimant(classifier), classifier.identity)
+        report = os.environ.get(inventory.REPORT_CONFIGMAP_ENV)
+        configmaps = None
+        if report and inventory.applies(classifier):
+            from kubernetes import client, config
+
+            from state_mirror.k8s_client import K8sConfigMapApi, detect_namespace
+
+            config.load_incluster_config()
+            configmaps = K8sConfigMapApi(client.CoreV1Api(), detect_namespace())
+        inventory.run(
+            classifier,
+            store,
+            report_configmap=report,
+            configmaps=configmaps,
+            fail_on_uncovered=inventory.fail_on_uncovered_from_env(),
+        )
+    except (identity.IdentityMismatch, inventory.UncoveredLegacyKeys) as exc:
+        log.error("restore refused: %s", exc)
+        return False
+    return True
+
+
 def main() -> int:
     import os
 
@@ -163,6 +201,8 @@ def main() -> int:
     try:
         classifier = Classifier.load_file(classifier_path)
         store = build_store(backend_from_env())
+        if not _sharing_checks(classifier, store):
+            return 1
         rc = run(classifier, store, ufm_version)
     except Exception:
         log.exception("restore failed; refusing to start UFM on incomplete state")
