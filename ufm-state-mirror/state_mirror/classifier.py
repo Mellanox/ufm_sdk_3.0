@@ -19,21 +19,58 @@ for directories), and a first-install baseline. The document is validated at loa
 time and fails closed on any structural error so a malformed classifier never
 silently drops state. Unknown keys are ignored, so a consumer may carry extra
 descriptive fields without breaking the load.
+
+Schema version 2 (state sharing between UFM and plugin pods) replaces the single
+``entries`` list with an owner, a list of ``exports`` (files this owner
+publishes) and a list of ``imports`` (exports of other owners copied into local
+read-only views). A version 2 document is validated more strictly: an unknown
+field is an error unless it starts with ``x-``. Every export member is lowered
+to an :class:`Entry` whose backend key carries the deployment and the owner, so
+the handlers run unchanged. A document with ``entries`` loads exactly as before.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 import yaml
 
 from state_mirror.wire import META_SUFFIX
 
 log = logging.getLogger(__name__)
+
+SCHEMA_VERSION_ENTRIES = 1
+SCHEMA_VERSION_SHARING = 2
+
+OWNER_UFM = "ufm"
+OWNER_PLUGIN = "plugin"
+
+# First key segment under an owner prefix that holds StateMirror's own control
+# objects (export manifests, the publisher record). No export may use it.
+RESERVED_EXPORT_NAME = "state-mirror"
+
+# The UFM files tree. A claim on a file is made by its path in this tree (the
+# "shared path"), which is what the legacy PVC mode mounted into every pod.
+SHARED_FILES_ROOT = "/opt/ufm/files"
+# A plugin's own volumes and the directory each one stands for in the UFM tree.
+PLUGIN_LOCAL_ROOTS = (("/config", "conf"), ("/data", "data"))
+
+NOTIFY_METHODS = ("POST",)
+NOTIFY_EVENTS = ("create", "update", "delete")
+NOTIFY_FAILURE_POLICIES = ("report",)
+NOTIFY_HOSTS = ("127.0.0.1", "localhost")
+
+# Deployment ID, plugin name, export name and import name: lowercase letters,
+# digits and '-', 1 to 48 characters, starting and ending with a letter or digit.
+# None of them can contain ':', so they are safe as backend key segments.
+_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$")
+_NAME_RULE = "lowercase letters, digits and '-', 1 to 48 characters"
 
 
 class ClassifierError(ValueError):
@@ -74,6 +111,10 @@ class Entry:
     baseline_path: Optional[str] = None
     snapshot_method: Optional[str] = None
     poll_interval_ms: int = 200
+    # Set only for a version 2 export member: the export it belongs to and its
+    # path relative to the export root ("." for the root itself).
+    export: Optional[str] = None
+    export_path: Optional[str] = None
 
     @property
     def is_directory(self) -> bool:
@@ -136,16 +177,139 @@ class Entry:
             )
 
 
+@dataclass(frozen=True)
+class Owner:
+    """Who publishes the files of a version 2 classifier: UFM or one plugin."""
+
+    type: str
+    name: Optional[str] = None
+
+    @property
+    def label(self) -> str:
+        """``ufm`` or ``plugin:<name>``, as stored in metadata and the index."""
+        return OWNER_UFM if self.type == OWNER_UFM else f"{OWNER_PLUGIN}:{self.name}"
+
+    def key_prefix(self, deployment_id: str) -> str:
+        """Backend key prefix of everything this owner writes (HLD 9.2)."""
+        return f"ufm:{deployment_id}:owner:{self.label}:"
+
+
+@dataclass(frozen=True)
+class Member:
+    """One path of an export. Today's entry fields, relative to the export root."""
+
+    path: str
+    handler: Handler
+    key: str
+    recursive: bool = False
+    rate_limit_ms: int = 100
+    poll_interval_ms: int = 200
+    snapshot_method: Optional[str] = None
+    baseline: Baseline = Baseline.SKIP
+    baseline_path: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class Export:
+    """A named group of paths that this owner publishes."""
+
+    name: str
+    root: str
+    shared_root: str
+    key_prefix: str
+    members: tuple[Member, ...]
+
+    def local_path(self, member: Member) -> str:
+        return os.path.normpath(os.path.join(self.root, member.path))
+
+    def shared_path(self, member: Member) -> str:
+        """The member's path in the UFM files tree, used for the ownership claim."""
+        return os.path.normpath(os.path.join(self.shared_root, member.path))
+
+    def entry(self, member: Member) -> Entry:
+        """Lower a member to the entry the handlers and the watcher work on."""
+        key = self.key_prefix + member.key
+        is_directory = member.handler is Handler.DIRECTORY
+        return Entry(
+            path=self.local_path(member),
+            handler=member.handler,
+            redis_key=None if is_directory else key,
+            redis_key_prefix=key if is_directory else None,
+            rate_limit_ms=member.rate_limit_ms,
+            recursive=member.recursive,
+            baseline=member.baseline,
+            baseline_path=member.baseline_path,
+            snapshot_method=member.snapshot_method,
+            poll_interval_ms=member.poll_interval_ms,
+            export=self.name,
+            export_path=member.path,
+        )
+
+
+@dataclass(frozen=True)
+class Notify:
+    """Optional local HTTP call after an imported file changes (HLD 10.5)."""
+
+    enabled: bool = False
+    method: str = "POST"
+    url: Optional[str] = None
+    events: tuple[str, ...] = NOTIFY_EVENTS
+    notify_on_initial_sync: bool = False
+    debounce_milliseconds: int = 500
+    timeout_seconds: int = 5
+    failure_policy: str = "report"
+
+
+@dataclass(frozen=True)
+class Import:
+    """An export of another owner, copied into a local read-only view."""
+
+    name: str
+    owner: Owner
+    export: str
+    destination: str
+    include: tuple[str, ...] = ()
+    required: bool = False
+    file_mode: Optional[int] = None
+    notify: Notify = field(default_factory=Notify)
+
+
 @dataclass
 class Classifier:
-    """A validated collection of classifier entries."""
+    """A validated classifier: entries, and for version 2 its exports and imports.
+
+    ``entries`` is what the handlers, the watcher and restore work on. For a
+    version 2 document it holds one entry per export member; it is empty for a
+    classifier that only imports.
+    """
 
     entries: list[Entry] = field(default_factory=list)
+    schema_version: int = SCHEMA_VERSION_ENTRIES
+    deployment_id: Optional[str] = None
+    owner: Optional[Owner] = None
+    view_roots: tuple[str, ...] = ()
+    exports: tuple[Export, ...] = ()
+    imports: tuple[Import, ...] = ()
+
+    @property
+    def owner_prefix(self) -> Optional[str]:
+        """Backend key prefix of this owner; ``None`` for an ``entries`` classifier."""
+        if self.owner is None or self.deployment_id is None:
+            return None
+        return self.owner.key_prefix(self.deployment_id)
 
     @staticmethod
     def from_dict(doc: dict[str, Any]) -> "Classifier":
         if not isinstance(doc, dict):
             raise ClassifierError("classifier document must be a mapping")
+        version = doc.get("schemaVersion")
+        if _is_version(version, SCHEMA_VERSION_SHARING) or "exports" in doc or "imports" in doc:
+            return _SharingParser(doc).parse()
+        if version is not None and not _is_version(version, SCHEMA_VERSION_ENTRIES):
+            raise ClassifierError(
+                f"unsupported schemaVersion {version!r} "
+                f"(supported: {SCHEMA_VERSION_ENTRIES}, {SCHEMA_VERSION_SHARING})"
+            )
         entries = doc.get("entries")
         if not entries or not isinstance(entries, list):
             raise ClassifierError("classifier must define a non-empty 'entries' list")
@@ -166,11 +330,28 @@ class Classifier:
             log.error("classifier %s is not valid YAML: %s", yaml_path, exc)
             raise ClassifierError(f"classifier {yaml_path} is not valid YAML: {exc}") from exc
         classifier = Classifier.from_dict(doc)
-        log.info("loaded classifier %s with %d entries", yaml_path, len(classifier))
+        if classifier.schema_version == SCHEMA_VERSION_SHARING:
+            log.info(
+                "loaded classifier %s for owner %s in deployment %s: "
+                "%d export(s) with %d entries, %d import(s)",
+                yaml_path,
+                classifier.owner.label,
+                classifier.deployment_id,
+                len(classifier.exports),
+                len(classifier),
+                len(classifier.imports),
+            )
+        else:
+            log.info("loaded classifier %s with %d entries", yaml_path, len(classifier))
         return classifier
 
     def _check_uniqueness(self) -> None:
-        """Reject overlapping filesystem ownership and backend keyspaces.
+        errors = self._uniqueness_errors()
+        if errors:
+            raise ClassifierError("invalid classifier: " + "; ".join(errors))
+
+    def _uniqueness_errors(self) -> list[str]:
+        """Report overlapping filesystem ownership and backend keyspaces.
 
         Reports *every* problem in one error rather than failing on the first,
         so a misconfigured classifier surfaces all its issues at once -- but
@@ -211,8 +392,7 @@ class Classifier:
                         f"generated for {other_key!r}"
                     )
             seen.append((key, e.is_directory))
-        if errors:
-            raise ClassifierError("invalid classifier: " + "; ".join(errors))
+        return errors
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -302,3 +482,565 @@ def _filesystem_path_overlap(a: Entry, b: Entry) -> bool:
         return not other.is_directory and os.path.dirname(candidate) == directory
 
     return owns(a, a_path, b, b_path) or owns(b, b_path, a, a_path)
+
+
+# --- schema version 2: owner, exports and imports ----------------------------
+
+_TOP_FIELDS = ("schemaVersion", "deploymentId", "owner", "viewRoots", "exports", "imports")
+_OWNER_FIELDS = ("type", "name")
+_MEMBER_FIELDS = (
+    "path",
+    "handler",
+    "recursive",
+    "key",
+    "rateLimitMs",
+    "pollIntervalMs",
+    "snapshotMethod",
+    "baseline",
+    "baselinePath",
+)
+_EXPORT_FIELDS = ("name", "root", "sharedRoot", "members")
+# The short form of HLD 10.1: one member written on the export itself.
+_EXPORT_SHORT_FIELDS = ("name", "source", "sharedRoot") + tuple(
+    f for f in _MEMBER_FIELDS if f != "path"
+)
+_IMPORT_FIELDS = (
+    "name",
+    "owner",
+    "export",
+    "destination",
+    "include",
+    "required",
+    "fileMode",
+    "notify",
+)
+_NOTIFY_FIELDS = (
+    "enabled",
+    "method",
+    "url",
+    "events",
+    "notifyOnInitialSync",
+    "debounceMilliseconds",
+    "timeoutSeconds",
+    "failurePolicy",
+)
+
+
+def _is_version(value: Any, expected: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+
+
+def _inside(directory: str, candidate: str) -> bool:
+    """Whether ``candidate`` is ``directory`` or lies below it (both normalized)."""
+    if directory == candidate:
+        return True
+    return candidate.startswith(directory.rstrip(os.sep) + os.sep)
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    return _inside(a, b) or _inside(b, a)
+
+
+class _SharingParser:
+    """Parse and validate a version 2 document, collecting every problem.
+
+    Nothing is raised until the whole document has been read, so one load
+    reports all mistakes together, as the ``entries`` loader does for overlaps.
+    """
+
+    def __init__(self, doc: dict[str, Any]):
+        self._doc = doc
+        self._errors: list[str] = []
+
+    def parse(self) -> Classifier:
+        doc = self._doc
+        self._unknown_fields(doc, _TOP_FIELDS + ("entries",), "classifier")
+        if not _is_version(doc.get("schemaVersion"), SCHEMA_VERSION_SHARING):
+            self._errors.append(
+                f"'exports' and 'imports' require schemaVersion: {SCHEMA_VERSION_SHARING} "
+                f"(got {doc.get('schemaVersion')!r})"
+            )
+        if "entries" in doc:
+            self._errors.append(
+                "'entries' cannot be combined with schema version 2 "
+                "('exports' and 'imports'); use one or the other"
+            )
+
+        deployment_id = self._name(doc.get("deploymentId"), "deploymentId", "classifier")
+        owner = self._owner(doc.get("owner"), "owner")
+        view_roots = self._view_roots(doc.get("viewRoots"))
+        exports = self._exports(doc.get("exports"), deployment_id, owner)
+        imports = self._imports(doc.get("imports"), owner, view_roots)
+        if not exports and not imports and self._is_list_or_absent("exports", "imports"):
+            self._errors.append("classifier must define at least one export or one import")
+
+        classifier = Classifier(
+            entries=[export.entry(member) for export in exports for member in export.members],
+            schema_version=SCHEMA_VERSION_SHARING,
+            deployment_id=deployment_id,
+            owner=owner,
+            view_roots=tuple(view_roots),
+            exports=tuple(exports),
+            imports=tuple(imports),
+        )
+        for entry in classifier.entries:
+            self._collect(entry.validate)
+        self._errors.extend(classifier._uniqueness_errors())
+        self._check_export_import_overlap(exports, imports)
+        if self._errors:
+            raise ClassifierError("invalid classifier: " + "; ".join(self._errors))
+        return classifier
+
+    # --- owner -----------------------------------------------------------
+
+    def _owner(self, raw: Any, ctx: str) -> Optional[Owner]:
+        if not self._mapping(raw, _OWNER_FIELDS, ctx):
+            return None
+        owner_type = raw.get("type")
+        if owner_type not in (OWNER_UFM, OWNER_PLUGIN):
+            self._errors.append(
+                f"{ctx}: 'type' must be '{OWNER_UFM}' or '{OWNER_PLUGIN}', got {owner_type!r}"
+            )
+            return None
+        if owner_type == OWNER_UFM:
+            if raw.get("name") is not None:
+                self._errors.append(f"{ctx}: 'name' is not allowed when type is '{OWNER_UFM}'")
+                return None
+            return Owner(OWNER_UFM)
+        name = self._name(raw.get("name"), "name", ctx)
+        return Owner(OWNER_PLUGIN, name) if name else None
+
+    # --- exports ---------------------------------------------------------
+
+    def _exports(
+        self, raw: Any, deployment_id: Optional[str], owner: Optional[Owner]
+    ) -> list[Export]:
+        exports: list[Export] = []
+        names: set[str] = set()
+        for index, item in enumerate(self._list(raw, "exports")):
+            ctx = f"exports[{index}]"
+            if not isinstance(item, dict):
+                self._errors.append(f"{ctx}: must be a mapping, got {type(item).__name__}")
+                continue
+            name = self._name(item.get("name"), "name", ctx)
+            if name:
+                ctx = f"export {name!r}"
+                if name == RESERVED_EXPORT_NAME:
+                    self._errors.append(f"{ctx}: the name '{RESERVED_EXPORT_NAME}' is reserved")
+                if name in names:
+                    self._errors.append(f"{ctx}: duplicate export name")
+                names.add(name)
+            export = self._export(item, name, ctx, deployment_id, owner)
+            if export is not None:
+                exports.append(export)
+        return exports
+
+    def _export(
+        self,
+        raw: dict[str, Any],
+        name: Optional[str],
+        ctx: str,
+        deployment_id: Optional[str],
+        owner: Optional[Owner],
+    ) -> Optional[Export]:
+        if "source" in raw:
+            if "root" in raw or "members" in raw:
+                self._errors.append(
+                    f"{ctx}: 'source' (short form) cannot be combined with 'root' or 'members'"
+                )
+                return None
+            self._unknown_fields(raw, _EXPORT_SHORT_FIELDS, ctx)
+            root, member_docs = self._expand_short_form(raw, ctx)
+        else:
+            self._unknown_fields(raw, _EXPORT_FIELDS, ctx)
+            root = self._abs_path(raw.get("root"), "root", ctx)
+            member_docs = self._list(raw.get("members"), f"{ctx}: members", required=True)
+        shared_root = self._shared_root(raw.get("sharedRoot"), root, owner, ctx)
+
+        members = []
+        for index, item in enumerate(member_docs):
+            member = self._member(item, f"{ctx}: members[{index}]", root)
+            if member is not None:
+                members.append(member)
+        if not (name and root and shared_root and deployment_id and owner and members):
+            return None
+        return Export(
+            name=name,
+            root=root,
+            shared_root=shared_root,
+            key_prefix=f"{owner.key_prefix(deployment_id)}{name}:",
+            members=tuple(members),
+        )
+
+    def _expand_short_form(self, raw: dict[str, Any], ctx: str) -> tuple[Optional[str], list]:
+        """``source`` + ``handler`` on the export itself mean one member.
+
+        For a directory the export root is ``source``; for a file it is the
+        file's parent directory.
+        """
+        source = self._abs_path(raw.get("source"), "source", ctx)
+        if source is None:
+            return None, []
+        member = {f: raw[f] for f in _MEMBER_FIELDS if f in raw}
+        if raw.get("handler") == Handler.DIRECTORY.value:
+            member["path"] = "."
+            return source, [member]
+        member["path"] = os.path.basename(source)
+        return os.path.dirname(source), [member]
+
+    def _shared_root(
+        self, raw: Any, root: Optional[str], owner: Optional[Owner], ctx: str
+    ) -> Optional[str]:
+        if raw is not None:
+            shared = self._abs_path(raw, "sharedRoot", ctx)
+            if shared is not None and not _inside(SHARED_FILES_ROOT, shared):
+                self._errors.append(
+                    f"{ctx}: 'sharedRoot' {shared!r} is outside {SHARED_FILES_ROOT}"
+                )
+                return None
+            return shared
+        if root is None or owner is None:
+            return None
+        if _inside(SHARED_FILES_ROOT, root):
+            return root
+        if owner.type == OWNER_PLUGIN:
+            for local_root, kind in PLUGIN_LOCAL_ROOTS:
+                if _inside(local_root, root):
+                    rest = os.path.relpath(root, local_root)
+                    return os.path.normpath(
+                        os.path.join(SHARED_FILES_ROOT, kind, "plugins", owner.name, rest)
+                    )
+        allowed = [SHARED_FILES_ROOT]
+        if owner.type == OWNER_PLUGIN:
+            allowed += [local_root for local_root, _kind in PLUGIN_LOCAL_ROOTS]
+        self._errors.append(
+            f"{ctx}: 'root' {root!r} is outside {', '.join(allowed)}; "
+            f"set 'sharedRoot' to the path under {SHARED_FILES_ROOT} that it stands for"
+        )
+        return None
+
+    def _member(self, raw: Any, ctx: str, root: Optional[str]) -> Optional[Member]:
+        if not self._mapping(raw, _MEMBER_FIELDS, ctx):
+            return None
+        before = len(self._errors)
+        path = self._member_path(raw.get("path"), ctx)
+        if path is not None:
+            ctx = f"{ctx} ({path})"
+        handler = self._collect(lambda: _coerce_enum(Handler, raw.get("handler"), "handler", ctx))
+        baseline = self._collect(
+            lambda: _coerce_enum(
+                Baseline, raw.get("baseline", Baseline.SKIP.value), "baseline", ctx
+            )
+        )
+        rate_limit_ms = self._collect(
+            lambda: _coerce_positive_int(raw.get("rateLimitMs", 100), "rateLimitMs", ctx)
+        )
+        poll_interval_ms = self._collect(
+            lambda: _coerce_positive_int(raw.get("pollIntervalMs", 200), "pollIntervalMs", ctx)
+        )
+        recursive = self._collect(
+            lambda: _coerce_bool(raw.get("recursive", False), "recursive", ctx)
+        )
+        snapshot_method = self._optional_str(raw.get("snapshotMethod"), "snapshotMethod", ctx)
+        baseline_path = self._optional_str(raw.get("baselinePath"), "baselinePath", ctx)
+        if baseline is Baseline.IMAGE and not baseline_path:
+            self._errors.append(f"{ctx}: baseline 'image' requires 'baselinePath'")
+        if baseline_path and baseline is not None and baseline is not Baseline.IMAGE:
+            self._errors.append(f"{ctx}: 'baselinePath' is only valid with baseline 'image'")
+        key = self._member_key(raw.get("key"), path, handler, ctx)
+        if handler is not None and handler is not Handler.DIRECTORY and path == ".":
+            self._errors.append(
+                f"{ctx}: path '.' is the export root and needs the directory handler"
+            )
+        if len(self._errors) > before or root is None:
+            return None
+        return Member(
+            path=path,
+            handler=handler,
+            key=key,
+            recursive=recursive,
+            rate_limit_ms=rate_limit_ms,
+            poll_interval_ms=poll_interval_ms,
+            snapshot_method=snapshot_method,
+            baseline=baseline,
+            baseline_path=baseline_path,
+        )
+
+    def _member_path(self, raw: Any, ctx: str) -> Optional[str]:
+        if not raw or not isinstance(raw, str):
+            self._errors.append(f"{ctx}: missing a non-empty string 'path'")
+            return None
+        if os.path.isabs(raw):
+            self._errors.append(f"{ctx}: 'path' {raw!r} must be relative to the export root")
+            return None
+        path = os.path.normpath(raw)
+        if path == os.pardir or path.startswith(os.pardir + os.sep):
+            self._errors.append(f"{ctx}: 'path' {raw!r} leaves the export root")
+            return None
+        return path
+
+    def _member_key(
+        self, raw: Any, path: Optional[str], handler: Optional[Handler], ctx: str
+    ) -> Optional[str]:
+        """Key under the export prefix; defaults to the member's path.
+
+        A directory's key is the prefix of its children's keys, so by default a
+        child's key is its path relative to the export root, which is also how
+        the export manifest names it.
+        """
+        is_directory = handler is Handler.DIRECTORY
+        if raw is None:
+            if path is None:
+                return None
+            if not is_directory:
+                return path
+            return "" if path == "." else path + "/"
+        if not isinstance(raw, str) or (not raw and not is_directory):
+            self._errors.append(f"{ctx}: 'key' must be a non-empty string")
+            return None
+        return raw
+
+    # --- imports ---------------------------------------------------------
+
+    def _view_roots(self, raw: Any) -> list[str]:
+        roots = []
+        for index, item in enumerate(self._list(raw, "viewRoots")):
+            root = self._abs_path(item, f"viewRoots[{index}]", "classifier")
+            if root is not None:
+                roots.append(root)
+        return roots
+
+    def _imports(self, raw: Any, owner: Optional[Owner], view_roots: list[str]) -> list[Import]:
+        imports: list[Import] = []
+        names: set[str] = set()
+        for index, item in enumerate(self._list(raw, "imports")):
+            ctx = f"imports[{index}]"
+            if not isinstance(item, dict):
+                self._errors.append(f"{ctx}: must be a mapping, got {type(item).__name__}")
+                continue
+            name = self._name(item.get("name"), "name", ctx)
+            if name:
+                ctx = f"import {name!r}"
+                if name in names:
+                    self._errors.append(f"{ctx}: duplicate import name")
+                names.add(name)
+            imported = self._import(item, name, ctx, owner, view_roots)
+            if imported is None:
+                continue
+            for other in imports:
+                if _paths_overlap(imported.destination, other.destination):
+                    self._errors.append(
+                        f"{ctx}: destination {imported.destination!r} overlaps the destination "
+                        f"{other.destination!r} of import {other.name!r}"
+                    )
+            imports.append(imported)
+        return imports
+
+    def _import(
+        self,
+        raw: dict[str, Any],
+        name: Optional[str],
+        ctx: str,
+        owner: Optional[Owner],
+        view_roots: list[str],
+    ) -> Optional[Import]:
+        before = len(self._errors)
+        self._unknown_fields(raw, _IMPORT_FIELDS, ctx)
+        source_owner = self._owner(raw.get("owner"), f"{ctx}: owner")
+        if source_owner is not None and owner is not None and source_owner == owner:
+            self._errors.append(
+                f"{ctx}: an import cannot refer to the classifier's own owner ({owner.label})"
+            )
+        export = self._name(raw.get("export"), "export", ctx)
+        destination = self._abs_path(raw.get("destination"), "destination", ctx)
+        if destination is not None and not any(_inside(r, destination) for r in view_roots):
+            self._errors.append(
+                f"{ctx}: destination {destination!r} is not inside any of 'viewRoots' "
+                f"({', '.join(view_roots) or 'none given'})"
+            )
+        include = self._include(raw.get("include"), ctx)
+        required = self._collect(lambda: _coerce_bool(raw.get("required", False), "required", ctx))
+        file_mode = self._file_mode(raw.get("fileMode"), ctx)
+        notify = self._notify(raw.get("notify"), f"{ctx}: notify")
+        if len(self._errors) > before or name is None:
+            return None
+        return Import(
+            name=name,
+            owner=source_owner,
+            export=export,
+            destination=destination,
+            include=tuple(include),
+            required=required,
+            file_mode=file_mode,
+            notify=notify,
+        )
+
+    def _include(self, raw: Any, ctx: str) -> list[str]:
+        patterns = []
+        for item in self._list(raw, f"{ctx}: include"):
+            if not item or not isinstance(item, str):
+                self._errors.append(f"{ctx}: an 'include' pattern must be a non-empty string")
+            elif os.path.isabs(item) or os.pardir in item.split(os.sep):
+                self._errors.append(
+                    f"{ctx}: 'include' pattern {item!r} must be relative to the export root "
+                    f"and must not contain '..'"
+                )
+            else:
+                patterns.append(item)
+        return patterns
+
+    def _file_mode(self, raw: Any, ctx: str) -> Optional[int]:
+        if raw is None:
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, int) or not 0 <= raw <= 0o7777:
+            self._errors.append(
+                f"{ctx}: 'fileMode' must be an integer between 0 and 0o7777, got {raw!r}"
+            )
+            return None
+        return raw
+
+    def _notify(self, raw: Any, ctx: str) -> Notify:
+        if raw is None:
+            return Notify()
+        if not self._mapping(raw, _NOTIFY_FIELDS, ctx):
+            return Notify()
+        enabled = self._collect(lambda: _coerce_bool(raw.get("enabled", False), "enabled", ctx))
+        method = raw.get("method", "POST")
+        if method not in NOTIFY_METHODS:
+            self._errors.append(
+                f"{ctx}: 'method' {method!r} is not allowed (allowed: {', '.join(NOTIFY_METHODS)})"
+            )
+        url = raw.get("url")
+        if url is None:
+            if enabled:
+                self._errors.append(f"{ctx}: 'url' is required when the hook is enabled")
+        elif not _is_loopback_url(url):
+            self._errors.append(
+                f"{ctx}: 'url' {url!r} must be http://127.0.0.1:<port> or http://localhost:<port>"
+            )
+        events = self._list(raw.get("events", list(NOTIFY_EVENTS)), f"{ctx}: events")
+        for event in events:
+            if event not in NOTIFY_EVENTS:
+                self._errors.append(
+                    f"{ctx}: event {event!r} is not allowed (allowed: {', '.join(NOTIFY_EVENTS)})"
+                )
+        policy = raw.get("failurePolicy", "report")
+        if policy not in NOTIFY_FAILURE_POLICIES:
+            self._errors.append(
+                f"{ctx}: 'failurePolicy' {policy!r} is not allowed "
+                f"(allowed: {', '.join(NOTIFY_FAILURE_POLICIES)})"
+            )
+        return Notify(
+            enabled=bool(enabled),
+            method=method,
+            url=url,
+            events=tuple(e for e in events if isinstance(e, str)),
+            notify_on_initial_sync=bool(
+                self._collect(
+                    lambda: _coerce_bool(
+                        raw.get("notifyOnInitialSync", False), "notifyOnInitialSync", ctx
+                    )
+                )
+            ),
+            debounce_milliseconds=self._collect(
+                lambda: _coerce_positive_int(
+                    raw.get("debounceMilliseconds", 500), "debounceMilliseconds", ctx
+                )
+            ),
+            timeout_seconds=self._collect(
+                lambda: _coerce_positive_int(raw.get("timeoutSeconds", 5), "timeoutSeconds", ctx)
+            ),
+            failure_policy=policy,
+        )
+
+    def _check_export_import_overlap(self, exports: list[Export], imports: list[Import]) -> None:
+        """One local path cannot be both published and an imported view."""
+        for imported in imports:
+            for export in exports:
+                for member in export.members:
+                    local = export.local_path(member)
+                    if _paths_overlap(local, imported.destination):
+                        self._errors.append(
+                            f"import {imported.name!r}: destination {imported.destination!r} "
+                            f"overlaps {local!r}, which export {export.name!r} publishes"
+                        )
+
+    # --- small helpers ---------------------------------------------------
+
+    def _collect(self, call: Callable[[], Any]) -> Any:
+        """Run a check that raises ClassifierError and keep its message."""
+        try:
+            return call()
+        except ClassifierError as exc:
+            self._errors.append(str(exc))
+            return None
+
+    def _unknown_fields(self, raw: dict[str, Any], allowed: tuple[str, ...], ctx: str) -> None:
+        for name in raw:
+            if name in allowed or (isinstance(name, str) and name.startswith("x-")):
+                continue
+            self._errors.append(
+                f"{ctx}: unknown field {name!r} (a field for notes must start with 'x-')"
+            )
+
+    def _mapping(self, raw: Any, allowed: tuple[str, ...], ctx: str) -> bool:
+        if not isinstance(raw, dict):
+            self._errors.append(f"{ctx}: must be a mapping, got {type(raw).__name__}")
+            return False
+        self._unknown_fields(raw, allowed, ctx)
+        return True
+
+    def _list(self, raw: Any, ctx: str, required: bool = False) -> list:
+        if raw is None and not required:
+            return []
+        if not isinstance(raw, list) or (required and not raw):
+            kind = "a non-empty list" if required else "a list"
+            self._errors.append(f"{ctx}: must be {kind}")
+            return []
+        return raw
+
+    def _is_list_or_absent(self, *fields: str) -> bool:
+        """False when a field has the wrong type, which was already reported."""
+        return all(self._doc.get(f) is None or isinstance(self._doc.get(f), list) for f in fields)
+
+    def _name(self, raw: Any, field_name: str, ctx: str) -> Optional[str]:
+        if not isinstance(raw, str) or not _NAME_RE.match(raw):
+            self._errors.append(
+                f"{ctx}: '{field_name}' must be {_NAME_RULE}, "
+                f"starting and ending with a letter or digit; got {raw!r}"
+            )
+            return None
+        return raw
+
+    def _abs_path(self, raw: Any, field_name: str, ctx: str) -> Optional[str]:
+        if not raw or not isinstance(raw, str):
+            self._errors.append(f"{ctx}: missing a non-empty string '{field_name}'")
+            return None
+        if not os.path.isabs(raw):
+            self._errors.append(f"{ctx}: '{field_name}' {raw!r} must be an absolute path")
+            return None
+        return os.path.normpath(raw)
+
+    def _optional_str(self, raw: Any, field_name: str, ctx: str) -> Optional[str]:
+        if raw is not None and (not raw or not isinstance(raw, str)):
+            self._errors.append(f"{ctx}: '{field_name}' must be a non-empty string")
+            return None
+        return raw
+
+
+def _is_loopback_url(url: Any) -> bool:
+    """Loopback HTTP with an explicit port, the only hook target allowed (HLD 10.5)."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "http"
+        and parts.hostname in NOTIFY_HOSTS
+        and port is not None
+        and not parts.username
+        and not parts.password
+    )

@@ -1,0 +1,21 @@
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# Schema version 2 classifier for the UFM pod: UFM owns these files and
+# publishes them in named exports. Backend keys are built by the engine as
+#   ufm:<deploymentId>:owner:ufm:<export>:<key>
+# so two deployments, or UFM and a plugin, can share one backend.
+schemaVersion: 2
+deploymentId: cw-fabric-a-ufm-1
+owner:
+  type: ufm
+exports:
+  - name: opensm
+    root: /opt/ufm/files/conf/opensm
+    members:
+      - {path: opensm.conf, handler: blob}
+      - {path: partitions.conf, handler: blob}
+      - {path: guid2lid, handler: atomic_blob}
+  - name: sqlite
+    root: /opt/ufm/files/sqlite
+    members:
+      - {path: gv.db, handler: sqlite, snapshotMethod: online_backup, pollIntervalMs: 2000}
