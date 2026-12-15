@@ -308,10 +308,29 @@ class BaseHandler:
 
     def _push_if_changed(self, key: str, body: bytes, file: Optional[PublishedFile] = None) -> bool:
         meta = self.store.get_meta(key)
-        if meta is not None and meta.content_hash == wire.content_hash(body):
+        if (
+            meta is not None
+            and meta.content_hash == wire.content_hash(body)
+            and (file is None or self._describes(meta, file))
+        ):
             return False
         self._push(key, body, file)
         return True
+
+    def _describes(self, meta: wire.Meta, file: PublishedFile) -> bool:
+        """Whether stored metadata names ``file`` as the publisher will list it.
+
+        The manifest gets the file's current path and mode. A body whose bytes
+        are unchanged but whose metadata still has the old ones (after a chmod,
+        or after a member was renamed and kept its key) is written again, so
+        the two never disagree.
+        """
+        return (meta.identity, meta.export, meta.path, meta.mode) == (
+            self.identity,
+            file.export,
+            file.path,
+            file.mode,
+        )
 
     def _push(self, key: str, body: bytes, file: Optional[PublishedFile] = None) -> None:
         if file is None:

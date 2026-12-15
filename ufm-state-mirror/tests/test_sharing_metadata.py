@@ -207,6 +207,33 @@ class TestWrittenObjects:
         assert fake_redis.store == before
         assert len(publication.files) == 2
 
+    def test_mode_change_alone_rewrites_the_metadata(self, fake_redis, tmp_path):
+        (tmp_path / "a.conf").write_bytes(b"alpha")
+        os.chmod(tmp_path / "a.conf", 0o644)
+        classifier = _classifier(tmp_path, [{"path": "a.conf", "handler": "blob"}])
+        publication = FakePublication()
+        (handler,) = _handlers(classifier, fake_redis, publication)
+        handler.mirror()
+
+        os.chmod(tmp_path / "a.conf", 0o600)
+        assert handler.mirror().writes == 1
+
+        assert publication.files[-1].mode == 0o600
+        assert _meta(fake_redis, PREFIX + "conf:a.conf")["mode"] == 0o600
+
+    def test_member_renamed_under_the_same_key_rewrites_the_metadata(self, fake_redis, tmp_path):
+        (tmp_path / "a.conf").write_bytes(b"alpha")
+        key = PREFIX + "conf:kept"
+        old = _classifier(tmp_path, [{"path": "a.conf", "handler": "blob", "key": "kept"}])
+        _handlers(old, fake_redis, FakePublication())[0].mirror()
+        assert _meta(fake_redis, key)["path"] == "a.conf"
+
+        os.rename(tmp_path / "a.conf", tmp_path / "b.conf")
+        new = _classifier(tmp_path, [{"path": "b.conf", "handler": "blob", "key": "kept"}])
+        assert _handlers(new, fake_redis, FakePublication())[0].mirror().writes == 1
+
+        assert _meta(fake_redis, key)["path"] == "b.conf"
+
     def test_entries_classifier_writes_no_owner_fields(self, fake_redis, tmp_path):
         target = tmp_path / "a.json"
         target.write_bytes(b"{}")
