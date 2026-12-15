@@ -221,9 +221,7 @@ class TestWrittenObjects:
         assert publication.files[-1].mode == 0o600
         assert _meta(fake_redis, PREFIX + "conf:a.conf")["mode"] == 0o600
 
-    def test_symlinked_member_is_published_with_the_mode_of_its_target(
-        self, fake_redis, tmp_path
-    ):
+    def test_symlinked_member_is_published_with_the_mode_of_its_target(self, fake_redis, tmp_path):
         (tmp_path / "real.conf").write_bytes(b"alpha")
         os.chmod(tmp_path / "real.conf", 0o600)
         (tmp_path / "a.conf").symlink_to(tmp_path / "real.conf")
