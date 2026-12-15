@@ -83,6 +83,10 @@ redis:
     masterName: ""
     host: ""
     port: 6379
+    # Redis 6+ ACL user (empty: the default user). A plugin can use its own
+    # account: plugins.entries.<name>.stateMirror.redis.{username,existingSecret}.
+    username: ""
+    sentinelUsername: ""
     existingSecret: ""
     existingSecretPasswordKey: "redis-password"
     existingSentinelSecret: ""

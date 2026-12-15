@@ -63,6 +63,14 @@ spec:
         {{- end }}
       {{- end }}
     spec:
+      {{- if $sharing }}
+      {{- if eq $sm.backend "configmap" }}
+      serviceAccountName: {{ include "ufm-plugin.stateMirror.serviceAccountName" (dict "root" $ "k8sName" $k8sName) }}
+      {{- end }}
+      # No token in the plugin container or in its init. The two state-mirror
+      # containers get one through the projected volume below (ConfigMap backend).
+      automountServiceAccountToken: false
+      {{- end }}
       {{- with $plugin.dra }}
       {{- if and .resourceClaimTemplateName .resourceClaimName }}
       {{- fail (printf "plugin %s: set only one of dra.resourceClaimTemplateName or dra.resourceClaimName" $name) }}
@@ -340,6 +348,24 @@ spec:
         - name: state-mirror-views
           emptyDir:
             sizeLimit: {{ $sm.viewSizeLimit | quote }}
+        {{- if eq $sm.backend "configmap" }}
+        - name: state-mirror-sa-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3607
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        {{- end }}
         {{- if and (eq $sm.backend "redis") $.Values.redis.tls.enabled }}
         - name: redis-tls
           secret:

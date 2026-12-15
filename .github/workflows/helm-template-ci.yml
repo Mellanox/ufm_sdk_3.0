@@ -271,6 +271,40 @@ jobs:
             echo "  PASS: state sharing is refused in PVC mode"; PASS=$((PASS + 1))
           fi
 
+          # --- State sharing: access to the cluster and to Redis ---
+          echo "--- ci-values-state-sharing.yaml: RBAC and Redis assertions ---"
+          OUT=$(render ci-values-state-sharing.yaml)
+          assert_count    "one ServiceAccount per sharing plugin" "$OUT" "^kind: ServiceAccount" 2
+          assert_count    "one RoleBinding per sharing plugin"    "$OUT" "kind: RoleBinding" 2
+          assert_count    "one Role per sharing plugin (ConfigMaps)" "$OUT" '"configmaps"' 2
+          assert_not_contains "no Role on Secrets or Pods" "$OUT" '"secrets"'
+          assert_count    "the pod has no automatic token"        "$OUT" "automountServiceAccountToken: false" 2
+          assert_count    "token mounted in 2 containers per sharing plugin" "$OUT" "mountPath: /var/run/secrets/kubernetes.io/serviceaccount" 4
+          assert_contains "own ServiceAccount"            "$OUT" "serviceAccountName: ufm-ufm-enterprise-plugin-plugin-both-state-mirror"
+          # The plugin container itself gets no token.
+          APP_BLOCK="$(echo "$OUT" | awk 'BEGIN{RS="---\n"} /kind: Deployment/ && /name: ufm-ufm-enterprise-plugin-plugin-both\n/' | awk '/^      containers:/{f=1} /^      volumes:/{f=0} f')"
+          assert_not_contains "plugin container has no token" "$APP_BLOCK" "state-mirror-sa-token"
+          # Only a plugin that imports may watch.
+          SUBS_ROLE="$(echo "$OUT" | awk 'BEGIN{RS="---\n"} /kind: Role\n/ && /name: ufm-ufm-enterprise-plugin-plugin-subs-state-mirror\n/')"
+          BOTH_ROLE="$(echo "$OUT" | awk 'BEGIN{RS="---\n"} /kind: Role\n/ && /name: ufm-ufm-enterprise-plugin-plugin-both-state-mirror\n/')"
+          assert_contains "an importing plugin may watch"  "$SUBS_ROLE" '"watch"'
+          assert_contains "its Role is for the right plugin" "$BOTH_ROLE" "plugin-name: plugin-both"
+
+          echo "--- ci-values-state-sharing.yaml + Redis: no cluster access ---"
+          OUT=$(helm template test "${CHART}" -f "${CHART}/ci-values-state-sharing.yaml" -n "${NS}" \
+            --set stateMirror.backend=redis --set redis.external.host=redis.example \
+            --set redis.external.username=chart-user --set redis.external.existingSecret=chart-secret \
+            --set plugins.entries.plugin_both.stateMirror.redis.username=own-user \
+            --set plugins.entries.plugin_both.stateMirror.redis.existingSecret=own-secret)
+          assert_not_contains "no ServiceAccount with Redis" "$OUT" "kind: ServiceAccount"
+          assert_not_contains "no Role with Redis"           "$OUT" "kind: Role"
+          assert_not_contains "no token mount with Redis"    "$OUT" "mountPath: /var/run/secrets"
+          assert_count    "the pod still has no automatic token" "$OUT" "automountServiceAccountToken: false" 2
+          assert_count    "own Redis user (2 containers)"    "$OUT" 'value: "own-user"' 2
+          assert_count    "chart-wide Redis user for the other plugin" "$OUT" 'value: "chart-user"' 2
+          assert_contains "own secret"                       "$OUT" "name: own-secret"
+          assert_contains "chart-wide secret"                "$OUT" "name: chart-secret"
+
           # Plugins that do not use state sharing render nothing of it.
           for f in ci-values.yaml ci-values-comprehensive.yaml ci-values-pvc.yaml ci-values-service.yaml; do
             OUT=$(render "$f")
