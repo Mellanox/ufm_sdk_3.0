@@ -510,6 +510,19 @@ keeps its last good copy. This is what happens when the owner's state in the
 backend was lost and the owner started again from a low number; the view
 follows the owner again after its volume is replaced (a new pod).
 
+### Files of an export
+
+- A member is read and written inside its export root only. Its path is
+  resolved each time the file is opened; when a symlink at the path or at one
+  of its parents leads out of the root, the mirror pass of that member fails
+  and restore fails closed. A symlink that stays inside the root is followed.
+  A directory member never follows a symlink below its own directory.
+- A file whose name ends with `:meta` is not mirrored, and an error is logged:
+  its key would be the metadata key of the file without that suffix. A file
+  named `meta` is mirrored as any other.
+- An import cannot name the export `state-mirror`: the name is reserved, so no
+  owner can publish it.
+
 ## Migration from an `entries` classifier
 
 An install that ran with an `entries` classifier has its state under the keys

@@ -184,12 +184,38 @@ class BaseHandler:
         # was not removed yet, and must not come back.
         self.listed: Optional[set[str]] = None
 
+    def check_inside_export_root(self) -> None:
+        """Refuse an export member whose path leads out of its export root.
+
+        The classifier checks the path as it is written. A symlink at the path
+        or at one of its parents, made after the classifier was loaded, would
+        make a mirror pass publish a file from outside the export and make a
+        restore write outside it. The path is resolved here, each time the
+        file is about to be opened. A symlink that stays inside the root is
+        allowed. The members of an ``entries`` classifier have no root and are
+        not checked.
+        """
+        entry = self.entry
+        if entry.export is None or entry.export_path in (None, os.curdir):
+            return
+        suffix = os.sep + entry.export_path
+        if not entry.path.endswith(suffix):
+            return
+        root = os.path.realpath(entry.path[: -len(suffix)])
+        resolved = os.path.realpath(entry.path)
+        if os.path.commonpath([root, resolved]) != root:
+            raise OSError(
+                f"{entry.path} resolves to {resolved}, outside the root {root} "
+                f"of export {entry.export}"
+            )
+
     def restore(self) -> bool:
         """Materialize this entry's file(s) from the store.
 
         Returns True if a stored object was restored, False if the store has no
         object yet (first install -> caller should bootstrap).
         """
+        self.check_inside_export_root()
         if not self.is_listed():
             log.info("restore: %s is not in its export manifest, skipping", self.entry.path)
             return False
@@ -207,6 +233,7 @@ class BaseHandler:
 
     def bootstrap(self) -> None:
         """First-install: seed the file from its baseline and push to Redis."""
+        self.check_inside_export_root()
         if self.entry.baseline is Baseline.SKIP:
             log.debug("bootstrap: %s baseline=skip, nothing to seed", self.entry.path)
             return
@@ -240,6 +267,7 @@ class BaseHandler:
         unchanged file is a cheap backend read; a missing local file is a true
         local no-op and does not imply anything about backend reachability.
         """
+        self.check_inside_export_root()
         if not path_exists(self.entry.path):
             log.debug("mirror: %s does not exist yet, skipping", self.entry.path)
             return MirrorResult()

@@ -14,6 +14,7 @@
 
 import fnmatch
 import queue
+import re
 
 import pytest
 
@@ -79,6 +80,28 @@ class _FakePubSub:
             self._server.sessions.remove(self)
 
 
+def redis_match(key, pattern):
+    """Glob match as Redis MATCH does it: ``\\x`` is the literal character x."""
+    regex, i = "", 0
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "\\" and i + 1 < len(pattern):
+            i += 1
+            regex += re.escape(pattern[i])
+        elif char == "*":
+            regex += ".*"
+        elif char == "?":
+            regex += "."
+        elif char == "[" and "]" in pattern[i + 1 :]:
+            end = pattern.index("]", i + 1)
+            regex += "[" + pattern[i + 1 : end].replace("\\", "\\\\") + "]"
+            i = end
+        else:
+            regex += re.escape(char)
+        i += 1
+    return re.fullmatch(regex, key, re.DOTALL) is not None
+
+
 class FakeRedis:
     """Minimal in-memory stand-in for the subset of redis-py the sidecar uses."""
 
@@ -122,7 +145,7 @@ class FakeRedis:
 
     def scan_iter(self, match=None, count=None):
         pattern = match if match is not None else "*"
-        return iter([k for k in list(self.store) if fnmatch.fnmatch(k, pattern)])
+        return iter([k for k in list(self.store) if redis_match(k, pattern)])
 
     def ping(self):
         return True
