@@ -40,3 +40,250 @@
 {{- if and $enabled $plugin.mountHealthScripts -}}y{{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+State sharing. A plugin uses it when it has publishers, subscribers or its own
+classifier ConfigMap. Argument: the plugin's values.
+*/}}
+{{- define "ufm-plugin.usesStateSharing" -}}
+{{- $sm := .stateMirror | default dict -}}
+{{- if or .publishers .subscribers $sm.classifierConfigMap -}}y{{- end -}}
+{{- end }}
+
+{{- define "ufm-plugin.anyStateSharing" -}}
+{{- range $name, $plugin := .Values.plugins.entries -}}
+{{- $enabled := true -}}{{- if hasKey $plugin "enabled" -}}{{ $enabled = $plugin.enabled }}{{- end -}}
+{{- if and $enabled (include "ufm-plugin.usesStateSharing" $plugin) -}}y{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/* Name of the plugin's classifier ConfigMap. Arguments: root, k8sName, plugin. */}}
+{{- define "ufm-plugin.stateMirror.classifierName" -}}
+{{- $sm := .plugin.stateMirror | default dict -}}
+{{- $sm.classifierConfigMap | default (printf "%s-plugin-%s-state-mirror" .root.Values.ufmFullname .k8sName) -}}
+{{- end }}
+
+{{/* <namespace>/<release>/<workload>, the name the engine keeps ownership claims under. */}}
+{{- define "ufm-plugin.stateMirror.claimant" -}}
+{{- printf "%s/%s/%s-plugin-%s" (include "ufm-plugin.namespace" .root) .root.Release.Name .root.Values.ufmFullname .k8sName -}}
+{{- end }}
+
+{{/*
+Path of a published file or directory in UFM's files tree. /config is
+conf/plugins/<name> and /data is data/plugins/<name>, with the real plugin name.
+Arguments: path, name.
+*/}}
+{{- define "ufm-plugin.stateMirror.sharedRoot" -}}
+{{- $path := .path | clean -}}
+{{- if or (eq $path "/config") (hasPrefix "/config/" $path) -}}
+{{- printf "/opt/ufm/files/conf/plugins/%s%s" .name (trimPrefix "/config" $path) -}}
+{{- else if or (eq $path "/data") (hasPrefix "/data/" $path) -}}
+{{- printf "/opt/ufm/files/data/plugins/%s%s" .name (trimPrefix "/data" $path) -}}
+{{- else -}}
+{{- fail (printf "plugin %s: publisher path %q must be /config, /data or inside one of them" .name .path) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The classifier of one plugin (schemaVersion 2). The owner is plugin:<Kubernetes
+name of the plugin>. An import's view is /views/<import name>; /views is the
+directory given to the engine in STATE_MIRROR_VIEW_ROOTS. Arguments: root, name,
+k8sName, plugin.
+*/}}
+{{- define "ufm-plugin.stateMirror.classifier" -}}
+{{- $id := required "stateMirror.deploymentId is required when a plugin uses state sharing" .root.Values.stateMirror.deploymentId -}}
+{{- $doc := dict "schemaVersion" 2 "deploymentId" $id "owner" (printf "plugin:%s" .k8sName) -}}
+{{- $name := .name -}}
+{{- if .plugin.publishers -}}
+{{- $exports := list -}}
+{{- range .plugin.publishers -}}
+{{- $export := dict "name" .name "source" (clean .path) "sharedRoot" (include "ufm-plugin.stateMirror.sharedRoot" (dict "path" .path "name" $name)) "handler" (.handler | default "directory") -}}
+{{- if .recursive -}}{{- $_ := set $export "recursive" true -}}{{- end -}}
+{{- $exports = append $exports $export -}}
+{{- end -}}
+{{- $_ := set $doc "exports" $exports -}}
+{{- end -}}
+{{- if .plugin.subscribers -}}
+{{- $imports := list -}}
+{{- range .plugin.subscribers -}}
+{{- $import := dict "name" .name "from" (printf "%s/%s" (.owner | default "ufm") .export) "destination" (printf "/views/%s" .name) "required" (.required | default false) -}}
+{{- if .include -}}{{- $_ := set $import "include" .include -}}{{- end -}}
+{{- if hasKey . "fileMode" -}}{{- $_ := set $import "fileMode" (toString .fileMode) -}}{{- end -}}
+{{- $imports = append $imports $import -}}
+{{- end -}}
+{{- $_ := set $doc "imports" $imports -}}
+{{- end -}}
+{{- toYaml $doc -}}
+{{- end }}
+
+{{/*
+Hash that changes when a classifier change would be refused at reload (the
+schema version, the deployment ID, the owner, and whether there is a publisher
+at all). It replaces the pod for exactly those changes. Arguments: root, k8sName, plugin.
+*/}}
+{{- define "ufm-plugin.stateMirror.restartKey" -}}
+{{- printf "2|%s|%s|%t" (.root.Values.stateMirror.deploymentId | default "") .k8sName (not (empty .plugin.publishers)) | sha256sum -}}
+{{- end }}
+
+{{/* Storage backend env of the restore and mirror containers. Argument: root. */}}
+{{- define "ufm-plugin.stateMirror.storageEnv" -}}
+{{- $sm := .Values.stateMirror -}}
+- name: STATE_MIRROR_BACKEND
+  value: {{ $sm.backend | quote }}
+{{- if eq $sm.backend "configmap" }}
+- name: STATE_MIRROR_NAMESPACE
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.namespace
+{{- else if eq $sm.backend "redis" }}
+{{- if .Values.redis.external.sentinelHosts }}
+- name: REDIS_SENTINEL_HOSTS
+  value: {{ join "," .Values.redis.external.sentinelHosts | quote }}
+- name: REDIS_MASTER_NAME
+  value: {{ required "redis.external.masterName is required when redis.external.sentinelHosts is set" .Values.redis.external.masterName | quote }}
+{{- else }}
+- name: REDIS_HOST
+  value: {{ required "redis.external.host is required when stateMirror.backend=redis and no redis.external.sentinelHosts are given" .Values.redis.external.host | quote }}
+- name: REDIS_PORT
+  value: {{ .Values.redis.external.port | quote }}
+{{- end }}
+{{- if .Values.redis.external.existingSecret }}
+- name: REDIS_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.redis.external.existingSecret }}
+      key: {{ .Values.redis.external.existingSecretPasswordKey | default "redis-password" }}
+{{- end }}
+{{- if .Values.redis.external.existingSentinelSecret }}
+- name: REDIS_SENTINEL_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.redis.external.existingSentinelSecret }}
+      key: {{ .Values.redis.external.existingSentinelSecretPasswordKey | default "redis-password" }}
+{{- end }}
+{{- if .Values.redis.tls.enabled }}
+- name: REDIS_USE_TLS
+  value: "true"
+- name: REDIS_CA_CERT
+  value: "/opt/ufm/redis-tls/ca.crt"
+{{- end }}
+{{- else }}
+{{- fail (printf "stateMirror.backend must be \"configmap\" or \"redis\", got %q" $sm.backend) }}
+{{- end }}
+{{- end }}
+
+{{/* Env shared by the restore container and the mirror sidecar. Arguments: root, name, k8sName, plugin. */}}
+{{- define "ufm-plugin.stateMirror.env" -}}
+{{- $sm := .root.Values.stateMirror -}}
+- name: CLASSIFIER_PATH
+  value: /etc/state_mirror/state_mirror.yaml
+- name: UFM_VERSION
+  valueFrom:
+    configMapKeyRef:
+      name: {{ .root.Values.ufmFullname }}-config
+      key: UFM_VERSION
+- name: STATE_MIRROR_GIT_SHA
+  value: {{ $sm.image.tag | quote }}
+- name: STATE_MIRROR_DEPLOYMENT_ID
+  value: {{ $sm.deploymentId | quote }}
+- name: STATE_MIRROR_CLAIMANT
+  value: {{ include "ufm-plugin.stateMirror.claimant" . | quote }}
+- name: STATE_MIRROR_VIEW_ROOTS
+  value: /views
+- name: STATE_MIRROR_LOG_TO_FILE
+  value: "false"
+{{ include "ufm-plugin.stateMirror.storageEnv" .root }}
+{{- end }}
+
+{{/* Mounts shared by both containers (the classifier and the Redis CA). Argument: root. */}}
+{{- define "ufm-plugin.stateMirror.commonMounts" -}}
+- name: state-mirror-classifier
+  mountPath: /etc/state_mirror
+  readOnly: true
+{{- if and (eq .Values.stateMirror.backend "redis") .Values.redis.tls.enabled }}
+- name: redis-tls
+  mountPath: /opt/ufm/redis-tls
+  readOnly: true
+{{- end }}
+{{- end }}
+
+{{/*
+The two init containers of a plugin that uses state sharing, in this order:
+state-mirror-restore (puts the stored files back, then ends) and state-mirror
+(native sidecar: publishes the exports and fills the views). Arguments: root,
+name, k8sName, plugin.
+*/}}
+{{- define "ufm-plugin.stateMirror.containers" -}}
+{{- $sm := .root.Values.stateMirror -}}
+{{- $image := printf "%s:%s" $sm.image.repository (required "stateMirror.image.tag is required when a plugin uses state sharing" $sm.image.tag) -}}
+- name: state-mirror-restore
+  image: {{ $image | quote }}
+  imagePullPolicy: {{ $sm.image.pullPolicy }}
+  command: ["python", "-m", "state_mirror.restore"]
+  env:
+    {{- include "ufm-plugin.stateMirror.env" . | nindent 4 }}
+    {{- with $sm.restoreOwners }}
+    - name: STATE_MIRROR_RESTORE_OWNERS
+      value: {{ join "," . | quote }}
+    {{- end }}
+  volumeMounts:
+    - name: plugin-config
+      mountPath: /config
+    - name: plugin-data
+      mountPath: /data
+    {{- include "ufm-plugin.stateMirror.commonMounts" .root | nindent 4 }}
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    # root, so that a restored file gets the owner it was published with
+    runAsUser: 0
+  resources:
+    {{- toYaml $sm.resources | nindent 4 }}
+- name: state-mirror
+  image: {{ $image | quote }}
+  imagePullPolicy: {{ $sm.image.pullPolicy }}
+  command: ["python", "-m", "state_mirror.mirror"]
+  restartPolicy: Always
+  env:
+    {{- include "ufm-plugin.stateMirror.env" . | nindent 4 }}
+    - name: STATE_MIRROR_METRICS_PORT
+      value: {{ $sm.metricsPort | quote }}
+    - name: POD_UID
+      valueFrom:
+        fieldRef:
+          fieldPath: metadata.uid
+  ports:
+    - name: state-mirror
+      containerPort: {{ $sm.metricsPort }}
+  startupProbe:
+    httpGet:
+      path: /ready
+      port: {{ $sm.metricsPort }}
+    {{- toYaml $sm.startupProbe | nindent 4 }}
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: {{ $sm.metricsPort }}
+    {{- toYaml $sm.livenessProbe | nindent 4 }}
+  readinessProbe:
+    httpGet:
+      path: /ready
+      port: {{ $sm.metricsPort }}
+    periodSeconds: 10
+  volumeMounts:
+    - name: plugin-config
+      mountPath: /config
+      readOnly: true
+    - name: plugin-data
+      mountPath: /data
+      readOnly: true
+    - name: state-mirror-views
+      mountPath: /views
+    {{- include "ufm-plugin.stateMirror.commonMounts" .root | nindent 4 }}
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    runAsUser: {{ $sm.runAsUser | int }}
+  resources:
+    {{- toYaml $sm.resources | nindent 4 }}
+{{- end }}

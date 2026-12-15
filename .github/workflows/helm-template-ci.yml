@@ -37,7 +37,8 @@ jobs:
             ci-values-empty-plugins.yaml \
             ci-values-comprehensive.yaml \
             ci-values-pvc.yaml \
-            ci-values-service.yaml; do
+            ci-values-service.yaml \
+            ci-values-state-sharing.yaml; do
             echo "--- lint + template: ${f} ---"
             helm lint "${CHART}" -f "${CHART}/${f}"
             helm template ufm-plugin-test "${CHART}" -f "${CHART}/${f}" -n "${NS}" --debug > /dev/null
@@ -217,6 +218,64 @@ jobs:
             -n "${NS}")
           assert_contains "existing DRA claim" "$OUT" 'resourceClaimName: "ci-existing-fabric"'
           assert_count "existing claim is registered and mapped" "$OUT" "name: fabric" 2
+
+          # --- State sharing ---
+          echo "--- ci-values-state-sharing.yaml: state sharing assertions ---"
+          OUT=$(render ci-values-state-sharing.yaml)
+          assert_count    "3 Deployments"                 "$OUT" "kind: Deployment" 3
+          assert_count    "restore + sidecar in the 2 sharing plugins" "$OUT" "name: state-mirror-restore" 2
+          assert_count    "mirror sidecar in the 2 sharing plugins" "$OUT" "state_mirror.mirror" 2
+          assert_count    "native sidecar restartPolicy"  "$OUT" "restartPolicy: Always" 2
+          assert_count    "2 classifier ConfigMaps"       "$OUT" "state_mirror.yaml: |" 2
+          assert_contains "owner is the k8s name"         "$OUT" "name: plugin-both"
+          assert_contains "export claims the real plugin path" "$OUT" "sharedRoot: /opt/ufm/files/conf/plugins/plugin_both"
+          assert_contains "export inside /data"           "$OUT" "sharedRoot: /opt/ufm/files/data/plugins/plugin_both/reports"
+          assert_contains "view destination"              "$OUT" "destination: /views/opensm"
+          assert_contains "subscriber mount is a subPath" "$OUT" "subPath: opensm"
+          assert_contains "subscriber mount is read-only" "$OUT" "mountPath: /opt/ufm/files/conf/opensm"
+          assert_contains "claimant"                      "$OUT" "value: \"ufm-enterprise/test/ufm-ufm-enterprise-plugin-plugin-both\""
+          assert_contains "restart key"                   "$OUT" "state-mirror/restart-key:"
+          PLAIN_BLOCK="$(echo "$OUT" | awk 'BEGIN{RS="---\n"} /kind: Deployment/ && /name: ufm-ufm-enterprise-plugin-plugin-plain\n/')"
+          assert_not_contains "plain plugin has no state-mirror" "$PLAIN_BLOCK" "state-mirror"
+
+          # restart_key <plugin k8s name> [helm --set args...]: the restart key of one Deployment
+          restart_key() {
+            local plugin="$1"; shift
+            helm template test "${CHART}" -f "${CHART}/ci-values-state-sharing.yaml" -n "${NS}" "$@" \
+              | awk -v want="name: ufm-ufm-enterprise-plugin-${plugin}" 'BEGIN{RS="---\n"} /kind: Deployment/ && index($0, "\n  " want "\n") {print}' \
+              | grep 'state-mirror/restart-key' || true
+          }
+          KEY_BEFORE=$(restart_key plugin-subs)
+          KEY_AFTER=$(restart_key plugin-subs \
+            --set 'plugins.entries.plugin_subs.publishers[0].name=config' \
+            --set 'plugins.entries.plugin_subs.publishers[0].path=/config')
+          if [ -n "$KEY_BEFORE" ] && [ "$KEY_BEFORE" != "$KEY_AFTER" ]; then
+            echo "  PASS: the first publisher changes the restart key"; PASS=$((PASS + 1))
+          else
+            echo "  FAIL: restart key unchanged by the first publisher"; FAIL=$((FAIL + 1))
+          fi
+          KEY_BOTH=$(restart_key plugin-both)
+          KEY_MORE=$(restart_key plugin-both \
+            --set 'plugins.entries.plugin_both.publishers[2].name=extra' \
+            --set 'plugins.entries.plugin_both.publishers[2].path=/data/extra')
+          if [ -n "$KEY_BOTH" ] && [ "$KEY_MORE" = "$KEY_BOTH" ]; then
+            echo "  PASS: another publisher does not change the restart key"; PASS=$((PASS + 1))
+          else
+            echo "  FAIL: restart key changed by another publisher"; FAIL=$((FAIL + 1))
+          fi
+
+          if helm template test "${CHART}" -f "${CHART}/ci-values-state-sharing.yaml" \
+            --set ufmFiles.mode=pvc -n "${NS}" >/dev/null 2>&1; then
+            echo "  FAIL: state sharing rendered in PVC mode"; FAIL=$((FAIL + 1))
+          else
+            echo "  PASS: state sharing is refused in PVC mode"; PASS=$((PASS + 1))
+          fi
+
+          # Plugins that do not use state sharing render nothing of it.
+          for f in ci-values.yaml ci-values-comprehensive.yaml ci-values-pvc.yaml ci-values-service.yaml; do
+            OUT=$(render "$f")
+            assert_not_contains "${f}: no state-mirror" "$OUT" "state-mirror"
+          done
 
           # --- ClusterIP Service + plugins.yaml host (ci-values-service.yaml) ---
           echo "Validating ClusterIP Service + plugins.yaml host (ci-values-service.yaml)..."
