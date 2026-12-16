@@ -377,6 +377,29 @@ class TestRefused:
         assert "restart the pod" in caplog.text
         self._assert_previous_classifier_in_use(sidecar, tree)
 
+    def test_health_shows_progress_while_exports_are_added(self, any_store, tree):
+        sidecar = self._running(any_store, tree)
+        (tree / "more").mkdir()
+        (tree / "more" / "m.conf").write_bytes(b"m")
+        beats = []
+        sidecar.state.heartbeat = lambda: beats.append(1)
+        wanted = _doc(
+            tree,
+            [
+                _export(tree, "conf", [BLOB_A]),
+                _export(tree, "certs", [CERT]),
+                _export(tree, "more", [{"path": "m.conf", "handler": "blob"}]),
+            ],
+        )
+
+        sidecar.write(wanted)
+        _, classifier = ClassifierFile.load(str(sidecar.path))
+        sidecar.mirror.reload(classifier)  # no scan follows: only the reload beats
+
+        # One beat for each export that was read and stamped, so a slow backend
+        # cannot make the liveness probe fail while the reload moves on.
+        assert len(beats) == 2
+
     def test_backend_failure_while_adding_an_export_is_retried(self, any_store, tree):
         sidecar = self._running(any_store, tree)
         real = any_store.put_if_unchanged
@@ -467,6 +490,53 @@ class TestEntriesClassifier:
         assert sidecar.reload({"entries": [self._entry(tree, "b.conf")]})
         (tree / "conf" / "a.conf").write_bytes(b"written after the removal")
         sidecar.mirror.full_scan()
+        assert any_store.get("ufm:conf:a.conf")[0] == b"one"
+
+    def _queue_delete(self, sidecar, tree, name):
+        """Delete the file and let the mirror observe it, without flushing the queue."""
+        path = tree / "conf" / name
+        path.unlink()
+        handler = sidecar.mirror._by_path[str(path)]
+        sidecar.mirror._mark_delete(handler.entry, str(path))
+        assert sidecar.mirror._pending_deletes
+
+    def test_queued_delete_is_not_applied_to_the_new_key_of_a_changed_entry(self, any_store, tree):
+        a_old = {**self._entry(tree, "a.conf"), "redis_key": "ufm:conf:a-old"}
+        sidecar = Sidecar(tree, any_store, {"entries": [a_old, self._entry(tree, "b.conf")]})
+        sidecar.start()
+        self._queue_delete(sidecar, tree, "a.conf")
+
+        # The same path now writes to the key that b.conf used, which holds state.
+        moved = {**self._entry(tree, "a.conf"), "redis_key": "ufm:conf:b.conf"}
+        assert sidecar.reload({"entries": [moved]})
+        sidecar.mirror.flush_pending_deletes()
+
+        assert not sidecar.mirror._pending_deletes
+        assert any_store.get("ufm:conf:b.conf")[0] == b"two"
+        assert any_store.get("ufm:conf:a-old")[0] == b"one"
+
+    def test_queued_delete_of_an_unchanged_entry_survives_a_reload(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, {"entries": [self._entry(tree, "a.conf")]}).start()
+        self._queue_delete(sidecar, tree, "a.conf")
+
+        assert sidecar.reload(
+            {"entries": [self._entry(tree, "a.conf"), self._entry(tree, "b.conf")]}
+        )
+        sidecar.mirror.flush_pending_deletes()
+
+        assert any_store.get("ufm:conf:a.conf") is None
+
+    def test_queued_delete_of_a_removed_entry_is_dropped(self, any_store, tree):
+        sidecar = Sidecar(
+            tree,
+            any_store,
+            {"entries": [self._entry(tree, "a.conf"), self._entry(tree, "b.conf")]},
+        ).start()
+        self._queue_delete(sidecar, tree, "a.conf")
+
+        assert sidecar.reload({"entries": [self._entry(tree, "b.conf")]})
+
+        assert not sidecar.mirror._pending_deletes
         assert any_store.get("ufm:conf:a.conf")[0] == b"one"
 
     def test_switch_to_state_sharing_needs_a_restart(self, any_store, tree):

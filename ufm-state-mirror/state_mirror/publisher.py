@@ -498,8 +498,13 @@ class Publisher:
 
     # --- reload: a changed classifier while running --------------------------
 
-    def reconfigure(self, classifier: Classifier) -> list[str]:
+    def reconfigure(
+        self, classifier: Classifier, progress: Optional[Callable[[], None]] = None
+    ) -> list[str]:
         """Switch to the exports of a reloaded classifier; return the removed names.
+
+        ``progress`` is called after each export that was read and stamped, so a
+        caller with a liveness deadline can show that the reload is still moving.
 
         A new export gets its manifest stamped with the current epoch before
         anything is published to it. This is the only step that can fail, and it
@@ -531,6 +536,8 @@ class Publisher:
                     )
                 self._stamp_manifest(state, manifest, self.epoch)
             added[name] = state
+            if progress is not None:
+                progress()
 
         removed = [name for name in self._exports if name not in wanted]
         for name in removed:
