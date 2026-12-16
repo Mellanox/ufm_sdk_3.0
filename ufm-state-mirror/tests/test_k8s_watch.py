@@ -162,7 +162,20 @@ def test_position_is_taken_before_the_watch_request_is_sent(server, api):
     watch = api.watch_cms(SELECTOR, timeout_s=30)
 
     assert next(watch) is None
-    assert len(server.requests) == 1  # the list only
+    assert ["watch" in query for _path, query in server.requests] == [False, True]
+    watch.close()
+
+
+def test_watch_that_is_not_permitted_yields_nothing_first(server, api):
+    # The list is permitted and the watch is not: two permissions of a Role.
+    server.watch_status = 403
+    watch = api.watch_cms(SELECTOR, timeout_s=30)
+
+    with pytest.raises(kubernetes.client.exceptions.ApiException) as raised:
+        next(watch)
+
+    assert raised.value.status == 403
+    assert len(server.requests) == 2  # the list was answered, the watch refused
 
 
 def test_created_changed_and_deleted_are_all_delivered(server, api):

@@ -317,8 +317,9 @@ class ConfigMapApi(Protocol):
     def watch_cms(self, label_selector: str, *, timeout_s: float) -> Iterator[Optional[dict]]:
         """Watch the objects ``label_selector`` selects, for at most ``timeout_s``.
 
-        Yields ``None`` once, when the position of the watch is taken: every
-        change after it is delivered. Then one ``{"type", "name",
+        Yields ``None`` once, when the position of the watch is taken and the
+        API server accepted the watch: every change after it is delivered. A
+        watch that is refused raises before anything is yielded. Then one ``{"type", "name",
         "annotations"}`` per object that was created, changed or deleted. Ends
         when the API server ends the watch and raises when it fails.
         """
