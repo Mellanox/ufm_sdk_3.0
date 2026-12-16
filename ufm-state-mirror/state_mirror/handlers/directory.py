@@ -24,6 +24,7 @@ import logging
 import os
 import stat
 from contextlib import suppress
+from typing import Optional
 
 from state_mirror import keys, wire
 from state_mirror.handlers.base import BaseHandler, MirrorResult
@@ -35,6 +36,10 @@ DEFAULT_RESTORED_DIR_MODE = 0o755
 
 
 class DirectoryHandler(BaseHandler):
+    # Restore of old keys only: the children stored under the new keys of the
+    # same member. They are restored after these and take their place.
+    superseded: Optional[list[str]] = None
+
     def _key_for_rel(self, relpath: str) -> str:
         return self.entry.redis_key_prefix + relpath
 
@@ -98,7 +103,7 @@ class DirectoryHandler(BaseHandler):
         """
         self.check_inside_export_root()
         count = 0
-        children = [rel for rel in self._iter_redis_relpaths() if self.is_listed(rel)]
+        children = self._not_superseded(self.stored_children())
         for relpath in children:
             self._validate_relpath(relpath)
         self._require_listed_children(children)
@@ -108,6 +113,32 @@ class DirectoryHandler(BaseHandler):
                 count += 1
         log.info("restore: %s restored %d child file(s)", self.entry.path, count)
         return count > 0
+
+    def stored_children(self) -> list[str]:
+        """The children restore takes from the backend, as paths below the entry."""
+        return [rel for rel in self._iter_redis_relpaths() if self.is_listed(rel)]
+
+    def _not_superseded(self, children: list[str]) -> list[str]:
+        """``children`` without those a newer child takes the place of.
+
+        Dropped are the same path, a path below a newer file, and a file where
+        a newer path needs a directory (see ``superseded``).
+        """
+        if not self.superseded:
+            return children
+        newer = set(self.superseded)
+        newer_dirs = {
+            os.sep.join(parts[:n])
+            for parts in (path.split(os.sep) for path in newer)
+            for n in range(1, len(parts))
+        }
+
+        def stays(relpath: str) -> bool:
+            parts = relpath.split(os.sep)
+            own = (os.sep.join(parts[:n]) for n in range(1, len(parts) + 1))
+            return relpath not in newer_dirs and not any(path in newer for path in own)
+
+        return [relpath for relpath in children if stays(relpath)]
 
     def _require_listed_children(self, stored: list[str]) -> None:
         """Fail closed when the manifest lists a child that has no stored body."""

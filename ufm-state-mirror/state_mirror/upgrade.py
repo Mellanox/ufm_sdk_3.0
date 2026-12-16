@@ -36,7 +36,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
-from state_mirror import wire
+from state_mirror import keys, wire
 from state_mirror.backends import Backend, backend_from_env, build_store
 from state_mirror.classifier import Classifier, Entry
 from state_mirror.k8s_client import K8sConfigMapApi, detect_namespace
@@ -313,7 +313,13 @@ def _entry_store_keys(raw_keys: set[str], entry: Entry) -> set[str]:
     assert key is not None
     found = _stored_keys(raw_keys, key, entry.is_directory)
     if entry.legacy_key is not None:
-        found |= _stored_keys(raw_keys, entry.legacy_key, entry.is_directory)
+        # As restore reads them: an old prefix can be the beginning of an
+        # owner's prefix, and what that owner published is not old state.
+        found |= {
+            stored
+            for stored in _stored_keys(raw_keys, entry.legacy_key, entry.is_directory)
+            if keys.scope_of(stored) is None
+        }
     return found
 
 

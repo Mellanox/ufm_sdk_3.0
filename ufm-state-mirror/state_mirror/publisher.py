@@ -140,6 +140,10 @@ class Manifest:
     # True once the export was published completely under these keys; restore
     # then stops reading the keys of the ``entries`` classifier it came from.
     legacy_migrated: bool = False
+    # The old keys that the mark covers. An old key that a later classifier
+    # adds is not in it, and restore still reads that one. ``None`` in a
+    # manifest written before the keys were recorded: the mark covers all.
+    legacy_keys: Optional[tuple[str, ...]] = None
     # The ownership claim of the export is rejected: it is not published, and
     # ``files`` is kept only so that restore finds the state of the owner again.
     withheld: bool = False
@@ -148,6 +152,10 @@ class Manifest:
     def published_files(self) -> dict[str, ManifestFile]:
         """What a reader of the export may see: nothing while it is withheld."""
         return {} if self.withheld else self.files
+
+    def migrated(self, legacy_key: str) -> bool:
+        """Whether the state under ``legacy_key`` was republished under this export."""
+        return self.legacy_migrated and (self.legacy_keys is None or legacy_key in self.legacy_keys)
 
     def key_of(self, path: str) -> str:
         """Backend key of the body of ``path``."""
@@ -184,6 +192,11 @@ class Manifest:
                 "key_prefix": self.key_prefix,
                 "files": files,
                 **({"legacy_migrated": True} if self.legacy_migrated else {}),
+                **(
+                    {"legacy_keys": sorted(self.legacy_keys)}
+                    if self.legacy_migrated and self.legacy_keys is not None
+                    else {}
+                ),
             }
         )
 
@@ -227,7 +240,16 @@ class Manifest:
             deleted=tuple(deleted),
             withheld=withheld,
             legacy_migrated=data.get("legacy_migrated") is True,
+            legacy_keys=_legacy_keys(data.get("legacy_keys"), key),
         )
+
+
+def _legacy_keys(raw: Any, key: str) -> Optional[tuple[str, ...]]:
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item for item in raw):
+        raise PublisherError(f"{key}: 'legacy_keys' must be a list of keys")
+    return tuple(raw)
 
 
 @dataclass
@@ -336,13 +358,28 @@ class _ExportState:
     # The export was published completely under its own keys at least once, so
     # restore no longer reads the keys of the ``entries`` classifier (1.3).
     legacy_migrated: bool = False
-    # The stored manifest carries the mark. ``legacy_migrated`` alone is the
-    # intention: it is set before the manifest write, which can fail.
+    # The old keys the mark covers (``Manifest.legacy_keys``).
+    migrated_keys: Optional[set[str]] = None
+    # The stored manifest carries the mark for every old key of the export.
+    # ``legacy_migrated`` alone is the intention: it is set before the
+    # manifest write, which can fail.
     migrated_stored: bool = False
 
     @property
     def has_legacy_keys(self) -> bool:
         return any(member.legacy_key for member in self.export.members)
+
+    @property
+    def unmigrated(self) -> set[str]:
+        """The old keys of the export that the mark does not cover."""
+        current = {member.legacy_key for member in self.export.members if member.legacy_key}
+        if not self.legacy_migrated:
+            return current
+        return set() if self.migrated_keys is None else current - self.migrated_keys
+
+    def take_mark(self, manifest: "Manifest") -> None:
+        self.legacy_migrated = manifest.legacy_migrated
+        self.migrated_keys = None if manifest.legacy_keys is None else set(manifest.legacy_keys)
 
 
 def _covered(path: str, members) -> bool:
@@ -471,7 +508,7 @@ class Publisher:
                 continue
             state.export = Export(name, "", "", manifest.key_prefix, ())
             state.revision = manifest.revision
-            state.legacy_migrated = manifest.legacy_migrated
+            state.take_mark(manifest)
             state.dirty = True
             state.retired = True
             if name in self._rejected:
@@ -555,13 +592,13 @@ class Publisher:
                 state.files = dict(manifest.files)
                 state.revision = manifest.revision
                 state.deleted = set(manifest.deleted) & state.member_paths
-                state.legacy_migrated = manifest.legacy_migrated
+                state.take_mark(manifest)
             body = self._manifest(state, epoch, state.revision).to_body()
             written = self._put_control(state.manifest_key, state.stored, body, MANIFEST_HANDLER)
             if written is not None:
                 state.stored = written
                 state.dirty = False
-                state.migrated_stored = state.legacy_migrated
+                state.migrated_stored = state.legacy_migrated and not state.unmigrated
                 self._report_revision(state)
                 return
             manifest = self._load(state)
@@ -640,7 +677,7 @@ class Publisher:
             self._exports[name] = state
         self._entries = list(classifier.entries)
         for name, state in sorted(self._exports.items()):
-            if self._not_restored(name, state) and not state.legacy_migrated:
+            if self._not_restored(name, state) and state.unmigrated:
                 log.warning(
                     "export %s got old keys (legacyKey) while running; they are read at the "
                     "next pod start, and its migration completes after that",
@@ -766,7 +803,7 @@ class Publisher:
         return sorted(
             name
             for name, state in self._exports.items()
-            if state.has_legacy_keys and not state.migrated_stored
+            if state.has_legacy_keys and (not state.migrated_stored or state.unmigrated)
         )
 
     def complete_migration(self) -> list[str]:
@@ -785,10 +822,10 @@ class Publisher:
         """
         marked = []
         for name, state in sorted(self._exports.items()):
-            if not state.has_legacy_keys or state.legacy_migrated:
+            pending = state.unmigrated
+            if not pending or self._not_restored(name, state):
                 continue
-            if self._not_restored(name, state):
-                continue
+            state.migrated_keys = (state.migrated_keys or set()) | pending
             state.legacy_migrated = True
             state.dirty = True
             marked.append(name)
@@ -847,7 +884,7 @@ class Publisher:
         state.stored = written
         state.revision = revision
         state.dirty = False
-        state.migrated_stored = state.legacy_migrated
+        state.migrated_stored = state.legacy_migrated and not state.unmigrated
         due = self._monotonic() + self._delete_grace_s
         for key in state.removed_keys:
             self._garbage[key] = due
@@ -1003,6 +1040,7 @@ class Publisher:
             deleted=tuple(sorted(state.deleted)),
             withheld=state.withheld,
             legacy_migrated=state.legacy_migrated,
+            legacy_keys=None if state.migrated_keys is None else tuple(sorted(state.migrated_keys)),
         )
 
     def _put_control(

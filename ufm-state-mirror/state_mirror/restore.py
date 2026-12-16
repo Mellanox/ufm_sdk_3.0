@@ -52,7 +52,7 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
         handler = make_handler(entry, store, ufm_version, written_by, identity=classifier.identity)
         manifest = manifests.get(entry.export)
         legacy = None
-        if entry.legacy_key is not None and not _migrated(manifest):
+        if entry.legacy_key is not None and not _migrated(manifest, entry.legacy_key):
             legacy = make_handler(_legacy_entry(entry), store, ufm_version, written_by)
             # The old key stands in for this member and must stay inside its export.
             legacy.boundary = entry
@@ -119,6 +119,10 @@ def _restore_entry(handler, legacy) -> Optional[str]:
     if legacy is None:
         return _OWN_KEYS if handler.restore() else None
     if legacy.entry.is_directory:
+        # What is stored under the new keys wins, also where a path changed
+        # between a file and a directory: an old "a" would otherwise be
+        # written first and stand in the way of a new "a/b".
+        legacy.superseded = handler.stored_children()
         used_old = legacy.restore()
         used_new = handler.restore()
         if used_old:
@@ -129,9 +133,9 @@ def _restore_entry(handler, legacy) -> Optional[str]:
     return _OLD_KEYS if legacy.restore() else None
 
 
-def _migrated(manifest) -> bool:
-    """Whether the export was published completely under its own keys."""
-    return manifest is not None and manifest.legacy_migrated
+def _migrated(manifest, legacy_key: str) -> bool:
+    """Whether the state under ``legacy_key`` was published under the export's own keys."""
+    return manifest is not None and manifest.migrated(legacy_key)
 
 
 def _manifests(classifier: Classifier, store: Store) -> dict:
