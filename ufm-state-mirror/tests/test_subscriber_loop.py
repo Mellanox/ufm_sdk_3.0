@@ -20,6 +20,8 @@ Every test that takes ``any_store`` runs on both backends.
 import json
 import logging
 import os
+import stat
+import sys
 import time
 
 import pytest
@@ -290,6 +292,136 @@ class TestFullCheck:
         assert (views / "conf" / "a.conf").read_bytes() == b"edited"
         sub.run_once(now=2 * FULL)
         assert (views / "conf" / "a.conf").read_bytes() == b"one"
+
+
+def _stats(root):
+    """Inode and the times of the last write and of the last change of anything, per path."""
+    out = {}
+    for base, dirs, names in os.walk(root):
+        for name in [".", *dirs, *names]:
+            info = os.lstat(os.path.join(base, name))
+            path = os.path.relpath(os.path.join(base, name), root)
+            out[path] = (info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+    return out
+
+
+class TestNoOp:
+    """A file that already is what the manifest lists is not touched."""
+
+    def test_full_check_of_a_correct_view_touches_no_file_and_no_directory(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        before = _stats(views / "conf")
+        checkpoint = os.stat(checkpoint_path(str(views), "ufm-conf"))
+        time.sleep(0.02)  # a write after this has another time
+
+        sub.run_once(now=FULL)
+        sub.run_once(now=2 * FULL)
+
+        assert _status(sub).passes_total == 3
+        assert _stats(views / "conf") == before
+        after = os.stat(checkpoint_path(str(views), "ufm-conf"))
+        assert (after.st_ino, after.st_mtime_ns) == (checkpoint.st_ino, checkpoint.st_mtime_ns)
+
+    def test_change_of_one_file_touches_that_file_only(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        before = _stats(views / "conf")
+        time.sleep(0.02)
+
+        (owner.root / "tree" / "x").write_bytes(b"changed")
+        owner.publish()
+        sub.run_once(now=POLL)
+
+        after = _stats(views / "conf")
+        changed = sorted(path for path in after if after[path] != before[path])
+        # The file, and its directory: the new file was renamed into it.
+        assert changed == ["tree", "tree/x"]
+
+    def test_mode_alone_is_set_without_writing_the_file(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        before = os.stat(views / "conf" / "a.conf")
+        os.chmod(views / "conf" / "a.conf", 0o600)
+
+        sub.run_once(now=FULL)
+
+        after = os.stat(views / "conf" / "a.conf")
+        assert stat.S_IMODE(after.st_mode) == 0o640
+        assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+        assert _status(sub).files_written_total == 3  # those of the first pass
+
+    def test_files_are_counted_as_written_unchanged_or_removed(self, owner, views):
+        sub = _subscriber(owner.store, views)
+
+        sub.run_once(now=0.0)
+        assert _counts(sub) == (3, 0, 0)
+
+        sub.run_once(now=POLL)  # the manifest did not change: no pass
+        assert _counts(sub) == (3, 0, 0)
+        assert _status(sub).unchanged_checks_total == 1
+
+        sub.run_once(now=FULL)  # full check of a correct view
+        assert _counts(sub) == (3, 3, 0)
+
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        sub.run_once(now=FULL + POLL)
+        assert _counts(sub) == (4, 5, 0)
+
+        owner.delete("tree/x")
+        sub.run_once(now=FULL + 2 * POLL)
+        assert _counts(sub) == (4, 7, 1)
+
+    def test_failed_pass_counts_no_file(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        _rewrite_body(owner.store, "a.conf", b"other")
+
+        (views / "conf" / "a.conf").write_bytes(b"edited")
+        sub.run_once(now=FULL)
+
+        assert _status(sub).failure == subscriber.REASON_BODY_MISMATCH
+        assert _counts(sub) == (3, 0, 0)
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="needs inotify")
+    def test_file_watcher_on_the_view_sees_nothing_during_a_full_check(self, owner, views):
+        from watchdog.events import FileSystemEventHandler
+        from watchdog.observers import Observer
+
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        seen = []
+
+        class Record(FileSystemEventHandler):
+            def on_any_event(self, event):
+                # Reading a file is not a change of it.
+                if event.event_type not in ("opened", "closed_no_write"):
+                    seen.append((event.event_type, event.src_path))
+
+        observer = Observer()
+        observer.schedule(Record(), str(views / "conf"), recursive=True)
+        observer.start()
+        try:
+            time.sleep(0.2)
+            sub.run_once(now=FULL)
+            sub.run_once(now=2 * FULL)
+            time.sleep(0.5)
+            assert seen == []
+
+            # The watcher does see a change, so its silence above means something.
+            (owner.root / "a.conf").write_bytes(b"two")
+            owner.publish()
+            sub.run_once(now=2 * FULL + POLL)
+            _wait(lambda: any(path.endswith("a.conf") for _kind, path in seen))
+        finally:
+            observer.stop()
+            observer.join()
+
+
+def _counts(sub):
+    status = _status(sub)
+    return status.files_written_total, status.files_unchanged_total, status.files_removed_total
 
 
 class TestIntervals:
