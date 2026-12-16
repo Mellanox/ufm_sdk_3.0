@@ -330,6 +330,8 @@ class Mirror:
                 self.state.record_error(reason, backend_unreachable=False)
                 failures.append(exc)
                 continue
+            if reappeared and self._replaced_by_directory(key, fs_path):
+                reappeared = False
             if reappeared:
                 with self._lock:
                     self._pending_deletes.pop(key, None)
@@ -347,6 +349,19 @@ class Mirror:
                 self.state.record_store_down(reason)
                 failures.append(exc)
         return MirrorResult(writes=writes, failures=tuple(failures))
+
+    def _replaced_by_directory(self, key: str, fs_path: str) -> bool:
+        """Whether a deleted file that a manifest lists is a directory now.
+
+        Then the file did not come back: a directory took its name. Its delete
+        goes on, or the manifest would list the path both as a file and as a
+        directory, which no subscriber can apply.
+        """
+        return (
+            self._publisher is not None
+            and os.path.isdir(fs_path)
+            and key in self._publisher.listed_keys()
+        )
 
     def _apply_delete(self, entry_path: str, fs_path: str) -> bool:
         """Propagate one observed delete; return whether the backend was written."""
