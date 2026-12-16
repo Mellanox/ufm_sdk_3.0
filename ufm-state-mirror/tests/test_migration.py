@@ -21,8 +21,10 @@ Every test that takes ``any_store`` runs against the Redis store (with the fake
 Redis) and against the ConfigMap store (with the fake API).
 """
 
+import contextlib
 import hashlib
 import shutil
+import sqlite3
 
 import pytest
 
@@ -490,6 +492,87 @@ class TestAlreadyMigrated:
         pod = Pod(store, root, new_doc(root, legacy=False)).run()
         assert checksums(root) == before
         assert pod.manifest("conf").legacy_migrated is True
+
+
+class TestFileMissingBeforeItsFirstPublication:
+    """The old key is the only copy; it must stay readable until a new one exists."""
+
+    @staticmethod
+    def _doc(root, handler):
+        return {
+            "schemaVersion": 2,
+            "deploymentId": "fabric-a",
+            "owner": "ufm",
+            "exports": [
+                {
+                    "name": "db",
+                    "root": f"{root}/db",
+                    "sharedRoot": "/opt/ufm/files/db",
+                    "members": [
+                        {"path": "gateway.db", "handler": handler, "legacyKey": "ufm:db:gateway"},
+                        {"path": "note", "handler": "blob", "legacyKey": "ufm:db:note"},
+                    ],
+                }
+            ],
+        }
+
+    @staticmethod
+    def _write_db(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE t (v TEXT)")
+            db.execute("INSERT INTO t VALUES ('kept')")
+            db.commit()
+
+    def _installed(self, store, root, handler):
+        if handler == "sqlite":
+            self._write_db(root / "db" / "gateway.db")
+        else:
+            write_state(root, {"db/gateway.db": b"kept"})
+        write_state(root, {"db/note": b"note"})
+        old = {
+            "entries": [
+                {
+                    "path": f"{root}/db/gateway.db",
+                    "handler": handler,
+                    "redis_key": "ufm:db:gateway",
+                },
+                {"path": f"{root}/db/note", "handler": "blob", "redis_key": "ufm:db:note"},
+            ]
+        }
+        for entry in Classifier.from_dict(old).entries:
+            assert make_handler(entry, store, OLD_VERSION, WRITTEN_BY).mirror().succeeded
+        before = checksums(root)
+        shutil.rmtree(root / "db")
+        return before
+
+    @pytest.mark.parametrize("handler", ["sqlite", "blob"])
+    def test_old_key_is_read_again_at_the_next_start(self, any_store, tmp_path, handler):
+        before = self._installed(any_store, tmp_path, handler)
+        doc = self._doc(tmp_path, handler)
+        pod = Pod(any_store, tmp_path, doc).restore()
+        # Gone between the restore and the first scan; nobody saw a delete.
+        (tmp_path / "db" / "gateway.db").unlink()
+        pod.start_sidecar()
+        assert pod.scan().succeeded
+
+        manifest = pod.manifest("db")
+        assert (manifest.migrated("ufm:db:note"), manifest.migrated("ufm:db:gateway")) == (
+            True,
+            False,
+        )
+        assert pod.pending() == 1
+        shutil.rmtree(tmp_path / "db")
+
+        pod = Pod(any_store, tmp_path, doc).run()
+        if handler == "sqlite":
+            # A snapshot is not byte-identical to the file it was taken from.
+            with contextlib.closing(sqlite3.connect(tmp_path / "db" / "gateway.db")) as db:
+                assert db.execute("SELECT v FROM t").fetchall() == [("kept",)]
+        else:
+            assert checksums(tmp_path) == before
+        assert pod.manifest("db").migrated("ufm:db:gateway") is True
+        assert pod.pending() == 0
 
 
 class TestOldKeyAddedAfterTheMigration:

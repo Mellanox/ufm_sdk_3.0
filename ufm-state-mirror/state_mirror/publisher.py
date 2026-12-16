@@ -819,17 +819,50 @@ class Publisher:
         file that exists only there is not local and was not copied. The
         export stays pending until the next pod start, where restore reads
         the old keys first.
+
+        The old key of a single file is covered only when nothing can be lost
+        with it (see ``_copied``). The others of the export are marked; the
+        export is returned once all of them are.
         """
         marked = []
         for name, state in sorted(self._exports.items()):
             pending = state.unmigrated
             if not pending or self._not_restored(name, state):
                 continue
-            state.migrated_keys = (state.migrated_keys or set()) | pending
+            copied = {
+                member.legacy_key
+                for member in state.export.members
+                if member.legacy_key in pending and self._copied(state, member)
+            }
+            if not copied:
+                continue
+            state.migrated_keys = (state.migrated_keys or set()) | copied
             state.legacy_migrated = True
             state.dirty = True
-            marked.append(name)
+            if copied == pending:
+                marked.append(name)
         return marked
+
+    def _copied(self, state: _ExportState, member: Any) -> bool:
+        """Whether restore can stop reading the old key of ``member``.
+
+        A single file that is in the manifest was published under its own key.
+        One whose delete was observed is gone on purpose. Otherwise the file is
+        missing here without a word (a SQLite database that was deleted keeps
+        its snapshot for recovery, and a file can vanish before the first
+        scan): if the old key still holds a body, that body is the only copy
+        and restore must go on reading it. A directory is covered by the scan
+        that listed it.
+        """
+        if member.handler is Handler.DIRECTORY:
+            return True
+        if member.path in state.files or member.path in state.deleted:
+            return True
+        try:
+            return self._store.get_meta(member.legacy_key) is None
+        except Exception:
+            log.exception("cannot read old key %s; its migration stays pending", member.legacy_key)
+            return False
 
     def _not_restored(self, name: str, state: _ExportState) -> bool:
         """Whether ``state`` names an old key that restore did not read at pod start."""
