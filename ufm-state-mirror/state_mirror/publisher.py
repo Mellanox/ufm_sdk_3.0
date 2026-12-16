@@ -281,6 +281,15 @@ def _manifest_of(stored: tuple[bytes, wire.Meta], identity: wire.Identity, expor
     return manifest
 
 
+def _member_paths(classifier: Classifier, export: str) -> frozenset[str]:
+    """Paths of the single-file members of ``export`` (see ``Manifest.deleted``)."""
+    return frozenset(
+        entry.export_path
+        for entry in classifier.entries
+        if entry.export == export and not entry.is_directory
+    )
+
+
 @dataclass
 class _ExportState:
     export: Export
@@ -358,11 +367,7 @@ class Publisher:
         self._retired: dict[str, _ExportState] = {}
         self._entries = list(classifier.entries)
         for state in self._exports.values():
-            state.member_paths = frozenset(
-                entry.export_path
-                for entry in self._entries
-                if entry.export == state.export.name and not entry.is_directory
-            )
+            state.member_paths = _member_paths(classifier, state.export.name)
         self.epoch: Optional[int] = None
         self.fenced = False
         self._record: Optional[PublisherRecord] = None
@@ -526,6 +531,8 @@ class Publisher:
             if name in self._exports:
                 continue
             state = self._retired.get(name) or self._new_state(export)
+            # Before the stamp, which keeps the recorded deletes of these paths only.
+            state.member_paths = _member_paths(classifier, name)
             if self.started and state.stored is None:
                 manifest = self._load(state)
                 if manifest is not None and manifest.epoch > self.epoch:
@@ -556,6 +563,13 @@ class Publisher:
             self._narrow(state, wanted[name])
             self._exports[name] = state
         self._entries = list(classifier.entries)
+        for name, state in self._exports.items():
+            # A member added here is recorded when it is deleted later; the
+            # record of a member that is gone leaves the manifest.
+            state.member_paths = _member_paths(classifier, name)
+            if state.deleted - state.member_paths:
+                state.deleted &= state.member_paths
+                state.dirty = True
         return removed
 
     def _new_state(self, export: Export) -> _ExportState:

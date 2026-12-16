@@ -19,7 +19,7 @@ Redis) and against the ConfigMap store (with the fake API).
 import pytest
 import yaml
 
-from state_mirror import keys, wire
+from state_mirror import keys, restore, wire
 from state_mirror import mirror as mirror_mod
 from state_mirror.classifier import Classifier, ClassifierError
 from state_mirror.health import HealthState, handle_request, render_metrics
@@ -187,6 +187,59 @@ class TestAdd:
         sidecar.mirror.drain_once(now=0.0, rate_limited=False)
 
         assert any_store.get(PREFIX + "conf:b.conf")[0] == b"two, changed"
+
+    def _delete(self, sidecar, path):
+        """Remove a local file as the watcher would report it."""
+        path.unlink()
+        sidecar.mirror._mark_delete(sidecar.mirror._resolver.resolve(str(path)), str(path))
+        sidecar.mirror.drain_once(now=0.0, rate_limited=False)
+
+    def test_delete_of_a_member_added_by_a_reload_is_recorded(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        added = dict(BLOB_B, baseline="empty")
+        doc = _doc(tree, [_export(tree, "conf", [BLOB_A, added])])
+        assert sidecar.reload(doc)
+
+        self._delete(sidecar, tree / "conf" / "b.conf")
+
+        assert read_manifest(any_store, UFM, "conf").deleted == ("b.conf",)
+        assert restore.run(Classifier.from_dict(doc), any_store, UFM_VERSION) == 0
+        assert not (tree / "conf" / "b.conf").exists()
+
+    def test_delete_in_an_export_added_by_a_reload_is_recorded(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        cert = dict(CERT, baseline="empty")
+        doc = _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [cert])])
+        assert sidecar.reload(doc)
+
+        self._delete(sidecar, tree / "certs" / "web.crt")
+
+        assert read_manifest(any_store, UFM, "certs").deleted == ("web.crt",)
+        assert restore.run(Classifier.from_dict(doc), any_store, UFM_VERSION) == 0
+        assert not (tree / "certs" / "web.crt").exists()
+
+    def test_export_added_again_keeps_its_recorded_deletes(self, any_store, tree):
+        cert = dict(CERT, baseline="empty")
+        both = _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [cert])])
+        first = Sidecar(tree, any_store, both).start()
+        self._delete(first, tree / "certs" / "web.crt")
+
+        # A new pod starts without the export, and a reload adds it back.
+        second = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        assert second.reload(both)
+
+        assert read_manifest(any_store, UFM, "certs").deleted == ("web.crt",)
+
+    def test_record_of_a_removed_member_leaves_the_manifest(self, any_store, tree):
+        added = dict(BLOB_B, baseline="empty")
+        doc = _doc(tree, [_export(tree, "conf", [BLOB_A, added])])
+        sidecar = Sidecar(tree, any_store, doc).start()
+        self._delete(sidecar, tree / "conf" / "b.conf")
+        assert read_manifest(any_store, UFM, "conf").deleted == ("b.conf",)
+
+        assert sidecar.reload(_doc(tree, [_export(tree, "conf", [BLOB_A])]))
+
+        assert read_manifest(any_store, UFM, "conf").deleted == ()
 
     def test_unchanged_entry_keeps_its_handler(self, any_store, tree):
         sidecar = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
