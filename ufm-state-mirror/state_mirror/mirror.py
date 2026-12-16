@@ -668,7 +668,7 @@ class Mirror:
         retired: list[str] = []
         if self._publisher is not None:
             try:
-                retired = self._publisher.reconfigure(classifier)
+                retired = self._publisher.reconfigure(classifier, progress=self.state.heartbeat)
             except Exception:
                 if observer is not None:
                     self._cleanup_observer(observer)
@@ -687,6 +687,24 @@ class Mirror:
         ]
         previous = self._observer
         with self._lock:
+            # A delete that was queued for a handler that this reload replaces or
+            # removes is dropped: the new handler of the same path may write to
+            # another key, and it must not delete what that key holds. The file
+            # stays in the backend, as with a delete the queue had to drop.
+            live = {id(handler) for handler in handlers}
+            stale = [
+                key
+                for key, (entry_path, _) in self._pending_deletes.items()
+                if id(self._by_path.get(entry_path)) not in live
+            ]
+            for key in stale:
+                del self._pending_deletes[key]
+            if stale:
+                log.warning(
+                    "classifier reload dropped %d queued delete(s) of changed or removed "
+                    "entries; those files stay in the backend",
+                    len(stale),
+                )
             self._handlers = handlers
             self._by_path = {h.entry.path: h for h in handlers}
             self._resolver = resolver
