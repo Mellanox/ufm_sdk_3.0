@@ -347,6 +347,36 @@ class TestInterruptedMigration:
         assert pod.manifest("tree").legacy_migrated is True
         assert pod.pending() == 0
 
+    def test_old_key_added_to_an_export_by_a_reload_is_migrated_at_the_next_pod_start(
+        self, installed
+    ):
+        """The export was there at the start, its old keys were not."""
+        store, root, before = installed
+        full = new_doc(root)
+        conf = full["exports"][0]
+        started_with = dict(
+            full, exports=[dict(conf, members=[{"path": "a.conf", "handler": "blob"}])]
+        )
+        with_old_keys = dict(full, exports=[conf])
+        pod = Pod(store, root, started_with).run()
+        assert not (root / "conf" / "b.conf").exists()
+
+        pod.mirror.reload(Classifier.from_dict(with_old_keys))
+        assert pod.scan().succeeded
+
+        assert pod.manifest("conf").legacy_migrated is False
+        assert pod.pending() == 1
+        lose_pod(root)
+
+        pod = Pod(store, root, with_old_keys).run()
+        assert checksums(root / "conf") == {
+            name[len("conf/") :]: digest
+            for name, digest in before.items()
+            if name.startswith("conf/")
+        }
+        assert pod.manifest("conf").legacy_migrated is True
+        assert pod.pending() == 0
+
     def test_pending_count_stays_until_the_mark_is_stored(self, installed, monkeypatch):
         store, root, _before = installed
         pod = Pod(store, root).restore().start_sidecar()
@@ -374,6 +404,47 @@ class TestInterruptedMigration:
         assert pod.scan().succeeded
         assert pod.manifest("conf").legacy_migrated is True
         assert pod.pending() == 0
+
+
+class TestOldKeysNeverReadWhatAnOwnerPublished:
+    FOREIGN = wire.Identity("fabric-a", "plugin:ndt")
+
+    def _publish_as_plugin(self, store, key, body=b"of plugin:ndt"):
+        meta = wire.build_meta(
+            body,
+            "blob",
+            NEW_VERSION,
+            WRITTEN_BY,
+            identity=self.FOREIGN,
+            export="conf",
+            path="secret",
+            mode=0o600,
+            epoch=1,
+            revision=1,
+        )
+        store.put(key, body, meta)
+
+    def test_old_prefix_that_begins_an_owner_prefix_restores_nothing_of_that_owner(
+        self, any_store, tmp_path, caplog
+    ):
+        self._publish_as_plugin(any_store, "ufm:fabric-a:owner:plugin:ndt:conf:secret")
+        doc = new_doc(tmp_path)
+        doc["exports"] = [dict(doc["exports"][1], legacyKey="ufm:fabric-a:owner:plugin:nd")]
+
+        assert restore.run(Classifier.from_dict(doc), any_store, NEW_VERSION) == 0
+
+        assert not (tmp_path / "tree").exists() or checksums(tmp_path / "tree") == {}
+        assert "key(s) that an owner published; they are not restored" in caplog.text
+
+    def test_old_key_that_holds_a_published_body_fails_restore_closed(
+        self, any_store, tmp_path, caplog
+    ):
+        self._publish_as_plugin(any_store, "ufm:cfg:a.conf")
+
+        assert restore.run(Classifier.from_dict(new_doc(tmp_path)), any_store, NEW_VERSION) == 1
+
+        assert "its body was published by plugin:ndt of deployment fabric-a" in caplog.text
+        assert not (tmp_path / "conf" / "a.conf").exists()
 
 
 class TestAlreadyMigrated:

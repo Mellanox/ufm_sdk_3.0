@@ -25,7 +25,7 @@ import os
 import stat
 from contextlib import suppress
 
-from state_mirror import wire
+from state_mirror import keys, wire
 from state_mirror.handlers.base import BaseHandler, MirrorResult
 
 log = logging.getLogger(__name__)
@@ -66,7 +66,14 @@ class DirectoryHandler(BaseHandler):
 
     def _iter_redis_relpaths(self):
         prefix = self.entry.redis_key_prefix
+        foreign = 0
         for key in self.store.list_keys(prefix):
+            if self.reads_old_keys and keys.scope_of(key) is not None:
+                # An old prefix can be the beginning of an owner's prefix
+                # ("...:owner:plugin:nd" of "...:owner:plugin:ndt:"). What lies
+                # there belongs to that owner and is not old state.
+                foreign += 1
+                continue
             relpath = key[len(prefix) :]
             # Tested on the path below the prefix, not on the whole key: a
             # prefix ends with ':', so the body of a file named ``meta`` right
@@ -74,6 +81,13 @@ class DirectoryHandler(BaseHandler):
             if relpath.endswith(wire.META_SUFFIX):
                 continue
             yield relpath
+        if foreign:
+            log.warning(
+                "old key prefix %s (legacyKey) also matches %d key(s) that an owner "
+                "published; they are not restored",
+                prefix,
+                foreign,
+            )
 
     def restore(self) -> bool:
         """Restore children only after every backend path passes containment.

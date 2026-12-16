@@ -178,6 +178,9 @@ class BaseHandler:
         # handler that reads the old key of a member: that one has no export, and
         # takes the boundary of the member it stands in for.
         self.boundary: Entry = entry
+        # Restore only: this handler reads the key an ``entries`` classifier
+        # used. Nothing an owner published is ever taken from there.
+        self.reads_old_keys = False
 
     def check_inside_export_root(self) -> None:
         """Refuse an export member whose path leads out of its export root.
@@ -423,6 +426,13 @@ class BaseHandler:
 
     def _verify_owner(self, meta: wire.Meta, key: str) -> None:
         """Fail closed on an object of another deployment or owner."""
+        if self.reads_old_keys and meta.identity is not None:
+            # An ``entries`` classifier never wrote an owner. This body was
+            # published by an owner, under a key that only looks like an old one.
+            raise wire.WireError(
+                f"{key}: named as an old key (legacyKey), but its body was published by "
+                f"{meta.identity.owner} of deployment {meta.identity.deployment_id}"
+            )
         if self.identity is not None:
             wire.verify_identity(meta, key, self.identity)
 
@@ -509,7 +519,9 @@ class BaseHandler:
         # A fresh name that nobody can have prepared, opened with O_EXCL: that never
         # follows a symlink and never reuses a file, so a planted
         # ``<path>.statemirror.tmp`` cannot make the write land outside the export.
-        tmp = f"{path}.{secrets.token_hex(8)}.statemirror.tmp"
+        # The name does not contain the file's name, so a file whose name is
+        # close to the filesystem's limit can still be written.
+        tmp = os.path.join(directory, f".{secrets.token_hex(8)}.statemirror.tmp")
         try:
             fd = os.open(
                 tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o666

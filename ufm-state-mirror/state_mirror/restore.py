@@ -56,6 +56,7 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
             legacy = make_handler(_legacy_entry(entry), store, ufm_version, written_by)
             # The old key stands in for this member and must stay inside its export.
             legacy.boundary = entry
+            legacy.reads_old_keys = True
         # While an entry is still restored from its old key, the manifest is not
         # a complete list yet: the publisher writes it empty at its start and
         # fills it at the end of its first scan. A body already stored under the
