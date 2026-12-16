@@ -788,6 +788,19 @@ class TestRestoreFollowsTheManifest:
 
 
 class TestManifestSize:
+    def test_manifest_too_large_for_a_configmap_names_the_export(self, cm_api, tree, caplog):
+        for index in range(40):
+            (tree / "tree" / f"file-{index:03d}").write_bytes(b"x")
+        store = ConfigMapStore(cm_api, max_object_bytes=4096)
+        sidecar = Sidecar(tree, store)
+        assert sidecar.mirror._start_publisher()
+
+        result = sidecar.mirror.full_scan()
+
+        assert [getattr(exc, "reason", None) for exc in result.failures] == ["toolarge"]
+        assert "export conf lists 43 file(s) and its manifest no longer fits" in caplog.text
+        assert sidecar.manifest().files == {}
+
     def test_deleted_paths_are_left_out_of_a_manifest_that_has_none(self, any_store, tree):
         Sidecar(tree, any_store).start()
         assert b'"deleted"' not in any_store.get(MANIFEST_KEY)[0]
