@@ -56,6 +56,12 @@ The same image runs in two roles inside the UFM pod:
   its baseline again. A body that differs from its manifest entry is restored
   and logged as a warning, because the owner writes a body before the manifest
   that lists it.
+  The manifest is one backend object, so on the `configmap` backend it is under
+  the same ~1 MiB cap: an export holds **about 4,000 files** there (each file
+  costs 200 to 280 bytes of it, by the length of its path). Above that the manifest write is
+  refused, the log names the export and its file count, and nothing of that
+  export is published until it has fewer files. Split a large tree into several
+  exports, or use the `redis` backend, which has no such cap.
 
 ## Resilience model
 

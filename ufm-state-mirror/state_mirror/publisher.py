@@ -518,7 +518,17 @@ class Publisher:
                 if self._commit_export(state):
                     writes += 1
             except Exception as exc:
-                log.exception("manifest write failed for export %s", state.export.name)
+                if getattr(exc, "reason", None) == "toolarge":
+                    log.error(
+                        "export %s lists %d file(s) and its manifest no longer fits in one "
+                        "backend object; nothing of this export is published until it has "
+                        "fewer files (split the export, or use the redis backend): %s",
+                        state.export.name,
+                        len(state.files),
+                        exc,
+                    )
+                else:
+                    log.exception("manifest write failed for export %s", state.export.name)
                 failures.append(exc)
         return MirrorResult(writes=writes, failures=tuple(failures))
 
