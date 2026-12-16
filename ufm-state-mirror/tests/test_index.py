@@ -520,6 +520,55 @@ class TestUfmPriority:
         plugin.mirror.full_scan()
         assert plugin.files("pdr") == []
 
+    def _stopped_plugin(self, any_store, tree):
+        """A plugin whose export UFM took, and whose switch to the rest failed."""
+        plugin = _plugin(tree, any_store, PDR)
+        plugin.start()
+        ufm = _ufm(tree, any_store)
+        ufm.start()
+        switch = plugin.mirror.reload
+
+        def cannot_watch(_classifier):
+            raise ReloadRejected("cannot watch every path of the new classifier")
+
+        plugin.mirror.reload = cannot_watch
+        assert plugin.mirror.apply_claims() is None
+        return plugin, ufm, switch
+
+    def test_stopped_export_that_is_accepted_again_is_published_again(self, any_store, tree):
+        plugin, ufm, switch = self._stopped_plugin(any_store, tree)
+        assert ufm.claims.release("ufm") == 1
+
+        # Accepted again, but its handlers cannot be built yet: still not ready.
+        assert plugin.mirror.apply_claims() is None
+        assert plugin.ready() == 503
+
+        plugin.mirror.reload = switch
+        assert plugin.mirror.apply_claims() is True
+        assert plugin.ready() == 200
+        (tree / "pdr" / "a.conf").write_bytes(b"changed after the recovery")
+        assert plugin.mirror.full_scan().succeeded
+        assert any_store.get("ufm:fabric-a:owner:plugin:pdr:pdr:a.conf")[0] == (
+            b"changed after the recovery"
+        )
+
+    def test_full_delete_queue_still_drops_its_oldest_after_an_export_was_stopped(
+        self, any_store, tree
+    ):
+        other = _export(tree, "other", "/opt/ufm/files/conf/plugins/pdr", [TREE])
+        plugin = _plugin(tree, any_store, PDR, exports=[_export(tree, "pdr", SHARED), other])
+        plugin.start()
+        _ufm(tree, any_store).start()
+        plugin.mirror.reload = lambda _classifier: (_ for _ in ()).throw(RuntimeError("no watch"))
+        assert plugin.mirror.apply_claims() is None
+        plugin.mirror._max_queue = 2
+
+        entry = plugin.mirror._resolver.resolve(str(tree / "other" / "tree" / "x"))
+        for name in ("one", "two", "three"):
+            plugin.mirror._mark_delete(entry, str(tree / "other" / "tree" / name))
+
+        assert len(plugin.mirror._pending_deletes) == 2
+
     def test_plugin_cannot_take_a_path_from_ufm(self, any_store, tree):
         ufm = _ufm(tree, any_store)
         ufm.start()

@@ -105,6 +105,10 @@ class Mirror:
         self._conflicts: set[str] = set()
         # Exports of a refused classifier change that another owner holds.
         self._reload_conflicts: set[str] = set()
+        # Exports whose handlers were removed without a reload (``_stop_exports``).
+        # Until a reload has built the handlers again they are not published,
+        # whatever the index says by then.
+        self._stopped_exports: set[str] = set()
         # Set by the sidecar to pick up a changed classifier without a restart.
         self._classifier_file = classifier_file
         self._reload_check_interval_s = reload_check_interval_s
@@ -681,14 +685,18 @@ class Mirror:
             return None
         try:
             active = active_classifier(self._declared, result)
-            if {e.name for e in active.exports} != {e.name for e in self._classifier.exports}:
+            if self._stopped_exports or {e.name for e in active.exports} != {
+                e.name for e in self._classifier.exports
+            }:
                 self.reload(active)
         except Exception as exc:
             # The index has the answer; only the switch to it failed. A rejected
             # export must stop now and be shown, whatever stopped the switch.
             self._claim_failed(exc, "cannot switch to the accepted exports [%s]; will retry")
             self._stop_exports(set(result.rejected))
-            self._report_claims(result)
+            # An export that was stopped and is accepted again has no handlers
+            # until the switch succeeds: the sidecar is not ready before that.
+            self._report_claims(result, blocking=True)
             return None
         self._report_claims(result)
         return not result.blocking
@@ -712,14 +720,18 @@ class Mirror:
             stopped = len(self._handlers) - len(handlers)
             if not stopped:
                 return
+            self._stopped_exports |= {
+                h.entry.export for h in self._handlers if h.entry.export in names
+            }
             self._handlers = handlers
             self._by_path = {h.entry.path: h for h in handlers}
             self._dirty &= set(self._by_path)
-            self._pending_deletes = {
-                key: pending
+            # Stays an OrderedDict: a full queue drops its oldest delete.
+            self._pending_deletes = OrderedDict(
+                (key, pending)
                 for key, pending in self._pending_deletes.items()
                 if pending[0] in self._by_path
-            }
+            )
         log.error(
             "stopped publishing %d entr%s of rejected export(s) %s",
             stopped,
@@ -727,7 +739,8 @@ class Mirror:
             ", ".join(sorted(names)),
         )
 
-    def _report_claims(self, result: ClaimResult) -> None:
+    def _report_claims(self, result: ClaimResult, blocking: bool = False) -> None:
+        """Log and show ``result``. ``blocking`` holds readiness whatever it says."""
         new = set(result.rejected) - self._conflicts
         for name in sorted(new):
             log.error(
@@ -749,7 +762,7 @@ class Mirror:
         self.state.set_claims(
             self._conflicts | self._reload_conflicts,
             set(result.unowned),
-            result.blocking,
+            result.blocking or blocking,
             new_rejections=len(new),
         )
 
@@ -907,6 +920,8 @@ class Mirror:
             self.state.mark_watching(True, all_required_armed=True)
         for name in retired:
             self.state.forget_export(name)
+        # Every entry of ``classifier`` has a handler again.
+        self._stopped_exports = set()
 
     def startup_once(self) -> bool:
         """Attempt watcher setup plus one fail-closed startup reconcile.
