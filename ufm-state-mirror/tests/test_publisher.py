@@ -201,15 +201,20 @@ class TestManifest:
         assert manifest.files["a.conf"].revision == 1
         assert sidecar.state.export_revisions == {"conf": 2}
 
-    def test_mode_change_alone_is_published_without_rewriting_the_body(self, any_store, tree):
+    def test_mode_change_alone_is_published_in_the_manifest_and_the_body_metadata(
+        self, any_store, tree
+    ):
         sidecar = Sidecar(tree, any_store).start()
-        before = any_store.get(PREFIX + "conf:a.conf")[1].to_json()
+        before = any_store.get(PREFIX + "conf:a.conf")[1]
         os.chmod(tree / "a.conf", 0o600)
         assert sidecar.mirror.full_scan().succeeded
 
         assert sidecar.manifest().files["a.conf"].mode == 0o600
         assert sidecar.manifest().revision == 2
-        assert any_store.get(PREFIX + "conf:a.conf")[1].to_json() == before
+        body, after = any_store.get(PREFIX + "conf:a.conf")
+        assert (body, after.content_hash) == (b"one", before.content_hash)
+        assert (before.mode, after.mode) == (0o640, 0o600)
+        assert after.revision == 2
 
     def test_explicit_member_key_is_recorded_in_the_manifest(self, any_store, tmp_path):
         (tmp_path / "a.conf").write_bytes(b"one")
@@ -334,6 +339,28 @@ class TestEpoch:
         assert second.publisher.epoch == 1
         assert first.publisher.epoch == 2
         assert first.record().pod_uid == "pod-1"
+
+    def test_epoch_in_a_manifest_never_goes_down(self, any_store, tree):
+        """B takes its epoch and stamps between the two steps of A's start."""
+        first = Sidecar(tree, any_store, pod_uid="pod-1")
+        second = Sidecar(tree, any_store, pod_uid="pod-2")
+        stamp = first.publisher._stamp_manifest
+
+        def stamp_after_the_other_started(state, manifest, epoch):
+            if not second.publisher.started:
+                second.publisher.start()
+            return stamp(state, manifest, epoch)
+
+        first.publisher._stamp_manifest = stamp_after_the_other_started
+
+        with pytest.raises(PublisherError, match="newer publisher"):
+            first.publisher.start()
+        assert not first.publisher.started
+        assert (second.publisher.epoch, first.manifest().epoch) == (2, 2)
+
+        # The start is retried as a whole; the last one to start holds the epoch.
+        first.publisher.start()
+        assert (first.publisher.epoch, first.manifest().epoch) == (3, 3)
 
     def test_epoch_stays_above_the_manifests_when_the_record_is_lost(self, any_store, tree):
         first = Sidecar(tree, any_store).start()
@@ -531,6 +558,49 @@ class TestDeletesAndRenames:
         sidecar.mirror.drain_once(now=1.0)
         assert "tree/x" not in sidecar.manifest().files
         assert any_store.get(PREFIX + "conf:tree/x") is None
+
+    def test_old_pod_does_not_delete_a_body_the_new_pod_published_again(self, any_store, tree):
+        key = PREFIX + "conf:tree/x"
+        old = Sidecar(tree, any_store, pod_uid="pod-1", grace=10.0).start()
+        old.delete("tree/x")
+        old.mirror.drain_once(0.0)
+        assert "tree/x" not in old.manifest().files
+        assert any_store.get(key) is not None
+
+        (tree / "tree" / "x").write_bytes(b"again")
+        new = Sidecar(tree, any_store, pod_uid="pod-2").start()
+        assert "tree/x" in new.manifest().files
+
+        # The old pod has not heard of the new one when the grace period ends.
+        old.clock.now += 11
+        old.mirror.drain_once(1.0)
+
+        assert any_store.get(key)[0] == b"again"
+        assert old.publisher.fenced
+        assert old.ready() == 503
+
+    def test_nothing_is_deleted_while_the_publisher_record_cannot_be_read(
+        self, any_store, tree, monkeypatch
+    ):
+        key = PREFIX + "conf:tree/x"
+        sidecar = Sidecar(tree, any_store, grace=10.0).start()
+        sidecar.delete("tree/x")
+        sidecar.mirror.drain_once(0.0)
+        sidecar.clock.now += 11
+        get = any_store.get
+
+        def failing_get(wanted):
+            if wanted == RECORD_KEY:
+                raise ConnectionError("backend down")
+            return get(wanted)
+
+        monkeypatch.setattr(any_store, "get", failing_get)
+        sidecar.mirror.drain_once(1.0)
+        assert get(key) is not None
+
+        monkeypatch.setattr(any_store, "get", get)
+        sidecar.mirror.drain_once(2.0)
+        assert get(key) is None
 
     def test_rename_is_one_manifest_revision(self, any_store, tree):
         sidecar = Sidecar(tree, any_store).start()

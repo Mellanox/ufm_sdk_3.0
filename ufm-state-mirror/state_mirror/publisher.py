@@ -399,8 +399,18 @@ class Publisher:
     def _stamp_manifest(
         self, state: _ExportState, manifest: Optional[Manifest], epoch: int
     ) -> None:
-        """Rewrite the manifest with ``epoch``; same files, same revision."""
+        """Rewrite the manifest with ``epoch``; same files, same revision.
+
+        A manifest that already carries a higher epoch belongs to a publisher
+        that started after this one took ``epoch``. It is left as it is and the
+        stamp fails: the epoch in a manifest never goes down.
+        """
         for _attempt in range(_MAX_ATTEMPTS):
+            if manifest is not None and manifest.epoch > epoch:
+                raise PublisherError(
+                    f"{state.manifest_key}: written with epoch {manifest.epoch} by a newer "
+                    f"publisher; this publisher took epoch {epoch} and does not overwrite it"
+                )
             if manifest is not None:
                 state.files = dict(manifest.files)
                 state.revision = manifest.revision
@@ -581,6 +591,16 @@ class Publisher:
         if self.fenced or not self._garbage:
             return MirrorResult()
         now = self._monotonic()
+        if any(due <= now for due in self._garbage.values()):
+            # A delete is not conditional, and this publisher's file lists are
+            # its own view. A newer publisher may list one of these bodies
+            # again, so make sure there is none before anything is deleted.
+            try:
+                if self._check_fence():
+                    return MirrorResult(reads=1)
+            except Exception as exc:
+                log.exception("cannot read the publisher record; deleting nothing this cycle")
+                return MirrorResult(failures=(exc,))
         listed = self.listed_keys()
         writes = 0
         failures: list[BaseException] = []
