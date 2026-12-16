@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import sqlite3
 import stat
 from dataclasses import dataclass
@@ -173,6 +174,10 @@ class BaseHandler:
         # file whose body was not removed yet, and must not come back; a body
         # it lists must be there.
         self.manifest: Optional[Any] = None
+        # The entry whose export root is checked. It is this entry, except for the
+        # handler that reads the old key of a member: that one has no export, and
+        # takes the boundary of the member it stands in for.
+        self.boundary: Entry = entry
 
     def check_inside_export_root(self) -> None:
         """Refuse an export member whose path leads out of its export root.
@@ -185,13 +190,15 @@ class BaseHandler:
         allowed. The members of an ``entries`` classifier have no root and are
         not checked.
         """
-        entry = self.entry
+        entry = self.boundary
         if entry.export is None or entry.export_path in (None, os.curdir):
             return
         suffix = os.sep + entry.export_path
         if not entry.path.endswith(suffix):
             return
-        root = os.path.realpath(entry.path[: -len(suffix)])
+        # A file right under "/" leaves an empty string, and realpath("") is the
+        # working directory, not the root.
+        root = os.path.realpath(entry.path[: -len(suffix)] or os.sep)
         resolved = os.path.realpath(entry.path)
         if os.path.commonpath([root, resolved]) != root:
             raise OSError(
@@ -499,16 +506,22 @@ class BaseHandler:
         if directory:
             os.makedirs(directory, exist_ok=True)
         prev = BaseHandler._stat_or_none(path)
-        tmp = path + ".statemirror.tmp"
+        # A fresh name that nobody can have prepared, opened with O_EXCL: that never
+        # follows a symlink and never reuses a file, so a planted
+        # ``<path>.statemirror.tmp`` cannot make the write land outside the export.
+        tmp = f"{path}.{secrets.token_hex(8)}.statemirror.tmp"
         try:
-            with open(tmp, "wb") as f:
+            fd = os.open(
+                tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o666
+            )
+            with os.fdopen(fd, "wb") as f:
                 f.write(body)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
         except OSError as exc:
             log.error("atomic write of %s failed: %s", path, exc)
-            if os.path.exists(tmp):
+            if os.path.lexists(tmp):
                 os.remove(tmp)
             raise
         if prev is not None:
