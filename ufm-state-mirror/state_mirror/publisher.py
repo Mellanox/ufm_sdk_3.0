@@ -24,6 +24,21 @@ body appearing or disappearing. Order of one publish cycle:
    channel (on ConfigMaps the manifest write is itself what a watch sees);
 4. bodies that the manifest no longer lists are deleted after a grace period.
 
+The manifest a publisher writes when it starts for the first time has revision
+0 and no files: the owner has not scanned them yet. A subscriber does not apply
+it. The first scan without a failure is followed by a manifest write for every
+export that is still at revision 0, also when the export has no files.
+
+Every manifest says whether it is **complete**: whether the last full scan of
+the export published every file without a failure. A file that cannot be read
+locally, or that the backend refuses (too large, for example), is not in the
+manifest, and neither is a file that a failed write left unpublished. The
+manifest is still written, because restore brings back only what it lists, but
+it is marked incomplete. A subscriber then knows that a file missing from the
+list may still exist at the owner: it adds and updates what is listed and
+removes nothing. The mark is decided by full scans only; it changes with the
+manifest write that follows the scan.
+
 Two publishers for one owner can exist for a while (a replacement pod starts
 while the old one is still terminating, or a partitioned node keeps running).
 Each publisher start takes the next **epoch** from the owner's publisher record
@@ -140,6 +155,9 @@ class Manifest:
     # True once the export was published completely under these keys; restore
     # then stops reading the keys of the ``entries`` classifier it came from.
     legacy_migrated: bool = False
+    # Whether the last full scan of the export published every file. In an
+    # incomplete manifest a file that is not listed may still exist at the owner.
+    complete: bool = False
 
     def key_of(self, path: str) -> str:
         """Backend key of the body of ``path``."""
@@ -172,6 +190,7 @@ class Manifest:
                 "updated_at": self.updated_at,
                 "state_mirror_version": self.state_mirror_version,
                 "key_prefix": self.key_prefix,
+                "complete": self.complete,
                 "files": files,
                 **({"legacy_migrated": True} if self.legacy_migrated else {}),
             }
@@ -213,6 +232,9 @@ class Manifest:
             files=files,
             deleted=tuple(deleted),
             legacy_migrated=data.get("legacy_migrated") is True,
+            # Absent in a manifest written before the mark existed: not known
+            # to be complete.
+            complete=data.get("complete") is True,
         )
 
 
@@ -320,6 +342,8 @@ class _ExportState:
     # The export was published completely under its own keys at least once, so
     # restore no longer reads the keys of the ``entries`` classifier (1.3).
     legacy_migrated: bool = False
+    # Whether the last full scan published every file of the export.
+    complete: bool = False
     # The stored manifest carries the mark. ``legacy_migrated`` alone is the
     # intention: it is set before the manifest write, which can fail.
     migrated_stored: bool = False
@@ -452,6 +476,8 @@ class Publisher:
             state.export = Export(name, "", "", manifest.key_prefix, ())
             state.revision = manifest.revision
             state.legacy_migrated = manifest.legacy_migrated
+            # The export is gone on purpose: its empty list is the whole truth.
+            state.complete = True
             state.dirty = True
             state.retired = True
             retired[name] = state
@@ -520,6 +546,7 @@ class Publisher:
                 state.revision = manifest.revision
                 state.deleted = set(manifest.deleted) & state.member_paths
                 state.legacy_migrated = manifest.legacy_migrated
+                state.complete = manifest.complete
             body = self._manifest(state, epoch, state.revision).to_body()
             written = self._put_control(state.manifest_key, state.stored, body, MANIFEST_HANDLER)
             if written is not None:
@@ -582,6 +609,7 @@ class Publisher:
             if state.files or state.dirty:
                 state.files = {}
                 state.removed_keys = []
+                state.complete = True
                 state.dirty = True
                 state.retired = True
                 self._retired[name] = state
@@ -632,6 +660,11 @@ class Publisher:
             del state.files[path]
         if dropped:
             state.dirty = True
+            if set(export.members) - unchanged:
+                # Files of a member that changed are off the list until the scan
+                # that follows has published them again. Until then the list
+                # must not be read as "these files are gone".
+                state.complete = False
 
     # --- Publication, for the handlers -------------------------------------
 
@@ -731,6 +764,24 @@ class Publisher:
         """Whether ``state`` names an old key that restore did not read at pod start."""
         restored = self._restored_at_start.get(name, frozenset())
         return bool(_legacy_members(state.export) - restored)
+
+    def scan_finished(self, failed_exports: set[str]) -> list[str]:
+        """Record which exports the full scan that just ended published completely.
+
+        ``failed_exports`` are the exports with a file the scan could not
+        publish. The next commit writes the manifest of every export whose mark
+        changed, and the first revision of an export that has none: an export
+        without files would otherwise stay at revision 0, which a subscriber
+        reads as "not published yet". Returns the names of those exports.
+        """
+        changed = []
+        for name, state in sorted(self._exports.items()):
+            complete = name not in failed_exports
+            if state.complete != complete or (complete and state.revision == 0):
+                state.complete = complete
+                state.dirty = True
+                changed.append(name)
+        return changed
 
     # --- commit: write the manifests ---------------------------------------
 
@@ -935,6 +986,7 @@ class Publisher:
             files=dict(sorted(state.files.items())),
             deleted=tuple(sorted(state.deleted)),
             legacy_migrated=state.legacy_migrated,
+            complete=state.complete,
         )
 
     def _put_control(

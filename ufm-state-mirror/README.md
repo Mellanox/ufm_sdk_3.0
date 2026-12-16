@@ -312,6 +312,121 @@ python -m state_mirror.index --deployment-id <id> release --owner plugin:<name>
 - An import cannot name the export `state-mirror`: the name is reserved, so no
   owner can publish it.
 
+## Imports (classifier `schemaVersion: 2`)
+
+`state_mirror.subscriber.import_once` copies one export of another owner into
+the import's `destination`. It is one pass; the loop that repeats it is not
+part of the sidecar yet.
+
+1. Read the owner's export manifest and verify it.
+2. Fetch every file whose content differs from the local copy and verify it.
+   Accepted bodies are written to a staging directory.
+3. Rename the staged files into the destination, with the mode the owner
+   recorded (or the import's `fileMode`).
+4. Remove the files of the destination that the manifest does not list.
+
+Steps 3 and 4 run only when step 2 succeeded for every file. If one file is
+missing or does not match, nothing in the destination changes and the pass
+fails with one of these reasons:
+
+| Reason | Meaning |
+| --- | --- |
+| `config` | The import cannot run as configured (no `deploymentId`, wrong destination). |
+| `not_published` | The owner has no manifest for the export, or only the one of its first start (revision 0, see below). |
+| `manifest` | The manifest is corrupt, of a newer schema, of another owner or export, or points at a key of another owner. |
+| `path` | The manifest lists a path that is absolute, contains `.` or `..`, or is both a file and a directory. Checked for every path, also one `include` leaves out, before anything is written. |
+| `body_missing` | A listed file has no body in the backend. |
+| `body_mismatch` | A body is not the file the manifest lists: wrong `schema_version`, deployment, owner, export or path, bytes that disagree with the body's own metadata, or other content that is not newer than the manifest. |
+| `publish_in_flight` | A valid body of this owner has other content and was written for a later revision (or by a later epoch) than the manifest that was read. The owner writes bodies first and the manifest after them, so this normally ends with its next manifest write; it is logged at INFO. One pass cannot tell it from a publisher that stopped between the two writes: the caller sees that when the passes keep failing this way. |
+| `backend` | The backend could not be read. |
+| `local` | A local file operation failed. |
+
+**When a body is accepted.** Its metadata has `schema_version` 2 and names the
+same deployment, owner, export and path; the hash and size computed from the
+bytes equal both the body's metadata and the manifest entry. The revision in
+the metadata is not compared: a file that is written again with the same
+content carries a later one. Objects of an `entries` classifier are never
+read: they have no owner metadata and are not under the owner's keys.
+
+**Revision 0.** The manifest a publisher writes at its first start has revision
+0 and no files, because the owner has not scanned them yet. A subscriber does
+not apply it: an existing view stays as it is and the pass fails with
+`not_published`. After its first scan without a failure the publisher writes
+revision 1 for every export, also for one without files.
+
+**Incomplete manifests.** Every manifest carries `complete`: whether the
+owner's last full scan of the export published every file. It is `false` when
+a file could not be read locally, when the backend refused one (too large for
+a ConfigMap, for example), when a write failed, and between a classifier
+reload that changed a member and the scan that follows it. The manifest then
+lists only what was published, and a file it leaves out may still exist at
+the owner. A manifest without the field counts as incomplete.
+
+A subscriber adds and updates the files of an incomplete manifest and removes
+nothing: not a file the list leaves out, not a file `include` no longer
+selects, not a stray file. The result of the pass says it was incomplete, so
+that an import is not taken as done on such a manifest. The next complete
+manifest removes what has to go. As long as the owner has a file it cannot
+publish, its manifest stays incomplete and deletions at the owner do not reach
+the views; the owner's own failure metrics show the cause. Only a complete
+manifest with an empty file list means the export is empty and empties the
+view.
+
+**What the view guarantees.**
+
+- Every selected file is verified before anything in the view changes.
+- Each file is replaced by one rename: a reader sees the old or the new content
+  of a file, never a part of it. A file whose content is already equal is not
+  rewritten.
+- A file the manifest no longer lists is removed after the new and changed
+  files are in place. The exception is a path that changes between file and
+  directory: what was there is removed just before its replacement is renamed
+  into place.
+- Files are renamed one after the other, so for a moment the view holds files
+  of two manifest revisions.
+- A local file system failure during steps 3 and 4 can leave the view partly
+  updated. Nothing is rolled back; the next pass that succeeds makes the view
+  equal to the manifest.
+- Directories are not synced to disk. A view is a copy that the next pass
+  rebuilds from the backend, so a crash loses nothing that cannot be fetched
+  again.
+- Nothing below the view root is reached through a symbolic link.
+
+**`include`.** With no patterns every file of the export is copied. A pattern
+selects a path when it equals it, when it matches it as a shell pattern, or
+when it names a directory above it. Matching is case sensitive, and `*` also
+matches `/`:
+
+| Pattern | Selects | Does not select |
+| --- | --- | --- |
+| `a.conf` | `a.conf` | `sub/a.conf` |
+| `*.conf` | `a.conf`, `sub/a.conf` | `a.conf.bak` |
+| `tree/*` | `tree/x`, `tree/sub/a.conf` | `tree2/x` |
+| `tree` or `tree/` | `tree/x`, `tree/sub/a.conf` | `tree2/x` |
+
+A file of the destination that `include` does not select is removed, like a
+file the manifest does not list.
+
+**Layout.** The staging directory is
+`<view root>/.state-mirror/staging/<import name>`. It is on the same file
+system as the destination, so each rename is atomic, and outside it, so the
+application never sees a partly written file. The charts have to follow this
+layout, and the classifier is rejected when it is loaded or reloaded if it
+does not:
+
+- a view root is a volume the sidecar mounts, for example `/views`;
+- the `destination` of an import is a directory below it, for example
+  `/views/opensm`. A destination that is a view root itself, or that is inside
+  `<view root>/.state-mirror`, is refused;
+- the application mounts only that directory (a `subPath` of the volume),
+  read-only, wherever it expects the files.
+
+**File modes.** A file gets the mode the owner recorded, unless the import sets
+`fileMode`. The application must be able to read the files the sidecar wrote:
+when it runs as another user and the owner's files are not readable by
+everyone (for example `0600`), set `fileMode`, or run both containers with the
+same user or group.
+
 ## Migration from an `entries` classifier
 
 An install that ran with an `entries` classifier has its state under the keys

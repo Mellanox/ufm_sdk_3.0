@@ -35,7 +35,9 @@ EXAMPLES = os.path.join(COMPONENT_ROOT, "examples")
 
 UFM_PREFIX = "ufm:fabric-a:owner:ufm:"
 PLUGIN_PREFIX = "ufm:fabric-a:owner:plugin:port-warden:"
-VIEW = "/opt/ufm/files/conf/opensm"
+# A view root is a volume of the sidecar; an import has its own directory below it.
+VIEW_ROOT = "/views"
+VIEW = "/views/opensm"
 
 
 def _ufm_doc(**over):
@@ -89,7 +91,7 @@ def _plugin_doc(**over):
 @pytest.fixture(autouse=True)
 def _view_roots(monkeypatch):
     """The view root the chart would set for the plugin of ``_plugin_doc``."""
-    monkeypatch.setenv(VIEW_ROOTS_ENV, VIEW)
+    monkeypatch.setenv(VIEW_ROOTS_ENV, VIEW_ROOT)
 
 
 def _rejects(doc, match, view_roots=None):
@@ -343,7 +345,8 @@ class TestValidationErrors:
     # 1 -- two imports have the same name.
     def test_01_duplicate_import_name(self):
         doc = _plugin_doc(imports=[_import(), _import(destination="/views/other")])
-        _rejects(doc, "import 'opensm-config': duplicate import name", [VIEW, "/views"])
+        doc = _plugin_doc(imports=[_import(), _import(destination="/views/other")])
+        _rejects(doc, "import 'opensm-config': duplicate import name")
 
     # 2 -- two import destinations are equal, or one is inside the other.
     @pytest.mark.parametrize("second", [VIEW, VIEW + "/sub"])
@@ -397,11 +400,12 @@ class TestValidationErrors:
     @pytest.mark.parametrize("destination", ["/config", "/config/opensm"])
     def test_06_import_destination_inside_an_export(self, destination):
         doc = _plugin_doc(imports=[_import(destination=destination)])
-        _rejects(doc, "overlaps '/config', which export 'config' publishes", ["/config"])
+        _rejects(doc, "overlaps '/config', which export 'config' publishes", ["/"])
 
     def test_06_export_inside_an_import_destination(self):
-        doc = _plugin_doc(imports=[_import(destination="/")])
-        _rejects(doc, "overlaps '/config', which export 'config' publishes", ["/"])
+        doc = _plugin_doc(imports=[_import(destination="/config")])
+        doc["exports"][0]["root"] = "/config/sub"
+        _rejects(doc, "overlaps '/config/sub', which export 'config' publishes", ["/"])
 
     # 7 -- schemaVersion is missing or is not 2 while exports or imports is present.
     @pytest.mark.parametrize("version", [None, 1, "2", True])
@@ -572,7 +576,7 @@ class TestValidationErrors:
     def test_16_destination_outside_view_roots(self):
         _rejects(
             _plugin_doc(imports=[_import(destination="/opt/ufm/files/conf/telemetry")]),
-            "is not inside any view root \\(STATE_MIRROR_VIEW_ROOTS: /opt/ufm/files/conf/opensm\\)",
+            "is not inside any view root \\(STATE_MIRROR_VIEW_ROOTS: /views\\)",
         )
 
     def test_16_no_view_roots(self, monkeypatch):
@@ -585,8 +589,8 @@ class TestValidationErrors:
         _rejects(_plugin_doc(), "STATE_MIRROR_VIEW_ROOTS: 'view root' 'views' must be", ["views"])
 
     def test_16_view_roots_are_read_from_the_environment(self, monkeypatch):
-        monkeypatch.setenv(VIEW_ROOTS_ENV, f"/views{os.pathsep}{VIEW}")
-        assert Classifier.from_dict(_plugin_doc()).view_roots == ("/views", VIEW)
+        monkeypatch.setenv(VIEW_ROOTS_ENV, f"/views{os.pathsep}/other-views")
+        assert Classifier.from_dict(_plugin_doc()).view_roots == ("/views", "/other-views")
 
     def test_16_view_roots_are_not_a_classifier_field(self):
         _rejects(
@@ -706,6 +710,31 @@ class TestValidationErrors:
             _plugin_doc(imports=[_import(requred=True)]),
             "import 'opensm-config': unknown field 'requred'",
         )
+
+    # 22 -- an import destination is a view root itself, or is inside the
+    # directory of the view root that the sidecar keeps for staging.
+    def test_22_destination_is_a_view_root(self):
+        _rejects(
+            _plugin_doc(imports=[_import(destination=VIEW_ROOT)]),
+            "import 'opensm-config': destination '/views' is a view root itself",
+        )
+
+    def test_22_destination_is_another_view_root(self):
+        doc = _plugin_doc(imports=[_import(destination="/views/nested")])
+        _rejects(
+            doc, "destination '/views/nested' is a view root itself", [VIEW_ROOT, "/views/nested"]
+        )
+
+    @pytest.mark.parametrize("destination", ["/views/.state-mirror", "/views/.state-mirror/x"])
+    def test_22_destination_inside_the_reserved_directory(self, destination):
+        _rejects(
+            _plugin_doc(imports=[_import(destination=destination)]),
+            "is inside the reserved directory '/views/.state-mirror'",
+        )
+
+    def test_22_a_name_that_only_starts_like_the_reserved_directory_is_accepted(self):
+        doc = _plugin_doc(imports=[_import(destination="/views/.state-mirror-copy")])
+        assert Classifier.from_dict(doc).imports[0].destination == "/views/.state-mirror-copy"
 
     def test_every_problem_is_reported_in_one_error(self):
         doc = _plugin_doc(

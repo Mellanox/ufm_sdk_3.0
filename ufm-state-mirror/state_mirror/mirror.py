@@ -364,13 +364,20 @@ class Mirror:
         if self._fenced():
             return MirrorResult()
         aggregate = MirrorResult()
+        failed_exports: set[str] = set()
         for handler in self._handlers:
             self.state.heartbeat()
             result = self._mirror_handler(handler)
             self._record_result(result)
             aggregate = aggregate.plus(result)
+            if not result.succeeded and handler.entry.export:
+                failed_exports.add(handler.entry.export)
         flushed = self.flush_pending_deletes()
         aggregate = aggregate.plus(flushed)
+        if self._publisher is not None:
+            # Decides which manifests are marked complete, and gives an export
+            # without files its first manifest revision.
+            self._publisher.scan_finished(failed_exports)
         self._complete_migration(aggregate)
         aggregate = aggregate.plus(self._publish_manifests(heartbeat=True))
         aggregate = aggregate.plus(self._scan_unexpected_deletes())
