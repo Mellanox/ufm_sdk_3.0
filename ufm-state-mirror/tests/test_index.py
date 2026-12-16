@@ -34,7 +34,7 @@ from state_mirror.index import (
     read_index,
 )
 from state_mirror.mirror import Mirror
-from state_mirror.publisher import Publisher, read_manifest
+from state_mirror.publisher import Publisher, PublisherRecord, read_manifest
 from state_mirror.reload import ClassifierFile
 
 UFM_VERSION = "7.0.1"
@@ -145,6 +145,11 @@ class Sidecar:
         return render_metrics(self.state)
 
 
+def _epoch(store, owner):
+    key = keys.publisher_key(DEPLOYMENT, owner)
+    return PublisherRecord.from_body(store.get(key)[0], key).epoch
+
+
 def _index(store):
     return read_index(store, DEPLOYMENT)[0]
 
@@ -218,6 +223,23 @@ class TestOneOwner:
             )
             is None
         )
+
+    def test_fallback_claimant_is_warned_about(self, tree, caplog):
+        classifier = Classifier.from_dict(_doc(PDR, [_export(tree, "pdr", SHARED)]))
+
+        assert index_mod.warn_if_default_claimant(classifier, {})
+
+        assert "STATE_MIRROR_CLAIMANT is not set; claiming as unset/plugin:pdr" in caplog.text
+        caplog.clear()
+        assert not index_mod.warn_if_default_claimant(
+            classifier, {"STATE_MIRROR_CLAIMANT": "a/b/c"}
+        )
+        path = str(tree / "conf" / "a.conf")
+        entries = Classifier.from_dict(
+            {"entries": [{"path": path, "handler": "blob", "redis_key": "k"}]}
+        )
+        assert not index_mod.warn_if_default_claimant(entries, {})
+        assert "STATE_MIRROR_CLAIMANT" not in caplog.text
 
     def test_claimant_comes_from_the_environment(self, tree):
         classifier = Classifier.from_dict(_doc(PDR, [_export(tree, "pdr", SHARED)]))
@@ -326,6 +348,71 @@ class TestRejectedSecondOwner:
         # The record of the first install is not overwritten.
         record = _index(any_store).exports["plugin:pdr/pdr"]
         assert (record.claimant, record.state) == ("ns/release-1/pdr", STATE_CLAIMED)
+
+    def test_second_install_with_other_export_names_and_paths_is_rejected(self, any_store, tree):
+        _plugin(tree, any_store, PDR, claimant="ns/release-1/pdr").start()
+        second = _plugin(
+            tree,
+            any_store,
+            PDR,
+            claimant="ns/release-2/pdr",
+            exports=[_export(tree, "other", "/opt/ufm/files/conf/plugins/pdr")],
+        )
+
+        assert not second.start()
+
+        assert second.ready() == 503
+        assert second.files("other") is None
+        record = _index(any_store).exports["plugin:pdr/other"]
+        assert record.state == STATE_REJECTED
+        assert record.rejected_by["claimant"] == "ns/release-1/pdr"
+        assert _index(any_store).exports["plugin:pdr/pdr"].state == STATE_CLAIMED
+
+    def test_rejected_second_install_leaves_the_first_one_running(self, any_store, tree):
+        first = _plugin(tree, any_store, PDR, claimant="ns/release-1/pdr")
+        assert first.start()
+        epoch = _epoch(any_store, "plugin:pdr")
+        manifest = any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:pdr", "pdr"))[0]
+        second = _plugin(tree, any_store, PDR, claimant="ns/release-2/pdr")
+
+        assert not second.start()
+        assert not second.start()
+
+        # It took no epoch, so it did not fence the first install, and it did
+        # not touch the manifest of the first install.
+        assert not second.publisher.started
+        assert _epoch(any_store, "plugin:pdr") == epoch
+        assert any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:pdr", "pdr"))[0] == manifest
+        assert first.files("pdr") == ["a.conf"]
+        (tree / "pdr" / "a.conf").write_bytes(b"changed by the first install")
+        assert first.mirror.full_scan().succeeded
+        assert first.ready() == 200
+        assert "state_mirror_publisher_fenced 0" in first.metrics()
+        assert first.files("pdr") == ["a.conf"]
+
+    def test_second_install_starts_once_the_first_is_released(self, any_store, tree):
+        first = _plugin(tree, any_store, PDR, claimant="ns/release-1/pdr")
+        first.start()
+        second = _plugin(tree, any_store, PDR, claimant="ns/release-2/pdr")
+        assert not second.start()
+
+        assert first.claims.release("plugin:pdr") == 1
+
+        assert second.start()
+        assert second.publisher.started
+        assert _epoch(any_store, "plugin:pdr") == 2
+        assert second.files("pdr") == ["a.conf"]
+
+    def test_no_accepted_export_is_logged_once(self, any_store, tree, caplog):
+        _plugin(tree, any_store, PDR, claimant="ns/release-1/pdr").start()
+        second = _plugin(tree, any_store, PDR, claimant="ns/release-2/pdr")
+        second.start()
+        caplog.clear()
+
+        second.start()
+        second.start()
+
+        assert "not starting the publisher" not in caplog.text
 
 
 class TestSimultaneousClaim:
@@ -542,6 +629,41 @@ class TestReload:
         assert _plugin(
             tree, any_store, PDR, exports=[dict(other, name="pdr", root=str(tree / "pdr"))]
         ).start()
+
+
+class TestFailedReloadRollback:
+    def _sidecar_that_fails_to_reload(self, any_store, tree, caplog, other_takes_the_path):
+        other = _export(tree, "other", "/opt/ufm/files/conf/plugins/tfs")
+        sidecar = _plugin(tree, any_store, TFS, exports=[other])
+        assert sidecar.start()
+        rival = _plugin(
+            tree, any_store, PDR, exports=[dict(other, name="pdr", root=str(tree / "pdr"))]
+        )
+
+        def reload_fails(_classifier):
+            # The claim of the removed export is released by now.
+            if other_takes_the_path:
+                assert not rival.claims.claim(rival.mirror._declared).rejected
+            raise RuntimeError("cannot watch the new paths")
+
+        sidecar.mirror.reload = reload_fails
+        caplog.clear()
+        assert not sidecar.reload(_doc(TFS, [_export(tree, "tfs", SHARED)]))
+        return sidecar
+
+    def test_lost_claim_is_logged_and_shown(self, any_store, tree, caplog):
+        sidecar = self._sidecar_that_fails_to_reload(any_store, tree, caplog, True)
+
+        assert "could not put the previous ownership claims back" in caplog.text
+        assert "another owner took them" in caplog.text
+        assert 'state_mirror_claim_conflict{export="other"} 1' in sidecar.metrics()
+
+    def test_restored_claims_are_not_reported(self, any_store, tree, caplog):
+        sidecar = self._sidecar_that_fails_to_reload(any_store, tree, caplog, False)
+
+        assert "could not put the previous ownership claims back" not in caplog.text
+        assert sorted(_index(any_store).exports) == ["plugin:tfs/other"]
+        assert sidecar.ready() == 200
 
 
 class TestUnusableIndex:

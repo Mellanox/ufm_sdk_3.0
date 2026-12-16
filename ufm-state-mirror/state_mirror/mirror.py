@@ -36,7 +36,13 @@ from state_mirror.handlers import MirrorResult, make_handler
 from state_mirror.handlers.base import path_exists
 from state_mirror.handlers.sqlite import SqliteHandler
 from state_mirror.health import DEFAULT_PORT, HealthServer, HealthState
-from state_mirror.index import ClaimResult, Claims, active_classifier, default_claimant
+from state_mirror.index import (
+    ClaimResult,
+    Claims,
+    active_classifier,
+    default_claimant,
+    warn_if_default_claimant,
+)
 from state_mirror.publisher import DEFAULT_DELETE_GRACE_S, Publisher
 from state_mirror.redis_errors import LOCAL_IO_REASON, classify_redis_error
 from state_mirror.reload import (
@@ -95,6 +101,7 @@ class Mirror:
         self._classifier = classifier
         # Set for a version 2 classifier: the claims of this sidecar in the index.
         self._claims = claims
+        self._idle_logged = False
         self._conflicts: set[str] = set()
         # Exports of a refused classifier change that another owner holds.
         self._reload_conflicts: set[str] = set()
@@ -726,12 +733,34 @@ class Mirror:
             self._refuse_blocking(result)
             self.reload(active_classifier(declared, result))
         except Exception:
-            # The index already has the new claims: put the previous ones back.
-            with suppress(Exception):
-                self._claims.claim(self._declared)
+            self._restore_claims()
             raise
         self._declared = declared
         self._report_claims(result)
+
+    def _restore_claims(self) -> None:
+        """Put the claims of the classifier in use back after a reload failed.
+
+        The index already had the new claims, so the exports the change removed
+        were released, and another sidecar may have taken one of them since. Say
+        so: this sidecar keeps publishing that export until the claim check of
+        the next full scan drops it.
+        """
+        try:
+            result = self._claims.claim(self._declared)
+        except Exception:
+            log.exception(
+                "could not put the previous ownership claims back after a failed "
+                "classifier reload; the next full scan claims again"
+            )
+            return
+        if result.rejected:
+            log.error(
+                "could not put the previous ownership claims back after a failed "
+                "classifier reload; another owner took them: %s",
+                "; ".join(str(conflict) for conflict in result.rejected.values()),
+            )
+            self._report_claims(result)
 
     def _refuse_blocking(self, result: ClaimResult) -> None:
         if not result.blocking:
@@ -857,6 +886,14 @@ class Mirror:
         claims_ok = self.apply_claims()
         if claims_ok is None:
             return False
+        if self._publisher is not None and not self._publisher.started and self._nothing_accepted():
+            # Every export was rejected. Starting the publisher would take the
+            # epoch of the owner that holds them and retire what it published.
+            if not self._idle_logged:
+                log.warning("no export of this sidecar is accepted; not starting the publisher")
+                self._idle_logged = True
+            return False
+        self._idle_logged = False
         if not self._start_publisher():
             return False
         result = self.full_scan()
@@ -884,6 +921,10 @@ class Mirror:
         watcher_gate = watchers_ok or self.state.allow_poll_only
         self.state.mark_initial_reconcile(result.succeeded and claims_ok)
         return result.succeeded and watcher_gate and claims_ok
+
+    def _nothing_accepted(self) -> bool:
+        """The classifier declares exports and the index accepted none of them."""
+        return bool(self._declared.exports) and not self._classifier.exports
 
     def _start_publisher(self) -> bool:
         """Take the publisher epoch before the first body is written."""
@@ -990,6 +1031,7 @@ def main() -> int:
         store = build_store(backend_from_env())
         publisher = None
         claimant = default_claimant(classifier)
+        warn_if_default_claimant(classifier)
         claims = Claims.for_classifier(
             classifier, store, ufm_version=ufm_version, written_by=written_by, claimant=claimant
         )
