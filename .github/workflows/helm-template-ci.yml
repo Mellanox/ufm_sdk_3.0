@@ -329,3 +329,6 @@ jobs:
           echo "Rendered output checks: ${PASS} passed, ${FAIL} failed"
           echo "========================================="
           [ "$FAIL" -eq 0 ] || exit 1
+
+      - name: State sharing validation rules
+        run: bash ufm-plugin-helm-template/tests/validation.sh

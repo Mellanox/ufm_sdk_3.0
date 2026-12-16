@@ -174,7 +174,7 @@ plugins:
           include: [opensm.conf]    # optional; default: the whole export
           mountPath: /opt/ufm/files/conf/opensm   # required; read-only directory
           required: true            # the pod is not ready until it is in sync
-          fileMode: 0444            # optional
+          fileMode: "0444"          # optional; a quoted string
 ```
 
 **Publisher.** `path` must be `/config`, `/data` or inside one: they are the
@@ -276,8 +276,35 @@ The ACL, and the refusals it should give (a plugin user writing under
 `ufm:<id>:owner:ufm:`, UFM's user writing under a plugin's prefix, `FLUSHDB`,
 `KEYS`, `CONFIG`), are part of the cluster run of the milestone.
 
-**Validation.** Strict checks of the values (overlapping paths, an unknown
-import) come with the validation step.
+**Validation.** With state sharing the chart stops the render, with a message
+that says what to change, when:
+
+- `stateMirror.deploymentId` is missing or not lowercase letters, digits and `-`
+  (at most 48 characters), or the plugin's Kubernetes name (the owner name) is
+  longer than 48 characters, or two plugin names give the same Kubernetes name;
+- two subscribers have the same `name`;
+- a subscriber has no `mountPath` (also when it is not `required`), the
+  `mountPath` is not absolute or ends with `/`, it equals or lies inside the
+  `mountPath` of another subscriber (or the other way round), or it overlaps
+  `/config`, `/data` or `/log`;
+- a publisher is named `state-mirror`, two publishers have the same `name`, a
+  `path` is not `/config`, `/data` or inside one of them, or two publisher paths
+  are equal or nested;
+- a publisher `handler` is not `directory`, `blob`, `atomic_blob` or `sqlite`
+  (the schema reports this one);
+- `ufmFiles.mode` is `pvc`;
+- `publishers` is set together with `stateMirror.classifierConfigMap` (the
+  exports are in that ConfigMap), or `stateMirror.metricsPort` is a port of the
+  plugin.
+
+The rules also run when the plugin brings its own classifier ConfigMap. They are
+exercised by `tests/validation.sh` (needs only helm), which the workflow runs.
+
+Left to run time, because the chart cannot see it: everything inside a
+classifier ConfigMap that the chart did not render (its deployment ID too),
+whether an imported export exists and is not a `sqlite` export, and a claim
+conflict between two owners. The sidecar reports these in its log and the pod
+stays in its init phase.
 
 ## Incremental upgrades
 
