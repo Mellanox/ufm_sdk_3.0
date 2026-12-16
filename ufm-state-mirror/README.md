@@ -84,8 +84,8 @@ The same image runs in two roles inside the UFM pod:
 
 | Path | Meaning |
 |------|---------|
-| `/ready` | 200 once restore/initial-scan done and the watcher is armed (gates UFM startup). |
-| `/healthz` | Liveness of the mirror loop. Deliberately does **not** fail on Redis-unreachable. |
+| `/ready` | 200 once restore/initial-scan done, the watcher is armed and every `required` import is in sync (gates UFM startup). See "Readiness and imports". |
+| `/healthz` | Liveness of the mirror loop. Deliberately does **not** fail on Redis-unreachable, and not on an import that fails or lags. |
 | `/metrics` | Prometheus text exposition (below). |
 
 ## Metrics
@@ -498,6 +498,42 @@ so a lost, repeated or unrelated event cannot make a view wrong.
   change is found within the poll interval. This is logged once, not on every
   attempt. A connection that failed is tried again after 1 second, doubling
   up to 30; one that is not permitted is tried again every 5 minutes.
+
+### Readiness and imports
+
+At startup the sidecar reports not ready (`/ready` returns 503) until every
+import with `required: true` is **in sync**: since this process started, a
+pass compared every file of the view with a complete manifest and left the
+view equal to it. An import without `required` never holds readiness.
+
+| Situation | `/healthz` | `/ready` |
+| --- | --- | --- |
+| A required import has not been in sync yet (not published, backend unreachable, a body missing) | 200 | 503 |
+| A required import has only an incomplete manifest. Its files are in the view | 200 | 503 |
+| After a sidecar restart the checkpoint is there, but the view could not be compared and repaired yet | 200 | 503 |
+| Every required import is in sync | 200 | 200 |
+| An optional import is missing or failing | 200 | 200 |
+| After the first sync: the backend fails, an import lags, or its manifest becomes incomplete | 200 | 200 |
+| The publisher of this sidecar is fenced, also after it was ready | 200 | 503 |
+| A classifier reload was refused | 200 | as before |
+| A classifier reload added or changed a required import, after the first sync | 200 | 200 |
+
+The gate latches, like the rest of startup readiness: once every required
+import was in sync, an import that fails later does not take the pod out of
+service. The view keeps its last good copy, the loop keeps trying, and the
+failure and the lag are in the import metrics and their alerts. The same
+holds for a required import that a reload adds to a running sidecar: it does
+not withdraw readiness, and it is reported as not in sync until it is. (A
+reload that would add a required import nobody owns is refused, see "File
+ownership".)
+
+A checkpoint does not count as in sync. It says which manifest was applied
+before the restart, not what is in the view now, so the first check after a
+start always compares every file. If that check fails, every following check
+is a full one until one succeeds.
+
+`/ready` is the sidecar's own. Whether the application waits for it before
+it reads a view is decided by the chart that runs both containers.
 
 **Deletion and restore.** A file leaves a view only when a verified, complete
 manifest does not list it. Nothing else removes a file: not a backend that
