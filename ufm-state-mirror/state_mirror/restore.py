@@ -36,20 +36,23 @@ log = logging.getLogger("state_mirror.restore")
 def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
     """Restore every entry from the install-wide ``store`` (HLD 5.2.3, 5.3.6)."""
     log.info("restore: %d classifier entries", len(classifier))
-    restored, bootstrapped = 0, 0
+    restored, bootstrapped, absent = 0, 0, 0
     written_by = _written_by()
     try:
-        listed = _listed_paths(classifier, store)
+        manifests = _manifests(classifier, store)
     except Exception:
         log.exception("cannot read the export manifests; failing closed")
         return 1
     for entry in classifier.entries:
         handler = make_handler(entry, store, ufm_version, written_by, identity=classifier.identity)
-        handler.listed = listed.get(entry.export)
+        handler.manifest = manifests.get(entry.export)
         try:
             if handler.restore():
                 restored += 1
                 log.info("restored %s", entry.path)
+            elif handler.deleted_by_owner():
+                absent += 1
+                log.info("%s was deleted by its owner; not seeding its baseline", entry.path)
             else:
                 handler.bootstrap()
                 bootstrapped += 1
@@ -57,23 +60,28 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
         except Exception:
             log.exception("restore failed for entry %s; failing closed", entry.path)
             return 1
-    log.info("restore complete: %d restored, %d bootstrapped", restored, bootstrapped)
+    log.info(
+        "restore complete: %d restored, %d bootstrapped, %d left deleted",
+        restored,
+        bootstrapped,
+        absent,
+    )
     return 0
 
 
-def _listed_paths(classifier: Classifier, store: Store) -> dict:
-    """Per export, the paths its manifest lists; ``None`` when it has none yet.
+def _manifests(classifier: Classifier, store: Store) -> dict:
+    """Per export, its manifest; ``None`` when the owner has not written one yet.
 
     The manifest is what the owner last committed. A body that it does not list
     is the body of a deleted file that was not removed yet, so restoring it
-    would bring the file back. Without a manifest (first start, or an ``entries``
-    classifier) everything stored is restored, as before.
+    would bring the file back; a body that it lists has to be in the backend.
+    Without a manifest (first start, or an ``entries`` classifier) everything
+    stored is restored, as before.
     """
-    listed: dict = {}
-    for export in classifier.exports:
-        manifest = read_manifest(store, classifier.identity, export.name)
-        listed[export.name] = None if manifest is None else set(manifest.files)
-    return listed
+    return {
+        export.name: read_manifest(store, classifier.identity, export.name)
+        for export in classifier.exports
+    }
 
 
 def main() -> int:

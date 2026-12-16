@@ -133,6 +133,10 @@ class Manifest:
     state_mirror_version: str
     updated_at: Optional[str] = None
     files: dict[str, ManifestFile] = field(default_factory=dict)
+    # Single-file members the owner deleted and did not publish again. Restore
+    # does not seed these from their baseline: an absent path that is not named
+    # here was never published (a first install, or a member added later).
+    deleted: tuple[str, ...] = ()
 
     def key_of(self, path: str) -> str:
         """Backend key of the body of ``path``."""
@@ -150,8 +154,12 @@ class Manifest:
             if entry.key is not None:
                 item["key"] = entry.key
             files[path] = item
+        payload: dict[str, Any] = {}
+        if self.deleted:
+            payload["deleted"] = sorted(self.deleted)
         return _dumps(
             {
+                **payload,
                 "schema_version": MANIFEST_SCHEMA_VERSION,
                 "deployment_id": self.deployment_id,
                 "owner": self.owner,
@@ -186,6 +194,9 @@ class Manifest:
                 revision=_int(item, "revision", where),
                 key=file_key,
             )
+        deleted = data.get("deleted", [])
+        if not isinstance(deleted, list) or not all(isinstance(p, str) and p for p in deleted):
+            raise PublisherError(f"{key}: 'deleted' must be a list of paths")
         return Manifest(
             deployment_id=_str(data, "deployment_id", key),
             owner=_str(data, "owner", key),
@@ -196,6 +207,7 @@ class Manifest:
             state_mirror_version=data.get("state_mirror_version") or "unknown",
             updated_at=data.get("updated_at"),
             files=files,
+            deleted=tuple(deleted),
         )
 
 
@@ -280,6 +292,10 @@ class _ExportState:
     dirty: bool = False
     # Keys of bodies removed from ``files`` since the last manifest write.
     removed_keys: list[str] = field(default_factory=list)
+    # Paths of single-file members: the only ones restore may seed from a baseline.
+    member_paths: frozenset[str] = frozenset()
+    # Those of them whose delete was observed (``Manifest.deleted``).
+    deleted: set[str] = field(default_factory=set)
 
 
 class Publisher:
@@ -325,6 +341,12 @@ class Publisher:
             for export in classifier.exports
         }
         self._entries = list(classifier.entries)
+        for state in self._exports.values():
+            state.member_paths = frozenset(
+                entry.export_path
+                for entry in self._entries
+                if entry.export == state.export.name and not entry.is_directory
+            )
         self.epoch: Optional[int] = None
         self.fenced = False
         self._record: Optional[PublisherRecord] = None
@@ -414,6 +436,7 @@ class Publisher:
             if manifest is not None:
                 state.files = dict(manifest.files)
                 state.revision = manifest.revision
+                state.deleted = set(manifest.deleted) & state.member_paths
             body = self._manifest(state, epoch, state.revision).to_body()
             written = self._put_control(state.manifest_key, state.stored, body, MANIFEST_HANDLER)
             if written is not None:
@@ -438,6 +461,9 @@ class Publisher:
         if current is None or not current.same_content(entry):
             state.files[file.path] = entry
             state.dirty = True
+        if file.path in state.deleted:
+            state.deleted.discard(file.path)
+            state.dirty = True
         # A file that is published again is no longer waiting to be deleted.
         self._garbage.pop(file.key, None)
         if file.key in state.removed_keys:
@@ -456,6 +482,9 @@ class Publisher:
         for target in targets:
             entry = state.files.pop(target)
             state.removed_keys.append(entry.key or state.export.key_prefix + target)
+            state.dirty = True
+        if path in state.member_paths and path not in state.deleted:
+            state.deleted.add(path)
             state.dirty = True
         return len(targets)
 
@@ -662,6 +691,7 @@ class Publisher:
             state_mirror_version=self._written_by,
             updated_at=wire.utcnow_iso(),
             files=dict(sorted(state.files.items())),
+            deleted=tuple(sorted(state.deleted)),
         )
 
     def _put_control(
