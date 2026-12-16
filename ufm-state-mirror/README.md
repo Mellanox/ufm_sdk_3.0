@@ -62,6 +62,11 @@ The same image runs in two roles inside the UFM pod:
   refused, the log names the export and its file count, and nothing of that
   export is published until it has fewer files. Split a large tree into several
   exports, or use the `redis` backend, which has no such cap.
+  The publisher record fences an old owner pod: once a newer pod holds it, the
+  old one writes no manifest and deletes no body. The check and the delete are
+  two backend calls, so a pod that is replaced during a delete can still remove
+  one body that its replacement has just published again. That window is one
+  backend round trip. Closing it needs a conditional delete in each store.
 
 ## Resilience model
 
