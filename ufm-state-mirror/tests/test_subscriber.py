@@ -48,7 +48,7 @@ class Owner:
             {
                 "schemaVersion": 2,
                 "deploymentId": "fabric-a",
-                "owner": {"type": "ufm"},
+                "owner": "ufm",
                 "exports": [
                     {
                         "name": "conf",
@@ -119,19 +119,20 @@ def _plugin(views, **fields):
     """Classifier of a plugin that imports UFM's ``conf`` into ``<views>/conf``."""
     imported = {
         "name": "ufm-conf",
-        "owner": {"type": "ufm"},
-        "export": "conf",
+        "from": "ufm/conf",
         "destination": str(views / "conf"),
     }
     imported.update(fields)
+    if "export" in imported:
+        imported["from"] = "ufm/" + imported.pop("export")
     classifier = Classifier.from_dict(
         {
             "schemaVersion": 2,
             "deploymentId": "fabric-a",
-            "owner": {"type": "plugin", "name": "warden"},
-            "viewRoots": [str(views)],
+            "owner": "plugin:warden",
             "imports": [imported],
-        }
+        },
+        view_roots=[str(views)],
     )
     return classifier, classifier.imports[0]
 
@@ -207,7 +208,7 @@ class TestImport:
         assert stat.S_IMODE(os.stat(views / "conf" / "tree" / "sub" / "y").st_mode) == 0o600
 
     def test_file_mode_of_the_import_overrides_the_owner_mode(self, owner, views):
-        _run(owner.store, views, fileMode=0o444)
+        _run(owner.store, views, fileMode="0444")
 
         modes = {mode for _digest, mode in _snapshot(views / "conf").values()}
         assert modes == {0o444}
@@ -237,10 +238,10 @@ class TestImport:
         assert os.stat(views / "conf" / "tree" / "x").st_ino == untouched
 
     def test_mode_change_alone_does_not_rewrite_the_file(self, owner, views):
-        _run(owner.store, views, fileMode=0o644)
+        _run(owner.store, views, fileMode="0644")
         inode = os.stat(views / "conf" / "a.conf").st_ino
 
-        result = _run(owner.store, views, fileMode=0o400)
+        result = _run(owner.store, views, fileMode="0400")
 
         assert not result.changed
         info = os.stat(views / "conf" / "a.conf")
@@ -783,7 +784,7 @@ class TestIncompleteManifest:
             {
                 "schemaVersion": 2,
                 "deploymentId": "fabric-a",
-                "owner": {"type": "ufm"},
+                "owner": "ufm",
                 "exports": [
                     {
                         "name": "other",
@@ -809,7 +810,7 @@ class TestIncompleteManifest:
             {
                 "schemaVersion": 2,
                 "deploymentId": "fabric-a",
-                "owner": {"type": "ufm"},
+                "owner": "ufm",
                 "exports": [
                     {
                         "name": "conf",

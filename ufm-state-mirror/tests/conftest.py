@@ -18,6 +18,7 @@ import re
 
 import pytest
 
+from state_mirror.classifier import VIEW_ROOTS_ENV
 from state_mirror.store import ConfigMapStore, RedisStore
 
 
@@ -188,6 +189,12 @@ class FakeRedis:
                     if channel in session.channels:
                         session.queue.put({"type": "message", "channel": channel, "data": payload})
         return 1
+
+
+@pytest.fixture(autouse=True)
+def _view_roots(tmp_path, monkeypatch):
+    """The view root a chart would set: the ``views`` directory of the test."""
+    monkeypatch.setenv(VIEW_ROOTS_ENV, str(tmp_path / "views"))
 
 
 @pytest.fixture

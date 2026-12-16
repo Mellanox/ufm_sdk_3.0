@@ -30,7 +30,7 @@ def _classifier(deployment="fabric-a", owner=None):
         {
             "schemaVersion": 2,
             "deploymentId": deployment,
-            "owner": owner or {"type": "ufm"},
+            "owner": owner or "ufm",
             "exports": [
                 {
                     "name": "conf",
@@ -120,14 +120,14 @@ class TestInventory:
 
     def test_applies_only_to_the_ufm_owner_of_a_version_2_classifier(self):
         assert inventory.applies(_classifier())
-        assert not inventory.applies(_classifier(owner={"type": "plugin", "name": "ndt"}))
+        assert not inventory.applies(_classifier(owner="plugin:ndt"))
         entries = Classifier.from_dict(
             {"entries": [{"path": "/opt/ufm/files/a", "handler": "blob", "redis_key": "ufm:a"}]}
         )
         assert not inventory.applies(entries)
 
     def test_run_skips_a_plugin(self, store):
-        plugin = _classifier(owner={"type": "plugin", "name": "ndt"})
+        plugin = _classifier(owner="plugin:ndt")
         assert inventory.run(plugin, store) is None
 
     def test_report_configmap_is_written(self, store, fake_redis):

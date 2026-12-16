@@ -625,20 +625,17 @@ class TestReadiness:
             {
                 "schemaVersion": 2,
                 "deploymentId": "fabric-a",
-                "owner": {"type": "plugin", "name": "warden"},
-                "viewRoots": [str(views)],
+                "owner": "plugin:warden",
                 "imports": [
                     {
                         "name": "ufm-conf",
-                        "owner": {"type": "ufm"},
-                        "export": "conf",
+                        "from": "ufm/conf",
                         "destination": str(views / "conf"),
                         "required": True,
                     },
                     {
                         "name": "ufm-missing",
-                        "owner": {"type": "ufm"},
-                        "export": "missing",
+                        "from": "ufm/missing",
                         "destination": str(views / "missing"),
                         "required": True,
                     },
@@ -1265,8 +1262,7 @@ class TestReload:
         classifier, _imported = _plugin(views)
         doc_import = {
             "name": "ufm-tree",
-            "owner": {"type": "ufm"},
-            "export": "conf",
+            "from": "ufm/conf",
             "destination": str(views / "tree-only"),
             "include": ["tree"],
         }
@@ -1274,13 +1270,11 @@ class TestReload:
             {
                 "schemaVersion": 2,
                 "deploymentId": "fabric-a",
-                "owner": {"type": "plugin", "name": "warden"},
-                "viewRoots": [str(views)],
+                "owner": "plugin:warden",
                 "imports": [
                     {
                         "name": "ufm-conf",
-                        "owner": {"type": "ufm"},
-                        "export": "conf",
+                        "from": "ufm/conf",
                         "destination": str(views / "conf"),
                     },
                     doc_import,

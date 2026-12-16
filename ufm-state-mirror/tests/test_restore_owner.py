@@ -47,7 +47,7 @@ def _classifier(root, members):
         {
             "schemaVersion": 2,
             "deploymentId": "fabric-a",
-            "owner": {"type": "plugin", "name": "ndt"},
+            "owner": "plugin:ndt",
             "exports": [
                 {
                     "name": "config",

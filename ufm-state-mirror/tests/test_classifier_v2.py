@@ -399,11 +399,12 @@ class TestValidationErrors:
     @pytest.mark.parametrize("destination", ["/config", "/config/opensm"])
     def test_06_import_destination_inside_an_export(self, destination):
         doc = _plugin_doc(imports=[_import(destination=destination)])
-        _rejects(doc, "overlaps '/config', which export 'config' publishes", ["/config"])
+        _rejects(doc, "overlaps '/config', which export 'config' publishes", ["/"])
 
     def test_06_export_inside_an_import_destination(self):
-        doc = _plugin_doc(imports=[_import(destination="/")])
-        _rejects(doc, "overlaps '/config', which export 'config' publishes", ["/"])
+        doc = _plugin_doc(imports=[_import(destination="/config")])
+        doc["exports"][0]["root"] = "/config/sub"
+        _rejects(doc, "overlaps '/config/sub', which export 'config' publishes", ["/"])
 
     # 7 -- schemaVersion is missing or is not 2 while exports or imports is present.
     @pytest.mark.parametrize("version", [None, 1, "2", True])
@@ -574,7 +575,7 @@ class TestValidationErrors:
     def test_16_destination_outside_view_roots(self):
         _rejects(
             _plugin_doc(imports=[_import(destination="/opt/ufm/files/conf/telemetry")]),
-            "is not inside any view root \\(STATE_MIRROR_VIEW_ROOTS: /opt/ufm/files/conf/opensm\\)",
+            "is not inside any view root \\(STATE_MIRROR_VIEW_ROOTS: /views\\)",
         )
 
     def test_16_no_view_roots(self, monkeypatch):
@@ -587,8 +588,8 @@ class TestValidationErrors:
         _rejects(_plugin_doc(), "STATE_MIRROR_VIEW_ROOTS: 'view root' 'views' must be", ["views"])
 
     def test_16_view_roots_are_read_from_the_environment(self, monkeypatch):
-        monkeypatch.setenv(VIEW_ROOTS_ENV, f"/views{os.pathsep}{VIEW}")
-        assert Classifier.from_dict(_plugin_doc()).view_roots == ("/views", VIEW)
+        monkeypatch.setenv(VIEW_ROOTS_ENV, f"/views{os.pathsep}/other")
+        assert Classifier.from_dict(_plugin_doc()).view_roots == ("/views", "/other")
 
     def test_16_view_roots_are_not_a_classifier_field(self):
         _rejects(
@@ -709,10 +710,6 @@ class TestValidationErrors:
             "import 'opensm-config': unknown field 'requred'",
         )
 
-    def test_21_unknown_notify_field(self):
-        doc = _plugin_doc(imports=[_import(notify={"retries": 3})])
-        _rejects(doc, "notify: unknown field 'retries'")
-
     # 22 -- an import destination is a view root itself, or is inside the
     # directory of the view root that the sidecar keeps for staging.
     def test_22_destination_is_a_view_root(self):
@@ -722,10 +719,10 @@ class TestValidationErrors:
         )
 
     def test_22_destination_is_another_view_root(self):
-        doc = _plugin_doc(
-            viewRoots=[VIEW_ROOT, "/views/nested"], imports=[_import(destination="/views/nested")]
+        doc = _plugin_doc(imports=[_import(destination="/views/nested")])
+        _rejects(
+            doc, "destination '/views/nested' is a view root itself", [VIEW_ROOT, "/views/nested"]
         )
-        _rejects(doc, "destination '/views/nested' is a view root itself")
 
     @pytest.mark.parametrize("destination", ["/views/.state-mirror", "/views/.state-mirror/x"])
     def test_22_destination_inside_the_reserved_directory(self, destination):

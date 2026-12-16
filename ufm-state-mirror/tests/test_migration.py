@@ -212,18 +212,17 @@ def import_all(store, views):
         {
             "schemaVersion": 2,
             "deploymentId": "fabric-a",
-            "owner": {"type": "plugin", "name": "warden"},
-            "viewRoots": [str(views)],
+            "owner": "plugin:warden",
             "imports": [
                 {
                     "name": name,
-                    "owner": {"type": "ufm"},
-                    "export": name,
+                    "from": f"ufm/{name}",
                     "destination": str(views / name),
                 }
                 for name in ("conf", "tree")
             ],
-        }
+        },
+        view_roots=[str(views)],
     )
     return [import_once(store, classifier, imported) for imported in classifier.imports]
 
