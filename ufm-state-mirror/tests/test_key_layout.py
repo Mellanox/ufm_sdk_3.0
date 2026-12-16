@@ -17,7 +17,7 @@ import shutil
 import pytest
 
 from state_mirror import keys, restore, wire
-from state_mirror.classifier import Classifier, Entry
+from state_mirror.classifier import Classifier, Entry, Handler
 from state_mirror.handlers import make_handler
 from state_mirror.store import (
     DEPLOYMENT_LABEL,
@@ -419,3 +419,138 @@ class TestExportRootBoundary:
         (root / "sub").symlink_to(outside, target_is_directory=True)
         assert restore.run(classifier, any_store, UFM_VERSION) == 1
         assert list(outside.iterdir()) == []
+
+    def test_restore_does_not_follow_a_planted_temporary_file(self, any_store, tmp_path):
+        root = tmp_path / "config"
+        outside = tmp_path / "outside.conf"
+        outside.write_text("keep me")
+        (root / "sub").mkdir(parents=True)
+        (root / "sub" / "seed.conf").write_text("stored")
+        (root / "opensm.conf").write_text("first")
+        classifier = self._classifier(root)
+        _mirror(classifier, any_store)
+
+        shutil.rmtree(root)
+        (root / "sub").mkdir(parents=True)
+        for name in ("opensm.conf", "sub/seed.conf"):
+            (root / f"{name}.statemirror.tmp").symlink_to(outside)
+        assert restore.run(classifier, any_store, UFM_VERSION) == 0
+
+        assert outside.read_text() == "keep me"
+        for name, text in (("opensm.conf", "first"), ("sub/seed.conf", "stored")):
+            assert not (root / name).is_symlink()
+            assert (root / name).read_text() == text
+
+    def test_baseline_does_not_truncate_a_file_behind_a_planted_temporary_file(
+        self, any_store, tmp_path
+    ):
+        root = tmp_path / "config"
+        outside = tmp_path / "outside.conf"
+        outside.write_text("keep me")
+        (root / "sub").mkdir(parents=True)
+        for name in ("opensm.conf", "sub/seed.conf"):
+            (root / f"{name}.statemirror.tmp").symlink_to(outside)
+
+        assert restore.run(self._classifier(root, baseline="empty"), any_store, UFM_VERSION) == 0
+
+        assert outside.read_text() == "keep me"
+        assert not (root / "sub" / "seed.conf").is_symlink()
+        assert (root / "sub" / "seed.conf").read_bytes() == b""
+
+    def test_no_temporary_file_is_left_behind(self, any_store, tmp_path):
+        root = tmp_path / "config"
+        (root / "sub").mkdir(parents=True)
+        (root / "sub" / "seed.conf").write_text("stored")
+        (root / "opensm.conf").write_text("first")
+        classifier = self._classifier(root)
+        _mirror(classifier, any_store)
+        shutil.rmtree(root)
+        (root / "sub").mkdir(parents=True)
+
+        assert restore.run(classifier, any_store, UFM_VERSION) == 0
+
+        assert not list(root.rglob("*.statemirror.tmp"))
+
+    @pytest.mark.parametrize("cwd", ["root", "elsewhere"])
+    def test_a_file_directly_under_the_filesystem_root_does_not_depend_on_the_cwd(
+        self, any_store, tmp_path, monkeypatch, cwd
+    ):
+        """The root of ``/config.json`` is ``/``, not the working directory."""
+        monkeypatch.chdir("/" if cwd == "root" else tmp_path)
+        entry = Entry(
+            path="/config.json",
+            handler=Handler.BLOB,
+            redis_key="k",
+            export="conf",
+            export_path="config.json",
+        )
+        handler = make_handler(entry, any_store, UFM_VERSION, WRITTEN_BY)
+
+        handler.check_inside_export_root()  # does not raise
+
+    def test_old_key_of_a_directory_is_restored_inside_the_export_only(self, any_store, tmp_path):
+        root = tmp_path / "config"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (root / "sub" / "tree").mkdir(parents=True)
+        (root / "sub" / "tree" / "one.conf").write_text("old")
+        old = Classifier.from_dict(
+            {
+                "entries": [
+                    {
+                        "path": str(root / "sub" / "tree"),
+                        "handler": "directory",
+                        "redis_key_prefix": "old:tree:",
+                        "recursive": True,
+                    }
+                ]
+            }
+        )
+        for entry in old.entries:
+            assert make_handler(entry, any_store, UFM_VERSION, WRITTEN_BY).mirror().succeeded
+        classifier = _directory_classifier(
+            root,
+            [
+                {
+                    "path": "sub/tree",
+                    "handler": "directory",
+                    "recursive": True,
+                    "legacyKey": "old:tree:",
+                }
+            ],
+        )
+
+        shutil.rmtree(root / "sub")
+        (root / "sub").symlink_to(outside, target_is_directory=True)
+
+        assert restore.run(classifier, any_store, UFM_VERSION) == 1
+        assert list(outside.rglob("*")) == []
+
+    def test_old_key_of_a_file_is_restored_inside_the_export_only(self, any_store, tmp_path):
+        root = tmp_path / "config"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (root / "sub").mkdir(parents=True)
+        (root / "sub" / "one.conf").write_text("old")
+        old = Classifier.from_dict(
+            {
+                "entries": [
+                    {
+                        "path": str(root / "sub" / "one.conf"),
+                        "handler": "blob",
+                        "redis_key": "old:one",
+                    }
+                ]
+            }
+        )
+        for entry in old.entries:
+            assert make_handler(entry, any_store, UFM_VERSION, WRITTEN_BY).mirror().succeeded
+        classifier = _directory_classifier(
+            root, [{"path": "sub/one.conf", "handler": "blob", "legacyKey": "old:one"}]
+        )
+
+        shutil.rmtree(root / "sub")
+        (root / "sub").symlink_to(outside, target_is_directory=True)
+
+        assert restore.run(classifier, any_store, UFM_VERSION) == 1
+        assert list(outside.rglob("*")) == []
