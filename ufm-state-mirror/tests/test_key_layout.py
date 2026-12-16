@@ -457,6 +457,35 @@ class TestExportRootBoundary:
         assert not (root / "sub" / "seed.conf").is_symlink()
         assert (root / "sub" / "seed.conf").read_bytes() == b""
 
+    def test_file_with_a_name_near_the_filesystem_limit_is_restored(self, any_store, tmp_path):
+        """The temporary name must not be the file's name plus a suffix."""
+        name = "n" * 240 + ".conf"
+        root = tmp_path / "config"
+        root.mkdir()
+        (root / name).write_text("long")
+        classifier = Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [
+                    {
+                        "name": "conf",
+                        "root": str(root),
+                        "sharedRoot": "/opt/ufm/files/conf",
+                        "members": [{"path": name, "handler": "blob"}],
+                    }
+                ],
+            }
+        )
+        _mirror(classifier, any_store)
+        (root / name).unlink()
+
+        assert restore.run(classifier, any_store, UFM_VERSION) == 0
+
+        assert (root / name).read_text() == "long"
+        assert [path.name for path in root.iterdir()] == [name]
+
     def test_no_temporary_file_is_left_behind(self, any_store, tmp_path):
         root = tmp_path / "config"
         (root / "sub").mkdir(parents=True)

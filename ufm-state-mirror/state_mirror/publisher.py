@@ -286,6 +286,11 @@ def _manifest_of(stored: tuple[bytes, wire.Meta], identity: wire.Identity, expor
     return manifest
 
 
+def _legacy_members(export: Export) -> frozenset:
+    """The members of ``export`` that name an old key, with the root they are under."""
+    return frozenset((export.root, member) for member in export.members if member.legacy_key)
+
+
 def _member_paths(classifier: Classifier, export: str) -> frozenset[str]:
     """Paths of the single-file members of ``export`` (see ``Manifest.deleted``)."""
     return frozenset(
@@ -380,10 +385,13 @@ class Publisher:
         # Exports that a reload removed and whose manifest still lists files.
         # Their manifest is written once more, with no files, and then forgotten.
         self._retired: dict[str, _ExportState] = {}
-        # Exports this pod was started with: restore read their old keys. An
-        # export that a reload adds later was not restored, so its migration
-        # cannot be completed by this pod (see ``complete_migration``).
-        self._at_start = frozenset(self._exports)
+        # The members with an old key that this pod was started with: restore
+        # read those old keys. One that a reload adds later (in a new export or
+        # in one that was there) was not restored, so the migration of its
+        # export cannot be completed by this pod (see ``complete_migration``).
+        self._restored_at_start = {
+            name: _legacy_members(state.export) for name, state in self._exports.items()
+        }
         self._entries = list(classifier.entries)
         for state in self._exports.values():
             state.member_paths = _member_paths(classifier, state.export.name)
@@ -584,13 +592,14 @@ class Publisher:
             state.retired = False
             self._narrow(state, wanted[name])
             self._exports[name] = state
-            if name not in self._at_start and state.has_legacy_keys and not state.legacy_migrated:
+        self._entries = list(classifier.entries)
+        for name, state in sorted(self._exports.items()):
+            if self._not_restored(name, state) and not state.legacy_migrated:
                 log.warning(
-                    "export %s was added while running and names old keys (legacyKey); they "
-                    "are read at the next pod start, and its migration completes after that",
+                    "export %s got old keys (legacyKey) while running; they are read at the "
+                    "next pod start, and its migration completes after that",
                     name,
                 )
-        self._entries = list(classifier.entries)
         for name, state in self._exports.items():
             # A member added here is recorded when it is deleted later; the
             # record of a member that is gone leaves the manifest.
@@ -700,21 +709,28 @@ class Publisher:
         manifest that carries the mark on, restore reads only this owner's own
         keys. The old keys are left as they are, for a rollback.
 
-        An export that a reload added while running is left out. Its old keys
-        were not restored into this pod, so a file that exists only there is
-        not local and was not copied. It stays pending until the next pod
-        start, where restore reads the old keys first.
+        An export that got an old key by a reload while running is left out,
+        whether the reload added the export or only a member (or a
+        ``legacyKey``) of it. That old key was not restored into this pod, so a
+        file that exists only there is not local and was not copied. The
+        export stays pending until the next pod start, where restore reads
+        the old keys first.
         """
         marked = []
         for name, state in sorted(self._exports.items()):
             if not state.has_legacy_keys or state.legacy_migrated:
                 continue
-            if name not in self._at_start:
+            if self._not_restored(name, state):
                 continue
             state.legacy_migrated = True
             state.dirty = True
             marked.append(name)
         return marked
+
+    def _not_restored(self, name: str, state: _ExportState) -> bool:
+        """Whether ``state`` names an old key that restore did not read at pod start."""
+        restored = self._restored_at_start.get(name, frozenset())
+        return bool(_legacy_members(state.export) - restored)
 
     # --- commit: write the manifests ---------------------------------------
 
