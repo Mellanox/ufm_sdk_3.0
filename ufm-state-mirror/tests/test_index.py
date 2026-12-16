@@ -40,7 +40,7 @@ from state_mirror.index import (
 )
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import Publisher, PublisherRecord, read_manifest
-from state_mirror.reload import ClassifierFile
+from state_mirror.reload import ClassifierFile, ReloadRejected
 
 UFM_VERSION = "7.0.1"
 WRITTEN_BY = "state-mirror:test"
@@ -491,6 +491,35 @@ class TestUfmPriority:
         plugin.mirror.full_scan()
         assert any_store.get("ufm:fabric-a:owner:plugin:pdr:pdr:a.conf")[0] == b"pdr"
 
+    def test_rejected_export_stops_even_when_the_switch_fails(self, any_store, tree, caplog):
+        """The watches of the remaining entries cannot be set up after the takeover."""
+        plugin = _plugin(tree, any_store, PDR)
+        plugin.start()
+        _ufm(tree, any_store).start()
+        switch = plugin.mirror.reload
+
+        def cannot_watch(_classifier):
+            raise ReloadRejected("cannot watch every path of the new classifier")
+
+        plugin.mirror.reload = cannot_watch
+        assert plugin.mirror.apply_claims() is None
+
+        assert plugin.ready() == 503
+        assert 'state_mirror_claim_conflict{export="pdr"} 1' in plugin.metrics()
+        assert "stopped publishing 1 entry of rejected export(s) pdr" in caplog.text
+        (tree / "pdr" / "a.conf").write_bytes(b"changed after the rejection")
+        entry = plugin.mirror._resolver.resolve(str(tree / "pdr" / "a.conf"))
+        plugin.mirror._mark_dirty(entry)
+        plugin.mirror.drain_once(now=0.0, rate_limited=False)
+        plugin.mirror.full_scan()
+        assert any_store.get("ufm:fabric-a:owner:plugin:pdr:pdr:a.conf")[0] == b"pdr"
+
+        # The next claim check completes the switch.
+        plugin.mirror.reload = switch
+        assert plugin.mirror.apply_claims() is False
+        plugin.mirror.full_scan()
+        assert plugin.files("pdr") == []
+
     def test_plugin_cannot_take_a_path_from_ufm(self, any_store, tree):
         ufm = _ufm(tree, any_store)
         ufm.start()
@@ -698,6 +727,35 @@ class TestUnusableIndex:
         any_store.get = real
         assert sidecar.start()
         assert sidecar.files("conf") == ["a.conf"]
+
+
+class TestClassifierCorrectedDuringStartup:
+    def test_removing_the_rejected_export_lets_the_sidecar_start(self, any_store, tree):
+        assert _plugin(tree, any_store, PDR).start()
+        free = _export(tree, "other", "/opt/ufm/files/conf/plugins/tfs")
+        second = _plugin(tree, any_store, TFS, exports=[_export(tree, "tfs", SHARED), free])
+        assert not second.start()
+        assert second.ready() == 503
+
+        # The operator takes the conflicting export out of the mounted file.
+        second.path.write_text(yaml.safe_dump(_doc(TFS, [free])))
+
+        assert second.start()
+        assert second.ready() == 200
+        assert second.files("other") == ["a.conf"]
+        assert second.files("tfs") is None
+        assert sorted(_index(any_store).exports) == ["plugin:pdr/pdr", "plugin:tfs/other"]
+
+    def test_file_that_still_conflicts_keeps_the_sidecar_waiting(self, any_store, tree):
+        assert _plugin(tree, any_store, PDR).start()
+        second = _plugin(tree, any_store, TFS)
+        assert not second.start()
+
+        second.path.write_text(yaml.safe_dump(_doc(TFS, [_export(tree, "tfs-2", SHARED)])))
+
+        assert not second.start()
+        assert second.ready() == 503
+        assert not second.publisher.started
 
 
 class TestStartupRetriesStayAlive:
