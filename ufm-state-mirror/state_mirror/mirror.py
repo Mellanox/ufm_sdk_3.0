@@ -584,8 +584,11 @@ class Mirror:
 
     # --- classifier reload ---------------------------------------------------
 
-    def check_classifier(self, now: float | None = None) -> bool:
+    def check_classifier(self, now: float | None = None, scan: bool = True) -> bool:
         """Apply a changed classifier file; return whether one was applied.
+
+        ``scan`` publishes what the change added at once. A startup attempt
+        passes ``False``: its own scan follows, after the publisher has started.
 
         A file that cannot be read, is not a valid classifier, or cannot be
         applied to a running sidecar is refused: the previous classifier stays
@@ -642,8 +645,9 @@ class Mirror:
             len(classifier),
             len(classifier.exports),
         )
-        # Publish what the change added now, not at the next periodic scan.
-        self.full_scan()
+        if scan:
+            # Publish what the change added now, not at the next periodic scan.
+            self.full_scan()
         return True
 
     def _refuse(self, change: ClassifierChange | None, why: str) -> None:
@@ -671,18 +675,56 @@ class Mirror:
             return True
         try:
             result = self._claims.claim(self._declared)
+        except Exception as exc:
+            self._claim_failed(exc, "ownership claim failed [%s]; will retry")
+            return None
+        try:
             active = active_classifier(self._declared, result)
             if {e.name for e in active.exports} != {e.name for e in self._classifier.exports}:
                 self.reload(active)
         except Exception as exc:
-            reason = _reason(exc)
-            log.exception("ownership claim failed [%s]; will retry", reason)
-            self.state.record_error(
-                reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
-            )
+            # The index has the answer; only the switch to it failed. A rejected
+            # export must stop now and be shown, whatever stopped the switch.
+            self._claim_failed(exc, "cannot switch to the accepted exports [%s]; will retry")
+            self._stop_exports(set(result.rejected))
+            self._report_claims(result)
             return None
         self._report_claims(result)
         return not result.blocking
+
+    def _claim_failed(self, exc: Exception, message: str) -> None:
+        reason = _reason(exc)
+        log.exception(message, reason)
+        self.state.record_error(
+            reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
+        )
+
+    def _stop_exports(self, names: set[str]) -> None:
+        """Stop publishing the exports ``names`` without a reload.
+
+        Used when the reload that would drop them failed. Their handlers go, so
+        no event and no scan writes them again; their watches and manifests
+        stay as they are until a later claim check completes the reload.
+        """
+        with self._lock:
+            handlers = [h for h in self._handlers if h.entry.export not in names]
+            stopped = len(self._handlers) - len(handlers)
+            if not stopped:
+                return
+            self._handlers = handlers
+            self._by_path = {h.entry.path: h for h in handlers}
+            self._dirty &= set(self._by_path)
+            self._pending_deletes = {
+                key: pending
+                for key, pending in self._pending_deletes.items()
+                if pending[0] in self._by_path
+            }
+        log.error(
+            "stopped publishing %d entr%s of rejected export(s) %s",
+            stopped,
+            "y" if stopped == 1 else "ies",
+            ", ".join(sorted(names)),
+        )
 
     def _report_claims(self, result: ClaimResult) -> None:
         new = set(result.rejected) - self._conflicts
@@ -881,6 +923,10 @@ class Mirror:
             self.state.mark_watching(True, all_required_armed=True)
         if not watchers_ok:
             watchers_ok = self.start_watching()
+        # A sidecar held here by a rejected claim never reaches the loop that
+        # reads the classifier file, so read it here: the operator can then
+        # correct the classifier without restarting the pod.
+        self.check_classifier(scan=False)
         claims_ok = self.apply_claims()
         if claims_ok is None:
             return self._startup_waits()
