@@ -110,6 +110,8 @@ class HealthState:
         # Exports that restore still reads from the keys of the ``entries``
         # classifier, because they were not yet published completely (1.3).
         self.legacy_migration_pending = 0
+        # Old keys that no export takes over (inventory of the migration, UFM only).
+        self.legacy_uncovered_keys = 0
         self.classifier_reloads_total = 0
         self.classifier_reload_failures_total = 0
         self.classifier_reload_failed = False
@@ -161,6 +163,10 @@ class HealthState:
     def set_legacy_migration_pending(self, exports: int) -> None:
         with self._lock:
             self.legacy_migration_pending = exports
+
+    def set_legacy_uncovered_keys(self, objects: int) -> None:
+        with self._lock:
+            self.legacy_uncovered_keys = objects
 
     def set_export_revision(self, export: str, revision: int) -> None:
         with self._lock:
@@ -612,6 +618,11 @@ def render_metrics(state: HealthState, now: float | None = None) -> str:
         "state_mirror_legacy_migration_pending",
         "Exports whose restore still reads the keys of the entries classifier",
         snap["legacy_migration_pending"],
+    )
+    gauge(
+        "state_mirror_legacy_uncovered_keys",
+        "Stored objects of the entries classifier that no export takes over (kept, not read)",
+        snap["legacy_uncovered_keys"],
     )
     counter(
         "state_mirror_classifier_reloads_total",
