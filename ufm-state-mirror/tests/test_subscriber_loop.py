@@ -1,0 +1,690 @@
+#
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# This software product is a proprietary product of Nvidia Corporation and its affiliates
+# (the "Company") and all right, title, and interest in and to the software
+# product, including all associated intellectual property rights, are and
+# shall remain exclusively with the Company.
+#
+# This software product is governed by the End User License Agreement
+# provided with the software product.
+#
+
+"""The loop that keeps a view up to date: poll, full check and checkpoint.
+
+A real publisher (UFM) writes the export, as in ``test_subscriber``. The loop is
+driven by ``run_once`` with a time the test sets; two tests run the real thread.
+Every test that takes ``any_store`` runs on both backends.
+"""
+
+import json
+import logging
+import os
+import time
+
+import pytest
+import test_subscriber
+from test_subscriber import (
+    MANIFEST_KEY,
+    PREFIX,
+    UFM,
+    Owner,
+    _plugin,
+    _rewrite_body,
+    _rewrite_manifest,
+    _snapshot,
+)
+
+from state_mirror import subscriber, subscriber_loop, wire
+from state_mirror.classifier import Classifier
+from state_mirror.health import HealthState
+from state_mirror.mirror import Mirror
+from state_mirror.publisher import read_manifest
+from state_mirror.subscriber_loop import Subscriber, checkpoint_path, subscriber_from_env
+
+# The publishing UFM pod and the view volume, as in test_subscriber.
+owner = test_subscriber.owner
+views = test_subscriber.views
+
+POLL = 2.0
+FULL = 60.0
+
+
+def _subscriber(store, views, **fields):
+    classifier, _imported = _plugin(views, **fields)
+    return Subscriber(
+        classifier,
+        store,
+        poll_interval_s=POLL,
+        reconcile_interval_s=FULL,
+        sleep=lambda _seconds: None,
+    )
+
+
+def _status(sub):
+    return sub.status()["ufm-conf"]
+
+
+def _applied(owner):
+    manifest = read_manifest(owner.store, UFM, "conf")
+    return manifest.epoch, manifest.revision
+
+
+def _loop_records(caplog):
+    """What the loop logged; other modules log during a publish as well."""
+    return [record for record in caplog.records if record.name == "state_mirror.subscriber_loop"]
+
+
+def _checkpoint(views):
+    with open(checkpoint_path(str(views), "ufm-conf")) as handle:
+        return json.load(handle)
+
+
+class _CountingStore:
+    """Passes everything to a store and records the keys that were read."""
+
+    def __init__(self, store):
+        self._store = store
+        self.read = []
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    def get(self, key):
+        self.read.append(key)
+        return self._store.get(key)
+
+
+class _DownStore:
+    """A store whose reads fail while ``down`` is set."""
+
+    def __init__(self, store):
+        self._store = store
+        self.down = False
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    def get(self, key):
+        if self.down:
+            raise wire.WireError(f"{key}: read failed", reason="connection")
+        return self._store.get(key)
+
+
+class TestPolling:
+    def test_first_check_fills_the_view(self, owner, views):
+        sub = _subscriber(owner.store, views)
+
+        sub.run_once(now=0.0)
+
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+        status = _status(sub)
+        assert (status.applied, status.failure, status.passes_total) == (_applied(owner), None, 1)
+
+    def test_change_at_the_owner_is_in_the_view_at_the_next_poll(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        (owner.root / "a.conf").write_bytes(b"two")
+        (owner.root / "tree" / "new").write_bytes(b"new")
+        owner.delete("tree/x")
+
+        sub.run_once(now=POLL)
+
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+        assert _status(sub).applied == _applied(owner)
+
+    def test_unchanged_manifest_reads_nothing_but_the_manifest(self, owner, views):
+        store = _CountingStore(owner.store)
+        sub = _subscriber(store, views)
+        sub.run_once(now=0.0)
+        store.read.clear()
+
+        sub.run_once(now=POLL)
+
+        assert store.read == [MANIFEST_KEY]
+        status = _status(sub)
+        assert (status.passes_total, status.unchanged_checks_total) == (1, 1)
+
+    def test_change_seen_twice_is_applied_once(self, owner, views):
+        """Once by an event (a wake-up) and once by the poll."""
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+
+        sub.wake("ufm-conf")
+        sub.run_once(now=0.1)
+        inode = os.stat(views / "conf" / "a.conf").st_ino
+        sub.run_once(now=POLL)
+
+        status = _status(sub)
+        assert (status.passes_total, status.unchanged_checks_total) == (2, 1)
+        assert os.stat(views / "conf" / "a.conf").st_ino == inode
+
+    def test_thread_brings_a_change_into_the_view_within_the_poll_interval(self, owner, views):
+        classifier, _imported = _plugin(views)
+        sub = Subscriber(classifier, owner.store, poll_interval_s=0.05, reconcile_interval_s=30.0)
+        sub.start()
+        try:
+            _wait(lambda: _snapshot(views / "conf") == _snapshot(owner.root))
+            (owner.root / "a.conf").write_bytes(b"two")
+            owner.publish()
+            _wait(lambda: (views / "conf" / "a.conf").read_bytes() == b"two")
+        finally:
+            sub.stop()
+
+    def test_wake_runs_a_check_without_waiting_for_the_poll(self, owner, views):
+        classifier, _imported = _plugin(views)
+        sub = Subscriber(
+            classifier, owner.store, poll_interval_s=3600.0, reconcile_interval_s=7200.0
+        )
+        sub.start()
+        try:
+            _wait(lambda: _status(sub).passes_total == 1)
+            (owner.root / "a.conf").write_bytes(b"two")
+            owner.publish()
+            sub.wake("ufm-conf")
+            _wait(lambda: (views / "conf" / "a.conf").read_bytes() == b"two")
+        finally:
+            sub.stop()
+
+
+def _wait(condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if condition():
+                return
+        except OSError:
+            pass
+        time.sleep(0.01)
+    raise AssertionError("the condition did not become true in time")
+
+
+class TestFullCheck:
+    def test_file_changed_by_hand_is_repaired_by_the_full_check_only(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        (views / "conf" / "a.conf").write_bytes(b"edited")
+        (views / "conf" / "tree" / "x").unlink()
+        (views / "conf" / "stray").write_bytes(b"stray")
+
+        sub.run_once(now=FULL - POLL)
+        assert (views / "conf" / "a.conf").read_bytes() == b"edited"
+
+        sub.run_once(now=FULL)
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+
+    def test_full_check_of_a_correct_view_rewrites_nothing(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        before = {p: os.stat(views / "conf" / p).st_ino for p in _snapshot(views / "conf")}
+
+        sub.run_once(now=FULL)
+
+        after = {p: os.stat(views / "conf" / p).st_ino for p in _snapshot(views / "conf")}
+        assert after == before
+        assert _status(sub).passes_total == 2
+
+    def test_wake_for_a_full_check_repairs_a_view_whose_manifest_did_not_change(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        (views / "conf" / "tree" / "x").unlink()
+
+        sub.wake("ufm-conf")
+        sub.run_once(now=POLL)
+        assert not (views / "conf" / "tree" / "x").exists()
+
+        sub.wake("ufm-conf", full=True)
+        sub.run_once(now=2 * POLL)
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+        # Asked for once: the next check is a poll again.
+        (views / "conf" / "tree" / "x").unlink()
+        sub.run_once(now=3 * POLL)
+        assert not (views / "conf" / "tree" / "x").exists()
+
+    def test_wake_for_a_full_check_of_every_import(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        (views / "conf" / "a.conf").write_bytes(b"edited")
+
+        sub.wake(full=True)
+        sub.run_once(now=POLL)
+
+        assert (views / "conf" / "a.conf").read_bytes() == b"one"
+
+    def test_full_check_that_failed_is_repeated_at_the_next_poll(self, owner, views):
+        """A poll that finds the manifest unchanged does not stand in for it."""
+        _subscriber(owner.store, views).run_once(now=0.0)
+        # The sidecar restarts; the view and its checkpoint are still there.
+        sub = _subscriber(owner.store, views)
+        (views / "conf" / "tree" / "x").unlink()
+        body = owner.store.get(PREFIX + "tree/x")
+        owner.store.delete(PREFIX + "tree/x")
+
+        sub.run_once(now=0.0)
+        assert _status(sub).failure == subscriber.REASON_BODY_MISSING
+        sub.run_once(now=POLL)
+        assert _status(sub).failure == subscriber.REASON_BODY_MISSING
+        assert _status(sub).last_success_at is None
+
+        owner.store.put(PREFIX + "tree/x", *body)
+        sub.run_once(now=2 * POLL)
+        assert _status(sub).failure is None
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+
+    def test_wake_by_the_key_of_a_manifest(self, owner, views):
+        sub = _subscriber(owner.store, views)
+
+        assert sub.manifest_keys() == {MANIFEST_KEY}
+        assert sub.wake_manifest(MANIFEST_KEY) is True
+        assert sub.wake_manifest(MANIFEST_KEY + "-other") is False
+
+    def test_next_full_check_is_one_interval_after_the_last(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        sub.run_once(now=FULL)
+        (views / "conf" / "a.conf").write_bytes(b"edited")
+
+        sub.run_once(now=2 * FULL - POLL)
+        assert (views / "conf" / "a.conf").read_bytes() == b"edited"
+        sub.run_once(now=2 * FULL)
+        assert (views / "conf" / "a.conf").read_bytes() == b"one"
+
+
+class TestIntervals:
+    def test_intervals_come_from_the_environment(self, owner, views, monkeypatch):
+        monkeypatch.setenv("STATE_MIRROR_IMPORT_POLL_SECONDS", "7.5")
+        monkeypatch.setenv("STATE_MIRROR_IMPORT_RECONCILE_SECONDS", "300")
+        classifier, _imported = _plugin(views)
+
+        sub = subscriber_from_env(classifier, owner.store)
+
+        assert (sub.poll_interval_s, sub.reconcile_interval_s) == (7.5, 300.0)
+
+    def test_defaults(self, owner, views, monkeypatch):
+        monkeypatch.delenv("STATE_MIRROR_IMPORT_POLL_SECONDS", raising=False)
+        monkeypatch.delenv("STATE_MIRROR_IMPORT_RECONCILE_SECONDS", raising=False)
+        classifier, _imported = _plugin(views)
+
+        sub = subscriber_from_env(classifier, owner.store)
+
+        assert (sub.poll_interval_s, sub.reconcile_interval_s) == (2.0, 60.0)
+
+    @pytest.mark.parametrize("value", ["0", "-1"])
+    def test_interval_must_be_positive(self, owner, views, monkeypatch, value):
+        monkeypatch.setenv("STATE_MIRROR_IMPORT_POLL_SECONDS", value)
+        classifier, _imported = _plugin(views)
+
+        with pytest.raises(ValueError, match="must be positive"):
+            subscriber_from_env(classifier, owner.store)
+
+
+class TestOutage:
+    def test_loop_keeps_running_and_recovers_without_a_restart(self, owner, views, caplog):
+        store = _DownStore(owner.store)
+        sub = _subscriber(store, views)
+        sub.run_once(now=0.0)
+        before = _snapshot(views / "conf")
+        applied = _status(sub).applied
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+
+        store.down = True
+        with caplog.at_level(logging.INFO, logger="state_mirror.subscriber_loop"):
+            for tick in range(1, 6):
+                sub.run_once(now=tick * POLL)
+        status = _status(sub)
+        assert (status.failure, status.consecutive_failures) == (subscriber.REASON_BACKEND, 5)
+        assert status.failures_total == {subscriber.REASON_BACKEND: 5}
+        assert status.applied == applied
+        assert _snapshot(views / "conf") == before
+        # One line for the outage, not one per poll.
+        assert [r.levelno for r in _loop_records(caplog)] == [logging.WARNING]
+
+        store.down = False
+        with caplog.at_level(logging.INFO, logger="state_mirror.subscriber_loop"):
+            sub.run_once(now=6 * POLL)
+        status = _status(sub)
+        assert (status.failure, status.consecutive_failures) == (None, 0)
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+        assert "recovered" in _loop_records(caplog)[-1].getMessage()
+
+    def test_export_that_is_not_published_yet_is_picked_up_later(self, any_store, tmp_path, views):
+        sub = _subscriber(any_store, views)
+        sub.run_once(now=0.0)
+        assert _status(sub).failure == subscriber.REASON_NOT_PUBLISHED
+
+        root = tmp_path / "ufm"
+        (root / "tree").mkdir(parents=True)
+        (root / "a.conf").write_bytes(b"one")
+        Owner(root, any_store).publish()
+        sub.run_once(now=POLL)
+
+        assert _status(sub).failure is None
+        assert _snapshot(views / "conf") == _snapshot(root)
+
+    def test_unexpected_error_does_not_stop_the_loop(self, owner, views, monkeypatch):
+        sub = _subscriber(owner.store, views)
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("bug")
+
+        monkeypatch.setattr(subscriber_loop, "read_import_manifest", broken)
+        sub.run_once(now=0.0)
+        assert _status(sub).failure == subscriber_loop.REASON_INTERNAL
+
+        monkeypatch.undo()
+        sub.run_once(now=POLL)
+        assert _status(sub).failure is None
+
+
+class TestCheckpoint:
+    def test_checkpoint_records_the_applied_epoch_and_revision(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        epoch, revision = _applied(owner)
+
+        assert _checkpoint(views) == {
+            "schema_version": 1,
+            "deployment_id": "fabric-a",
+            "owner": "ufm",
+            "export": "conf",
+            "destination": str(views / "conf"),
+            "epoch": epoch,
+            "revision": revision,
+        }
+
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        sub.run_once(now=POLL)
+        assert (_checkpoint(views)["epoch"], _checkpoint(views)["revision"]) == (
+            epoch,
+            revision + 1,
+        )
+
+    def test_checkpoint_is_private_and_outside_the_destination(self, owner, views):
+        _subscriber(owner.store, views).run_once(now=0.0)
+
+        path = checkpoint_path(str(views), "ufm-conf")
+        assert path == str(views / ".state-mirror" / "checkpoint" / "ufm-conf.json")
+        assert os.stat(os.path.dirname(path)).st_mode & 0o777 == 0o700
+        assert os.listdir(os.path.dirname(path)) == ["ufm-conf.json"]
+
+    @pytest.mark.parametrize("older", [(0, -1), (-1, 5)])
+    def test_manifest_older_than_the_checkpoint_is_not_applied(self, owner, views, older):
+        sub = _subscriber(owner.store, views)
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        sub.run_once(now=0.0)
+        before = _snapshot(views / "conf")
+        applied = _status(sub).applied
+
+        def go_back(manifest):
+            manifest.epoch += older[0]
+            manifest.revision += older[1]
+            del manifest.files["tree/x"]
+
+        _rewrite_manifest(owner.store, go_back)
+        sub.run_once(now=POLL)
+        sub.run_once(now=FULL)  # not by a full check either
+
+        status = _status(sub)
+        assert status.failure == subscriber_loop.REASON_STALE_MANIFEST
+        assert status.applied == applied
+        assert _snapshot(views / "conf") == before
+        assert (_checkpoint(views)["epoch"], _checkpoint(views)["revision"]) == applied
+
+    def test_restarted_sidecar_keeps_refusing_an_older_manifest(self, owner, views):
+        """The container restarted; the view volume and its checkpoint are still there."""
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        _subscriber(owner.store, views).run_once(now=0.0)
+        before = _snapshot(views / "conf")
+
+        def go_back(manifest):
+            manifest.revision -= 1
+            del manifest.files["tree/x"]
+
+        _rewrite_manifest(owner.store, go_back)
+        restarted = _subscriber(owner.store, views)
+        restarted.run_once(now=0.0)
+
+        assert _status(restarted).failure == subscriber_loop.REASON_STALE_MANIFEST
+        assert _snapshot(views / "conf") == before
+
+    def test_new_pod_has_no_checkpoint_and_applies_what_it_finds(self, owner, views, tmp_path):
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        _subscriber(owner.store, views).run_once(now=0.0)
+        _rewrite_manifest(owner.store, lambda manifest: setattr(manifest, "revision", 1))
+        new_views = tmp_path / "new-pod"
+        new_views.mkdir()
+
+        sub = _subscriber(owner.store, new_views)
+        sub.run_once(now=0.0)
+
+        assert _status(sub).failure is None
+        assert _snapshot(new_views / "conf") == _snapshot(owner.root)
+
+    def test_failed_pass_does_not_move_the_checkpoint(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        before = _checkpoint(views)
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        owner.store.delete(PREFIX + "a.conf")
+
+        sub.run_once(now=POLL)
+
+        assert _status(sub).failure == subscriber.REASON_BODY_MISSING
+        assert _checkpoint(views) == before
+
+    @pytest.mark.parametrize(
+        "content",
+        [b"{not json", b"[]", b'{"schema_version": 2}', b'{"schema_version": 1, "epoch": "1"}'],
+    )
+    def test_checkpoint_that_cannot_be_read_counts_as_none(self, owner, views, content):
+        _subscriber(owner.store, views).run_once(now=0.0)
+        with open(checkpoint_path(str(views), "ufm-conf"), "wb") as handle:
+            handle.write(content)
+
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+
+        assert _status(sub).failure is None
+        assert _checkpoint(views)["revision"] == _applied(owner)[1]
+
+    def test_checkpoint_of_another_export_is_not_used(self, owner, views):
+        _subscriber(owner.store, views).run_once(now=0.0)
+        path = checkpoint_path(str(views), "ufm-conf")
+        data = _checkpoint(views)
+        data.update(export="other", epoch=99, revision=99)
+        with open(path, "w") as handle:
+            json.dump(data, handle)
+
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+
+        assert _status(sub).failure is None
+        assert _status(sub).applied == _applied(owner)
+
+    def test_checkpoint_that_is_a_link_is_not_followed(self, owner, views, tmp_path):
+        _subscriber(owner.store, views).run_once(now=0.0)
+        path = checkpoint_path(str(views), "ufm-conf")
+        victim = tmp_path / "victim"
+        victim.write_bytes(b"keep")
+        os.unlink(path)
+        os.symlink(victim, path)
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+
+        assert victim.read_bytes() == b"keep"
+        assert not os.path.islink(path)
+        assert _checkpoint(views)["revision"] == _applied(owner)[1]
+
+
+class TestPublishInFlight:
+    def _next_body(self, owner):
+        """The owner wrote the next content of a.conf and not yet its manifest."""
+        manifest = read_manifest(owner.store, UFM, "conf")
+        _rewrite_body(owner.store, "a.conf", body=b"next", revision=manifest.revision + 1)
+
+    def test_check_is_repeated_at_once_and_succeeds_when_the_manifest_arrives(self, owner, views):
+        classifier, _imported = _plugin(views)
+        pauses = []
+
+        def manifest_arrives(seconds):
+            pauses.append(seconds)
+            if len(pauses) == 2:
+                (owner.root / "a.conf").write_bytes(b"next")
+                owner.publish()
+
+        sub = Subscriber(classifier, owner.store, sleep=manifest_arrives)
+        sub.run_once(now=0.0)
+        # The view is one change behind, and the owner is already writing the next.
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        self._next_body(owner)
+
+        sub.run_once(now=POLL)
+
+        assert pauses == [subscriber_loop.IN_FLIGHT_RETRY_PAUSE_S] * 2
+        assert _status(sub).failure is None
+        assert (views / "conf" / "a.conf").read_bytes() == b"next"
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+
+    def test_publication_that_does_not_end_is_reported_as_a_warning_once(
+        self,
+        owner,
+        views,
+        caplog,
+    ):
+        pauses = []
+        classifier, _imported = _plugin(views)
+        sub = Subscriber(classifier, owner.store, sleep=pauses.append)
+        sub.run_once(now=0.0)
+        before = _snapshot(views / "conf")
+        # The view is one change behind, and the owner is already writing the next.
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        self._next_body(owner)
+
+        with caplog.at_level(logging.INFO, logger="state_mirror.subscriber_loop"):
+            for tick in range(1, subscriber_loop.IN_FLIGHT_WARN_AFTER + 3):
+                sub.run_once(now=tick * POLL)
+
+        status = _status(sub)
+        assert status.failure == subscriber.REASON_PUBLISH_IN_FLIGHT
+        assert status.consecutive_failures == subscriber_loop.IN_FLIGHT_WARN_AFTER + 2
+        assert _snapshot(views / "conf") == before
+        assert len(pauses) == subscriber_loop.IN_FLIGHT_RETRIES * status.consecutive_failures
+        records = _loop_records(caplog)
+        assert [record.levelno for record in records] == [logging.INFO, logging.WARNING]
+        assert "may have stopped" in records[1].getMessage()
+
+
+class TestReload:
+    def _two_imports(self, views):
+        classifier, _imported = _plugin(views)
+        doc_import = {
+            "name": "ufm-tree",
+            "from": "ufm/conf",
+            "destination": str(views / "tree-only"),
+            "include": ["tree"],
+        }
+        both = Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "plugin:warden",
+                "imports": [
+                    {
+                        "name": "ufm-conf",
+                        "from": "ufm/conf",
+                        "destination": str(views / "conf"),
+                    },
+                    doc_import,
+                ],
+            },
+            view_roots=[str(views)],
+        )
+        return classifier, both
+
+    def test_added_import_is_filled_and_the_other_keeps_its_state(self, owner, views):
+        one, both = self._two_imports(views)
+        sub = Subscriber(one, owner.store, sleep=lambda _s: None)
+        sub.run_once(now=0.0)
+
+        sub.reconfigure(both)
+        sub.run_once(now=POLL)
+
+        status = sub.status()
+        assert status["ufm-conf"].passes_total == 1  # no new full check for it
+        assert status["ufm-tree"].passes_total == 1
+        assert sorted(_snapshot(views / "tree-only")) == ["tree/sub/y", "tree/x"]
+
+    def test_removed_import_keeps_its_files_and_is_no_longer_updated(self, owner, views):
+        one, both = self._two_imports(views)
+        sub = Subscriber(both, owner.store, sleep=lambda _s: None)
+        sub.run_once(now=0.0)
+        before = _snapshot(views / "tree-only")
+
+        sub.reconfigure(one)
+        (owner.root / "tree" / "x").write_bytes(b"changed")
+        owner.publish()
+        sub.run_once(now=POLL)
+
+        assert sorted(sub.status()) == ["ufm-conf"]
+        assert _snapshot(views / "tree-only") == before
+        assert (views / "conf" / "tree" / "x").read_bytes() == b"changed"
+
+    def test_changed_import_starts_again_with_a_full_check(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        narrowed, _imported = _plugin(views, include=["a.conf"])
+
+        sub.reconfigure(narrowed)
+        sub.run_once(now=POLL)
+
+        assert sorted(_snapshot(views / "conf")) == ["a.conf"]
+
+    def test_mirror_reload_passes_the_new_classifier_on(self, owner, views):
+        one, both = self._two_imports(views)
+        sub = Subscriber(one, owner.store, sleep=lambda _s: None)
+        mirror = Mirror(
+            one,
+            owner.store,
+            "7.0.1",
+            "state-mirror:test",
+            state=HealthState(allow_poll_only=True),
+            subscriber=sub,
+        )
+
+        mirror.reload(both)
+
+        assert sorted(sub.status()) == ["ufm-conf", "ufm-tree"]
+
+
+class TestSidecar:
+    def test_sidecar_that_only_imports_starts_and_fills_its_view(self, owner, views):
+        """As ``main`` builds it: a mirror without entries and the import loop."""
+        classifier, _imported = _plugin(views)
+        sub = Subscriber(classifier, owner.store, poll_interval_s=0.05, reconcile_interval_s=30.0)
+        mirror = Mirror(
+            classifier,
+            owner.store,
+            "7.0.1",
+            "state-mirror:test",
+            state=HealthState(allow_poll_only=True),
+            subscriber=sub,
+        )
+        sub.start()
+        try:
+            assert mirror.startup_once()
+            _wait(lambda: _snapshot(views / "conf") == _snapshot(owner.root))
+        finally:
+            sub.stop()

@@ -30,6 +30,11 @@ import os
 
 log = logging.getLogger(__name__)
 
+# Timeout of the list and of the connect of a watch.
+WATCH_REQUEST_TIMEOUT_S = 10.0
+# How much longer than the watch itself its connection may stay silent.
+WATCH_READ_GRACE_S = 15.0
+
 _NAMESPACE_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
 
@@ -149,6 +154,43 @@ class K8sConfigMapApi:
     def list_cms(self, label_selector: str) -> list[dict]:
         resp = self._api.list_namespaced_config_map(self._ns, label_selector=label_selector)
         return [self._to_dict(cm) for cm in resp.items]
+
+    def watch_cms(self, label_selector: str, *, timeout_s: float):
+        """List, then watch from the version of the list (see :class:`ConfigMapApi`).
+
+        The list is what makes the start of the watch a known point: a change
+        after it is delivered, whenever the watch request itself is sent. Only
+        its version is used, so one object is asked for.
+
+        The API server ends the watch after ``timeout_s``. The read timeout is
+        a little longer, so a connection that died without a word ends as well.
+        A version that is too old for the server (410) is raised as any other
+        failure; the caller starts again with a new list.
+        """
+        from kubernetes import watch
+
+        listing = self._api.list_namespaced_config_map(
+            self._ns,
+            label_selector=label_selector,
+            limit=1,
+            _request_timeout=WATCH_REQUEST_TIMEOUT_S,
+        )
+        yield None
+        stream = watch.Watch().stream(
+            self._api.list_namespaced_config_map,
+            self._ns,
+            label_selector=label_selector,
+            resource_version=listing.metadata.resource_version,
+            timeout_seconds=int(timeout_s),
+            _request_timeout=(WATCH_REQUEST_TIMEOUT_S, timeout_s + WATCH_READ_GRACE_S),
+        )
+        for event in stream:
+            meta = (event.get("raw_object") or {}).get("metadata") or {}
+            yield {
+                "type": event.get("type"),
+                "name": meta.get("name"),
+                "annotations": dict(meta.get("annotations") or {}),
+            }
 
     @staticmethod
     def _to_dict(cm) -> dict:

@@ -33,7 +33,7 @@ import hashlib
 import logging
 import re
 from abc import ABC, abstractmethod
-from typing import Optional, Protocol
+from typing import Iterator, Optional, Protocol
 
 from state_mirror import keys, wire
 from state_mirror.k8s_errors import classify_k8s_error
@@ -108,6 +108,11 @@ class RedisStore(Store):
     def __init__(self, client):
         self._client = client
 
+    @property
+    def client(self):
+        """The client the store writes through, for a subscription to its events."""
+        return self._client
+
     def get(self, key: str) -> Optional[tuple[bytes, Meta]]:
         return wire.read_and_verify(self._client, key)
 
@@ -140,11 +145,14 @@ else
 end
 redis.call('SET', KEYS[1], ARGV[4])
 redis.call('SET', KEYS[2], ARGV[5])
-if ARGV[6] ~= '' then redis.call('PUBLISH', ARGV[6], ARGV[7]) end
+if ARGV[6] ~= '' then redis.pcall('PUBLISH', ARGV[6], ARGV[7]) end
 return 1
 """
         # The announcement is sent by the same script as the write, so a reader
-        # never hears of a revision that is not stored yet.
+        # never hears of a revision that is not stored yet. It is sent with
+        # pcall: the write is done at that point, and an announcement that is
+        # refused (no permission for the channel) must not make it look failed.
+        # A reader that hears nothing finds the write at its next poll.
         channel, payload = event or ("", b"")
         expected_body, expected_meta = expected or (b"", None)
         try:
@@ -306,6 +314,16 @@ class ConfigMapApi(Protocol):
 
     def list_cms(self, label_selector: str) -> list[dict]: ...
 
+    def watch_cms(self, label_selector: str, *, timeout_s: float) -> Iterator[Optional[dict]]:
+        """Watch the objects ``label_selector`` selects, for at most ``timeout_s``.
+
+        Yields ``None`` once, when the position of the watch is taken: every
+        change after it is delivered. Then one ``{"type", "name",
+        "annotations"}`` per object that was created, changed or deleted. Ends
+        when the API server ends the watch and raises when it fails.
+        """
+        ...
+
     def write_cm_cas(
         self,
         name: str,
@@ -331,6 +349,11 @@ class ConfigMapStore(Store):
     def __init__(self, api: ConfigMapApi, *, max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES):
         self._api = api
         self._max = max_object_bytes
+
+    @property
+    def api(self) -> ConfigMapApi:
+        """The API the store writes through, for a watch of its objects."""
+        return self._api
 
     def get(self, key: str) -> Optional[tuple[bytes, Meta]]:
         cm = self._read(key)
