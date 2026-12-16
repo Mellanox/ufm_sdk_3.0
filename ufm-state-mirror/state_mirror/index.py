@@ -33,7 +33,8 @@ Rules:
   starting.
 * A record with the same ``claimant`` is the sidecar's own, so a restart, a node
   move or disable and enable is not rejected. The same owner name with another
-  claimant is a second install and is rejected.
+  claimant is a second install and is rejected, whatever its export names and
+  paths: the exports of one owner share one publisher record.
 * A rejected export is not published as a whole.
 
 Subscribers do not use the index to find a manifest; they build the manifest
@@ -90,6 +91,23 @@ def default_claimant(classifier: Classifier, env: Optional[dict] = None) -> str:
         return value
     owner = classifier.identity.owner if classifier.identity else "unknown"
     return f"unset/{owner}"
+
+
+def warn_if_default_claimant(classifier: Classifier, env: Optional[dict] = None) -> bool:
+    """Log a warning when the claimant is the fallback; return whether it is.
+
+    With the fallback, two installs of one plugin claim as the same claimant, so
+    the index cannot tell them apart and rejects neither.
+    """
+    env = os.environ if env is None else env
+    if classifier.identity is None or (env.get("STATE_MIRROR_CLAIMANT") or "").strip():
+        return False
+    log.warning(
+        "STATE_MIRROR_CLAIMANT is not set; claiming as %s. A second install of this owner "
+        "cannot be told apart from this one and would not be rejected. The Helm charts set it.",
+        default_claimant(classifier, env),
+    )
+    return True
 
 
 @dataclass(frozen=True)
@@ -441,8 +459,10 @@ class Claims:
                 continue
             if record.owner == self.owner and record.claimant == self.claimant:
                 continue
-            if record.name == mine.name:
-                # The same owner and export, held by another install.
+            if record.owner == self.owner:
+                # Another install of this owner, whatever its export names and
+                # paths: both would share one publisher record, and the newer
+                # one would take its epoch and retire the exports of the first.
                 path = mine.shared_paths[0].path if mine.shared_paths else ""
             else:
                 path = _first_conflict(mine, record)
