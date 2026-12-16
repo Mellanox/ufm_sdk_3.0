@@ -885,17 +885,17 @@ class Mirror:
             watchers_ok = self.start_watching()
         claims_ok = self.apply_claims()
         if claims_ok is None:
-            return False
+            return self._startup_waits()
         if self._publisher is not None and not self._publisher.started and self._nothing_accepted():
             # Every export was rejected. Starting the publisher would take the
             # epoch of the owner that holds them and retire what it published.
             if not self._idle_logged:
                 log.warning("no export of this sidecar is accepted; not starting the publisher")
                 self._idle_logged = True
-            return False
+            return self._startup_waits()
         self._idle_logged = False
         if not self._start_publisher():
-            return False
+            return self._startup_waits()
         result = self.full_scan()
         if result.succeeded:
             result = result.plus(self._sweep_unlisted())
@@ -921,6 +921,18 @@ class Mirror:
         watcher_gate = watchers_ok or self.state.allow_poll_only
         self.state.mark_initial_reconcile(result.succeeded and claims_ok)
         return result.succeeded and watcher_gate and claims_ok
+
+    def _startup_waits(self) -> bool:
+        """End a startup attempt that stopped before the scan; always ``False``.
+
+        The attempt is retried, so the loop is alive. An earlier attempt that
+        reached the scan has started the liveness timer, and only the scan
+        refreshes it: without this, a backend that stays down for longer than
+        the liveness timeout would get a sidecar that is still retrying
+        restarted.
+        """
+        self.state.heartbeat()
+        return False
 
     def _nothing_accepted(self) -> bool:
         """The classifier declares exports and the index accepted none of them."""

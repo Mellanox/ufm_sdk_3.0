@@ -24,7 +24,12 @@ import yaml
 from state_mirror import index as index_mod
 from state_mirror import keys, wire
 from state_mirror.classifier import Classifier
-from state_mirror.health import HealthState, handle_request, render_metrics
+from state_mirror.health import (
+    LIVENESS_TIMEOUT_S,
+    HealthState,
+    handle_request,
+    render_metrics,
+)
 from state_mirror.index import (
     STATE_CLAIMED,
     STATE_REJECTED,
@@ -693,6 +698,60 @@ class TestUnusableIndex:
         any_store.get = real
         assert sidecar.start()
         assert sidecar.files("conf") == ["a.conf"]
+
+
+class TestStartupRetriesStayAlive:
+    """A startup attempt that stops before the scan still shows the loop is alive."""
+
+    @staticmethod
+    def _long_ago(sidecar):
+        """As if the last scan of an earlier attempt ran past the liveness timeout."""
+        sidecar.state.heartbeat()
+        sidecar.state.last_loop_tick -= 10 * LIVENESS_TIMEOUT_S
+        assert not sidecar.state.is_alive()
+
+    def test_index_that_cannot_be_read(self, any_store, tree):
+        sidecar = _ufm(tree, any_store)
+        real = any_store.get
+
+        def down(key):
+            if key == INDEX_KEY:
+                raise wire.WireError("backend down", reason="timeout")
+            return real(key)
+
+        any_store.get = down
+        self._long_ago(sidecar)
+
+        assert not sidecar.start()
+
+        assert sidecar.state.is_alive()
+        assert handle_request("/healthz", sidecar.state)[0] == 200
+
+    def test_every_export_rejected(self, any_store, tree):
+        assert _plugin(tree, any_store, PDR, claimant="ns/release-1/pdr").start()
+        second = _plugin(tree, any_store, PDR, claimant="ns/release-2/pdr")
+        self._long_ago(second)
+
+        assert not second.start()
+
+        assert second.state.is_alive()
+
+    def test_publisher_that_cannot_take_its_epoch(self, any_store, tree):
+        sidecar = _ufm(tree, any_store)
+        real = any_store.get
+
+        def down(key):
+            if key == keys.publisher_key(DEPLOYMENT, "ufm"):
+                raise wire.WireError("backend down", reason="timeout")
+            return real(key)
+
+        any_store.get = down
+        self._long_ago(sidecar)
+
+        assert not sidecar.start()
+
+        assert not sidecar.publisher.started
+        assert sidecar.state.is_alive()
 
 
 class TestCommand:
