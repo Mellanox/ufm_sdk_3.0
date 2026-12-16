@@ -119,7 +119,209 @@
                   "restartThreshold": { "type": "integer", "minimum": 1 },
                   "timeWindowSeconds": { "type": "integer", "minimum": 1 }
                 }
+              },
+              "publishers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "name",
+                    "path"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+                      "maxLength": 63
+                    },
+                    "path": {
+                      "type": "string",
+                      "pattern": "^/[^\\s]*$"
+                    },
+                    "recursive": {
+                      "type": "boolean"
+                    },
+                    "handler": {
+                      "type": "string",
+                      "enum": [
+                        "directory",
+                        "blob",
+                        "atomic_blob",
+                        "sqlite"
+                      ]
+                    }
+                  }
+                }
+              },
+              "subscribers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "name",
+                    "export",
+                    "mountPath"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+                      "maxLength": 63
+                    },
+                    "owner": {
+                      "type": "string",
+                      "pattern": "^(ufm|plugin:[a-z0-9]([a-z0-9-]*[a-z0-9])?)$"
+                    },
+                    "export": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+                      "maxLength": 63
+                    },
+                    "include": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "mountPath": {
+                      "type": "string",
+                      "pattern": "^/[^\\s]*$"
+                    },
+                    "required": {
+                      "type": "boolean"
+                    },
+                    "fileMode": {
+                      "type": "string",
+                      "pattern": "^0[0-7]{3}$"
+                    }
+                  }
+                }
+              },
+              "stateMirror": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "classifierConfigMap": {
+                    "type": "string"
+                  }
+                }
               }
+            }
+          }
+        }
+      }
+    },
+    "stateMirror": {
+      "type": "object",
+      "description": "StateMirror settings shared by all plugins that use state sharing.",
+      "additionalProperties": false,
+      "properties": {
+        "deploymentId": {
+          "type": "string",
+          "description": "Must equal the deployment ID of the UFM release."
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "configmap",
+            "redis"
+          ]
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tag": {
+              "type": "string"
+            },
+            "pullPolicy": {
+              "type": "string"
+            }
+          }
+        },
+        "metricsPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "runAsUser": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "restoreOwners": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9]+:[0-9]+$"
+          }
+        },
+        "resources": {
+          "type": "object"
+        },
+        "startupProbe": {
+          "type": "object"
+        },
+        "livenessProbe": {
+          "type": "object"
+        },
+        "viewSizeLimit": {
+          "type": "string"
+        }
+      }
+    },
+    "redis": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "external": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sentinelHosts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "masterName": {
+              "type": "string"
+            },
+            "host": {
+              "type": "string"
+            },
+            "port": {
+              "type": "integer"
+            },
+            "existingSecret": {
+              "type": "string"
+            },
+            "existingSecretPasswordKey": {
+              "type": "string"
+            },
+            "existingSentinelSecret": {
+              "type": "string"
+            },
+            "existingSentinelSecretPasswordKey": {
+              "type": "string"
+            }
+          }
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "existingSecret": {
+              "type": "string"
             }
           }
         }
