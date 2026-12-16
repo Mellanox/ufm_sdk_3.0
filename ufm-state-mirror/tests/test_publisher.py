@@ -42,7 +42,7 @@ MANIFEST_KEY = keys.manifest_key("fabric-a", "ufm", "conf")
 RECORD_KEY = keys.publisher_key("fabric-a", "ufm")
 
 
-def _classifier(root):
+def _classifier(root, baseline="skip"):
     return Classifier.from_dict(
         {
             "schemaVersion": 2,
@@ -54,7 +54,7 @@ def _classifier(root):
                     "root": str(root),
                     "sharedRoot": "/opt/ufm/files/conf",
                     "members": [
-                        {"path": "a.conf", "handler": "blob"},
+                        {"path": "a.conf", "handler": "blob", "baseline": baseline},
                         {"path": "tree", "handler": "directory", "recursive": True},
                     ],
                 }
@@ -74,12 +74,12 @@ class Clock:
 class Sidecar:
     """One publisher pod: its files, health state, publisher and mirror loop."""
 
-    def __init__(self, root, store, pod_uid="pod-1", grace=0.0):
+    def __init__(self, root, store, pod_uid="pod-1", grace=0.0, baseline="skip"):
         self.root = root
         self.store = store
         self.state = HealthState(allow_poll_only=True)
         self.clock = Clock()
-        self.classifier = _classifier(root)
+        self.classifier = _classifier(root, baseline)
         self.publisher = Publisher(
             self.classifier,
             store,
@@ -702,12 +702,95 @@ class TestRestoreFollowsTheManifest:
         assert any_store.get(key) is None
         assert sorted(second.manifest().files) == ["a.conf", "tree/sub/y"]
 
+    def test_deleted_file_with_a_baseline_does_not_come_back(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, baseline="empty").start()
+        sidecar.delete("a.conf")
+        sidecar.mirror.drain_once(now=0.0)
+        assert sidecar.manifest().deleted == ("a.conf",)
+        assert any_store.get(PREFIX + "conf:a.conf") is None
+
+        assert restore.run(sidecar.classifier, any_store, UFM_VERSION) == 0
+        assert not (tree / "a.conf").exists()
+
+    def test_deleted_file_stays_deleted_under_the_next_publisher(self, any_store, tree):
+        first = Sidecar(tree, any_store, baseline="empty").start()
+        first.delete("a.conf")
+        first.mirror.drain_once(now=0.0)
+
+        second = Sidecar(tree, any_store, pod_uid="pod-2", baseline="empty").start()
+        assert second.manifest().deleted == ("a.conf",)
+        assert restore.run(second.classifier, any_store, UFM_VERSION) == 0
+        assert not (tree / "a.conf").exists()
+
+    def test_file_published_again_is_no_longer_recorded_as_deleted(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, baseline="empty").start()
+        sidecar.delete("a.conf")
+        sidecar.mirror.drain_once(now=0.0)
+        (tree / "a.conf").write_bytes(b"back")
+        assert sidecar.mirror.full_scan().succeeded
+
+        manifest = sidecar.manifest()
+        assert (manifest.deleted, "a.conf" in manifest.files) == ((), True)
+
+    def test_member_that_was_never_published_is_seeded_from_its_baseline(self, any_store, tree):
+        """A manifest that does not list a path is not a record of its delete."""
+        (tree / "a.conf").unlink()
+        sidecar = Sidecar(tree, any_store, baseline="empty").start()
+        assert (sidecar.manifest().deleted, "a.conf" in sidecar.manifest().files) == ((), False)
+
+        assert restore.run(sidecar.classifier, any_store, UFM_VERSION) == 0
+        assert (tree / "a.conf").read_bytes() == b""
+
+    @pytest.mark.parametrize("rel", ["a.conf", "tree/x", "tree/sub/y"])
+    def test_listed_file_without_a_body_fails_restore_closed(self, any_store, tree, rel, caplog):
+        sidecar = Sidecar(tree, any_store, baseline="empty").start()
+        any_store.delete(PREFIX + "conf:" + rel)
+        for path in ("a.conf", "tree/x", "tree/sub/y"):
+            (tree / path).unlink()
+
+        assert restore.run(sidecar.classifier, any_store, UFM_VERSION) == 1
+        assert f"lists {rel!r} but its body is not in the backend" in caplog.text
+        # Not seeded from the baseline either: the owner had published it.
+        assert not (tree / rel).exists()
+
+    @pytest.mark.parametrize("rel", ["a.conf", "tree/x"])
+    def test_body_written_after_the_manifest_is_restored_and_reported(
+        self, any_store, tree, rel, caplog
+    ):
+        """A crash between the body write and the manifest write must not stop a restart."""
+        sidecar = Sidecar(tree, any_store).start()
+        key = PREFIX + "conf:" + rel
+        meta = wire.build_meta(
+            b"newer",
+            any_store.get(key)[1].handler,
+            UFM_VERSION,
+            "t",
+            identity=UFM,
+            export="conf",
+            path=rel,
+            mode=0o640,
+            epoch=1,
+            revision=2,
+        )
+        any_store.put(key, b"newer", meta)
+
+        with caplog.at_level("WARNING"):
+            assert restore.run(sidecar.classifier, any_store, UFM_VERSION) == 0
+        assert (tree / rel).read_bytes() == b"newer"
+        assert f"is not what export manifest revision 1 lists for {rel!r}" in caplog.text
+
     def test_corrupt_manifest_fails_restore_closed(self, any_store, tree):
         sidecar = Sidecar(tree, any_store).start()
         body = b"not json"
         meta = wire.build_meta(body, "export_manifest", UFM_VERSION, "t", identity=UFM)
         any_store.put(MANIFEST_KEY, body, meta)
         assert restore.run(sidecar.classifier, any_store, UFM_VERSION) == 1
+
+
+class TestManifestSize:
+    def test_deleted_paths_are_left_out_of_a_manifest_that_has_none(self, any_store, tree):
+        Sidecar(tree, any_store).start()
+        assert b'"deleted"' not in any_store.get(MANIFEST_KEY)[0]
 
 
 class TestReadManifest:

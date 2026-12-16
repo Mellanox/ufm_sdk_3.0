@@ -48,6 +48,14 @@ The same image runs in two roles inside the UFM pod:
   to grant the pod's ServiceAccount ConfigMap RBAC in its namespace (HLD 8.7).
   Choose `redis` (BYO Redis/Valkey) when state exceeds the ConfigMap cap or is
   high-churn; a Redis install never loads the kubernetes client.
+- **Export manifest** (`schemaVersion: 2` classifier): each export has one
+  manifest object that lists every file with its hash, size and mode. It is
+  what the owner has committed, and restore follows it: a stored body that it
+  does not list is not restored, a listed file whose body is missing fails the
+  restore, and a single-file member that the owner deleted is not seeded from
+  its baseline again. A body that differs from its manifest entry is restored
+  and logged as a warning, because the owner writes a body before the manifest
+  that lists it.
 
 ## Resilience model
 
