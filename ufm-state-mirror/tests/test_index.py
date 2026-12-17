@@ -17,12 +17,13 @@ Redis) and against the ConfigMap store (with the fake API).
 """
 
 import json
+import shutil
 
 import pytest
 import yaml
 
 from state_mirror import index as index_mod
-from state_mirror import keys, wire
+from state_mirror import keys, restore, wire
 from state_mirror.classifier import Classifier
 from state_mirror.health import (
     LIVENESS_TIMEOUT_S,
@@ -50,6 +51,7 @@ SHARED = "/opt/ufm/files/conf/shared"
 
 UFM = {"type": "ufm"}
 PDR = {"type": "plugin", "name": "pdr"}
+PDR_KEYS = "ufm:fabric-a:owner:plugin:pdr:pdr:"
 TFS = {"type": "plugin", "name": "tfs"}
 
 BLOB = {"path": "a.conf", "handler": "blob"}
@@ -141,7 +143,10 @@ class Sidecar:
 
     def files(self, export):
         manifest = read_manifest(self.store, wire.Identity(DEPLOYMENT, self.owner), export)
-        return None if manifest is None else sorted(manifest.files)
+        return None if manifest is None else sorted(manifest.published_files)
+
+    def manifest(self, export):
+        return read_manifest(self.store, wire.Identity(DEPLOYMENT, self.owner), export)
 
     def ready(self):
         return handle_request("/ready", self.state)[0]
@@ -518,6 +523,133 @@ class TestUfmPriority:
         (tree / "pdr" / "a.conf").write_bytes(b"changed after the rejection")
         plugin.mirror.full_scan()
         assert any_store.get("ufm:fabric-a:owner:plugin:pdr:pdr:a.conf")[0] == b"pdr"
+
+    def _taken_over(self, any_store, tree):
+        """A plugin export with a file UFM takes and a tree outside the conflict."""
+        exports = [_export(tree, "pdr", SHARED, members=(BLOB, TREE))]
+        plugin = _plugin(tree, any_store, PDR, exports=exports)
+        assert plugin.start()
+        ufm = _ufm(tree, any_store)
+        assert ufm.start()
+        return plugin, ufm, exports
+
+    @staticmethod
+    def _bodies(store):
+        return sorted(
+            key[len(PDR_KEYS) :]
+            for key in store.list_keys(PDR_KEYS)
+            if not key.endswith(wire.META_SUFFIX)
+        )
+
+    @staticmethod
+    def _new_pod(tree, store, exports):
+        """Lose the pod's disk, then run restore as the init container does."""
+        shutil.rmtree(tree / "pdr")
+        (tree / "pdr").mkdir()
+        assert restore.run(Classifier.from_dict(_doc(PDR, exports)), store, UFM_VERSION) == 0
+
+    def test_rejected_export_keeps_its_file_list_for_restore(self, any_store, tree):
+        plugin, _ufm_pod, _exports = self._taken_over(any_store, tree)
+
+        assert plugin.mirror.apply_claims() is False
+        plugin.mirror.full_scan()
+
+        manifest = plugin.manifest("pdr")
+        assert manifest.withheld is True
+        assert sorted(manifest.files) == ["a.conf", "tree/x"]
+        assert plugin.files("pdr") == []
+
+    def test_state_of_a_rejected_export_is_restored_after_the_conflict_is_fixed(
+        self, any_store, tree
+    ):
+        """The plugin starts in a new pod after UFM released the path."""
+        plugin, ufm, exports = self._taken_over(any_store, tree)
+        assert plugin.mirror.apply_claims() is False
+        plugin.mirror.full_scan()
+        assert ufm.claims.release("ufm") == 1
+
+        self._new_pod(tree, any_store, exports)
+
+        assert (tree / "pdr" / "a.conf").read_bytes() == b"pdr"
+        assert (tree / "pdr" / "tree" / "x").read_bytes() == b"x"
+        fresh = _plugin(tree, any_store, PDR, exports=exports)
+        assert fresh.start()
+        fresh.mirror.full_scan()
+        fresh.publisher.collect_garbage()
+        assert fresh.manifest("pdr").withheld is False
+        assert fresh.files("pdr") == ["a.conf", "tree/x"]
+        assert self._bodies(any_store) == ["a.conf", "tree/x"]
+
+    def test_new_pod_of_a_still_rejected_export_restores_and_sweeps_nothing(self, any_store, tree):
+        """The plugin has a second export, so its publisher starts in the new pod."""
+        exports = [
+            _export(tree, "pdr", SHARED, members=(BLOB, TREE)),
+            _export(tree, "other", "/opt/ufm/files/conf/pdr-only"),
+        ]
+        plugin = _plugin(tree, any_store, PDR, exports=exports)
+        assert plugin.start()
+        assert _ufm(tree, any_store).start()
+        assert plugin.mirror.apply_claims() is False
+        plugin.mirror.full_scan()
+
+        self._new_pod(tree, any_store, exports)
+
+        assert (tree / "pdr" / "tree" / "x").read_bytes() == b"x"
+        fresh = _plugin(tree, any_store, PDR, exports=exports)
+        assert fresh.start() is False
+        fresh.mirror.full_scan()
+        fresh.publisher.collect_garbage()
+        manifest = fresh.manifest("pdr")
+        assert manifest.withheld is True
+        assert sorted(manifest.files) == ["a.conf", "tree/x"]
+        assert fresh.files("other") == ["a.conf"]
+        assert set(self._bodies(any_store)) >= {"a.conf", "tree/x"}
+
+    def test_rejection_found_at_the_start_of_a_pod_keeps_the_file_list(self, any_store, tree):
+        """The pod that published stopped before it saw UFM take the path."""
+        exports = [
+            _export(tree, "pdr", SHARED, members=(BLOB, TREE)),
+            _export(tree, "other", "/opt/ufm/files/conf/pdr-only"),
+        ]
+        assert _plugin(tree, any_store, PDR, exports=exports).start()
+        assert _ufm(tree, any_store).start()
+
+        fresh = _plugin(tree, any_store, PDR, exports=exports)
+        assert fresh.start() is False
+        fresh.mirror.full_scan()
+
+        manifest = fresh.manifest("pdr")
+        assert manifest.withheld is True
+        assert sorted(manifest.files) == ["a.conf", "tree/x"]
+        assert fresh.files("pdr") == []
+
+    def test_export_accepted_again_in_the_same_pod_is_published_again(self, any_store, tree):
+        plugin, ufm, _exports = self._taken_over(any_store, tree)
+        assert plugin.mirror.apply_claims() is False
+        plugin.mirror.full_scan()
+        assert ufm.claims.release("ufm") == 1
+
+        assert plugin.mirror.apply_claims() is True
+        plugin.mirror.full_scan()
+
+        assert plugin.manifest("pdr").withheld is False
+        assert plugin.files("pdr") == ["a.conf", "tree/x"]
+
+    def test_export_removed_from_the_classifier_is_still_emptied(self, any_store, tree):
+        """Only a rejected claim keeps the list; a removal by the operator does not."""
+        exports = [
+            _export(tree, "pdr", SHARED, members=(BLOB, TREE)),
+            _export(tree, "other", "/opt/ufm/files/conf/pdr-only"),
+        ]
+        plugin = _plugin(tree, any_store, PDR, exports=exports)
+        assert plugin.start()
+
+        assert plugin.reload(_doc(PDR, exports[1:]))
+        plugin.mirror.full_scan()
+
+        manifest = plugin.manifest("pdr")
+        assert manifest.withheld is False
+        assert manifest.files == {}
 
     def test_rejected_export_stops_even_when_the_switch_fails(self, any_store, tree, caplog):
         """The watches of the remaining entries cannot be set up after the takeover."""

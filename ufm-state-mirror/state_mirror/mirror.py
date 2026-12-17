@@ -683,6 +683,7 @@ class Mirror:
         except Exception as exc:
             self._claim_failed(exc, "ownership claim failed [%s]; will retry")
             return None
+        self._set_rejected(result)
         try:
             active = active_classifier(self._declared, result)
             if self._stopped_exports or {e.name for e in active.exports} != {
@@ -790,12 +791,28 @@ class Mirror:
         result = self._claims.claim(declared)
         try:
             self._refuse_blocking(result)
+            self._set_rejected(result)
             self.reload(active_classifier(declared, result))
         except Exception:
+            self._set_rejected(None)
             self._restore_claims()
             raise
         self._declared = declared
         self._report_claims(result)
+
+    def _set_rejected(self, result: ClaimResult | None) -> None:
+        """Tell the publisher which exports are held back by a rejected claim.
+
+        It keeps their file lists for restore. ``None`` puts back the exports
+        that the classifier in use holds back.
+        """
+        if self._publisher is None:
+            return
+        if result is not None:
+            self._publisher.set_rejected(set(result.rejected))
+            return
+        active = {export.name for export in self._classifier.exports}
+        self._publisher.set_rejected({export.name for export in self._declared.exports} - active)
 
     def _restore_claims(self) -> None:
         """Put the claims of the classifier in use back after a reload failed.

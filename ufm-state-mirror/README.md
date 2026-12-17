@@ -67,6 +67,10 @@ The same image runs in two roles inside the UFM pod:
   two backend calls, so a pod that is replaced during a delete can still remove
   one body that its replacement has just published again. That window is one
   backend round trip. Closing it needs a conditional delete in each store.
+  An export whose ownership claim is rejected keeps its file list in the
+  manifest, with `withheld: true`. A reader of the export treats a withheld
+  manifest as one without files. Restore still follows the list, so the owner
+  gets its state back in a new pod, and its stored bodies are kept.
 
 ## Resilience model
 
@@ -184,7 +188,9 @@ other's directory.
 - Between two plugins the first claim wins. UFM's claim has priority over a
   plugin's.
 - A rejected export is not published. At startup the sidecar is then not ready
-  and retries; the other exports are published.
+  and retries; the other exports are published. What the export had stored is
+  kept, files outside the conflict included: its manifest is marked `withheld`
+  and is published again when the claim is accepted.
 - The claim belongs to `STATE_MIRROR_CLAIMANT`, so a pod restart, an upgrade,
   or disable and enable keeps it. A second install with the same owner name is
   rejected.

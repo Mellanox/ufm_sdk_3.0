@@ -137,6 +137,14 @@ class Manifest:
     # does not seed these from their baseline: an absent path that is not named
     # here was never published (a first install, or a member added later).
     deleted: tuple[str, ...] = ()
+    # The ownership claim of the export is rejected: it is not published, and
+    # ``files`` is kept only so that restore finds the state of the owner again.
+    withheld: bool = False
+
+    @property
+    def published_files(self) -> dict[str, ManifestFile]:
+        """What a reader of the export may see: nothing while it is withheld."""
+        return {} if self.withheld else self.files
 
     def key_of(self, path: str) -> str:
         """Backend key of the body of ``path``."""
@@ -157,6 +165,8 @@ class Manifest:
         payload: dict[str, Any] = {}
         if self.deleted:
             payload["deleted"] = sorted(self.deleted)
+        if self.withheld:
+            payload["withheld"] = True
         return _dumps(
             {
                 **payload,
@@ -197,6 +207,9 @@ class Manifest:
         deleted = data.get("deleted", [])
         if not isinstance(deleted, list) or not all(isinstance(p, str) and p for p in deleted):
             raise PublisherError(f"{key}: 'deleted' must be a list of paths")
+        withheld = data.get("withheld", False)
+        if not isinstance(withheld, bool):
+            raise PublisherError(f"{key}: 'withheld' must be true or false")
         return Manifest(
             deployment_id=_str(data, "deployment_id", key),
             owner=_str(data, "owner", key),
@@ -208,6 +221,7 @@ class Manifest:
             updated_at=data.get("updated_at"),
             files=files,
             deleted=tuple(deleted),
+            withheld=withheld,
         )
 
 
@@ -305,8 +319,10 @@ class _ExportState:
     member_paths: frozenset[str] = frozenset()
     # Those of them whose delete was observed (``Manifest.deleted``).
     deleted: set[str] = field(default_factory=set)
-    # The export left the classifier; its manifest is being written empty.
+    # The export left the classifier; its manifest is being written empty, or
+    # with its files and ``withheld`` when its ownership claim is rejected.
     retired: bool = False
+    withheld: bool = False
 
 
 def _covered(path: str, members) -> bool:
@@ -367,6 +383,8 @@ class Publisher:
         self._retired: dict[str, _ExportState] = {}
         # Exports whose manifest is not written until the next reconfigure.
         self._suspended: set[str] = set()
+        # Exports of the classifier whose ownership claim is rejected.
+        self._rejected: frozenset[str] = frozenset()
         self._entries = list(classifier.entries)
         for state in self._exports.values():
             state.member_paths = _member_paths(classifier, state.export.name)
@@ -428,6 +446,22 @@ class Publisher:
             state.revision = manifest.revision
             state.dirty = True
             state.retired = True
+            if name in self._rejected:
+                if manifest.withheld:
+                    continue
+                # Still in the classifier, and not published while another
+                # owner holds its path: the file list stays for restore.
+                state.files = dict(manifest.files)
+                state.deleted = set(manifest.deleted)
+                state.withheld = True
+                retired[name] = state
+                log.warning(
+                    "the ownership claim of export %s is rejected; withholding its %d "
+                    "file(s) from readers (the list is kept for restore)",
+                    name,
+                    len(manifest.files),
+                )
+                continue
             retired[name] = state
             log.warning(
                 "export %s is no longer in the classifier; taking its %d file(s) out of "
@@ -521,6 +555,10 @@ class Publisher:
         Files that the new classifier no longer names leave the manifest with the
         next write, so subscribers stop seeing them. Their bodies stay in the
         backend: a mistake in a classifier change must not destroy stored state.
+
+        An export that is gone because its ownership claim is rejected (see
+        :meth:`set_rejected`) keeps its file list: its manifest is written with
+        ``withheld``, so readers see no files and restore still finds them.
         """
         if classifier.identity != self.identity:
             raise PublisherError(
@@ -552,8 +590,11 @@ class Publisher:
         for name in removed:
             state = self._exports.pop(name)
             if state.files or state.dirty:
-                state.files = {}
-                state.removed_keys = []
+                if name in self._rejected:
+                    state.withheld = True
+                else:
+                    state.files = {}
+                    state.removed_keys = []
                 state.dirty = True
                 state.retired = True
                 self._retired[name] = state
@@ -562,6 +603,9 @@ class Publisher:
         for name, state in added.items():
             self._retired.pop(name, None)
             state.retired = False
+            if state.withheld:
+                state.withheld = False
+                state.dirty = True
             self._narrow(state, wanted[name])
             self._exports[name] = state
         self._entries = list(classifier.entries)
@@ -575,6 +619,16 @@ class Publisher:
         # The classifier decides again which exports are published.
         self._suspended = set()
         return removed
+
+    def set_rejected(self, names: set[str]) -> None:
+        """Name the exports of the classifier whose ownership claim is rejected.
+
+        Called before the reconfigure that drops them, and before the start.
+        Such an export is not removed by the operator, so its manifest keeps
+        its file list and is marked ``withheld``: when the conflict is solved,
+        a new pod restores the state of the owner and nothing is swept.
+        """
+        self._rejected = frozenset(names)
 
     def suspend(self, names: set[str]) -> None:
         """Write no manifest of the exports ``names`` until the next reconfigure.
@@ -866,6 +920,7 @@ class Publisher:
             updated_at=wire.utcnow_iso(),
             files=dict(sorted(state.files.items())),
             deleted=tuple(sorted(state.deleted)),
+            withheld=state.withheld,
         )
 
     def _put_control(

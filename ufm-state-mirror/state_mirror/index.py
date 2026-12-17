@@ -626,7 +626,7 @@ def describe(
             for sub in index.subscriptions.values()
             if (sub.owner, sub.export) == (record.owner, record.export)
         )
-        for path, entry in sorted((manifest.files if manifest else {}).items()):
+        for path, entry in sorted((manifest.published_files if manifest else {}).items()):
             files.append(
                 {
                     "shared_path": os.path.normpath(os.path.join(record.shared_root, path)),
