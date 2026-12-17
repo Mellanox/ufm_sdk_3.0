@@ -41,6 +41,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from state_mirror import keys
 from state_mirror.wire import META_SUFFIX, Identity
 
 log = logging.getLogger(__name__)
@@ -53,7 +54,7 @@ OWNER_PLUGIN = "plugin"
 
 # First key segment under an owner prefix that holds StateMirror's own control
 # objects (export manifests, the publisher record). No export may use it.
-RESERVED_EXPORT_NAME = "state-mirror"
+RESERVED_EXPORT_NAME = keys.CONTROL_SEGMENT
 
 # The UFM files tree. A claim on a file is made by its path in this tree (the
 # "shared path"), which is what the legacy PVC mode mounted into every pod.
@@ -191,7 +192,7 @@ class Owner:
 
     def key_prefix(self, deployment_id: str) -> str:
         """Backend key prefix of everything this owner writes (HLD 9.2)."""
-        return f"ufm:{deployment_id}:owner:{self.label}:"
+        return keys.owner_prefix(deployment_id, self.label)
 
 
 @dataclass(frozen=True)
@@ -675,7 +676,7 @@ class _SharingParser:
             name=name,
             root=root,
             shared_root=shared_root,
-            key_prefix=f"{owner.key_prefix(deployment_id)}{name}:",
+            key_prefix=keys.export_prefix(deployment_id, owner.label, name),
             members=tuple(members),
         )
 
