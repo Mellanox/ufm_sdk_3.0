@@ -116,7 +116,11 @@ class DirectoryHandler(BaseHandler):
 
     def stored_children(self) -> list[str]:
         """The children restore takes from the backend, as paths below the entry."""
-        return [rel for rel in self._iter_redis_relpaths() if self.is_listed(rel)]
+        return [
+            rel
+            for rel in self._iter_redis_relpaths()
+            if self.is_listed(rel, self._key_for_rel(rel))
+        ]
 
     def _not_superseded(self, children: list[str]) -> list[str]:
         """``children`` without those a newer child takes the place of.

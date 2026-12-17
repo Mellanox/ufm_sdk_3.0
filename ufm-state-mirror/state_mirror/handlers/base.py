@@ -174,6 +174,7 @@ class BaseHandler:
         # file whose body was not removed yet, and must not come back; a body
         # it lists must be there.
         self.manifest: Optional[Any] = None
+        self._manifest_keys: Optional[tuple] = None
         # The entry whose export root is checked. It is this entry, except for the
         # handler that reads the old key of a member: that one has no export, and
         # takes the boundary of the member it stands in for.
@@ -383,9 +384,26 @@ class BaseHandler:
             return self.entry.export_path
         return os.path.normpath(os.path.join(self.entry.export_path, child))
 
-    def is_listed(self, child: Optional[str] = None) -> bool:
-        """Whether restore may materialize this file (see ``manifest``)."""
-        return self.manifest is None or self.export_path_of(child) in self.manifest.files
+    def is_listed(self, child: Optional[str] = None, key: Optional[str] = None) -> bool:
+        """Whether restore may materialize this file (see ``manifest``).
+
+        The manifest lists it by its path or by its backend ``key`` (the key of
+        the entry when not given). The key counts because a classifier can
+        move a member to another path and keep its ``key``: the manifest then
+        still names the old path, and the body under that key is the state of
+        the file at its new path.
+        """
+        if self.manifest is None or self.export_path_of(child) in self.manifest.files:
+            return True
+        return (self.entry.redis_key if key is None else key) in self._listed_keys()
+
+    def _listed_keys(self) -> frozenset:
+        """Backend keys of the bodies that ``manifest`` lists."""
+        manifest = self.manifest
+        if self._manifest_keys is None or self._manifest_keys[0] is not manifest:
+            listed = frozenset(manifest.key_of(path) for path in manifest.files)
+            self._manifest_keys = (manifest, listed)
+        return self._manifest_keys[1]
 
     def deleted_by_owner(self) -> bool:
         """Whether the manifest records that the owner deleted this file.
@@ -401,12 +419,13 @@ class BaseHandler:
         The owner committed that file, so its absence is lost state, not a
         first install: seeding a baseline over it, or skipping it, would start
         the consumer on less than what was published. A file the manifest
-        records under another key (the classifier changed since) is not judged.
+        records under another key (the classifier changed since) is not judged;
+        one it records under this key at another path (the member moved) is.
         """
         if self.manifest is None:
             return
         path = self.export_path_of(child)
-        if path in self.manifest.files and self.manifest.key_of(path) == key:
+        if key in self._listed_keys():
             raise wire.WireError(
                 f"{key}: export manifest revision {self.manifest.revision} lists {path!r} "
                 "but its body is not in the backend"
