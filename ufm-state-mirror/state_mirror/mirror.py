@@ -31,12 +31,27 @@ import time
 from collections import OrderedDict
 from contextlib import suppress
 
-from state_mirror.classifier import Classifier, Entry, Handler
+from state_mirror.classifier import Classifier, ClassifierError, Entry, Handler
 from state_mirror.handlers import MirrorResult, make_handler
 from state_mirror.handlers.base import path_exists
 from state_mirror.handlers.sqlite import SqliteHandler
 from state_mirror.health import DEFAULT_PORT, HealthServer, HealthState
+from state_mirror.index import (
+    ClaimResult,
+    Claims,
+    active_classifier,
+    default_claimant,
+    warn_if_default_claimant,
+)
+from state_mirror.publisher import DEFAULT_DELETE_GRACE_S, Publisher
 from state_mirror.redis_errors import LOCAL_IO_REASON, classify_redis_error
+from state_mirror.reload import (
+    DEFAULT_CHECK_INTERVAL_S,
+    ClassifierChange,
+    ClassifierFile,
+    ReloadRejected,
+    WatchUnavailable,
+)
 from state_mirror.watcher import MirrorEventHandler, PathResolver, build_observer
 
 log = logging.getLogger("state_mirror.mirror")
@@ -67,17 +82,50 @@ class Mirror:
         written_by: str,
         state: HealthState | None = None,
         max_queue: int = DEFAULT_MAX_QUEUE,
+        publisher: Publisher | None = None,
+        classifier_file: ClassifierFile | None = None,
+        reload_check_interval_s: float = DEFAULT_CHECK_INTERVAL_S,
+        claims: Claims | None = None,
     ):
         self.store = store
+        self.state = state or HealthState()
+        self._ufm_version = ufm_version
+        self._written_by = written_by
+        # Set for a version 2 classifier with exports. It owns the epoch and the
+        # export manifests; without it the mirror behaves exactly as before.
+        self._publisher = publisher
+        self._swept_unlisted = False
+        # ``_declared`` is the classifier as written; ``_classifier`` is the one
+        # in use, which leaves out the exports whose ownership claim was rejected.
+        self._declared = classifier
+        self._taken_by_another_owner: set[str] = set()
+        self._classifier = classifier
+        # Set for a version 2 classifier: the claims of this sidecar in the index.
+        self._claims = claims
+        self._idle_logged = False
+        self._conflicts: set[str] = set()
+        # Exports of a refused classifier change that another owner holds.
+        self._reload_conflicts: set[str] = set()
+        # Exports whose handlers were removed without a reload (``_stop_exports``).
+        # Until a reload has built the handlers again they are not published,
+        # whatever the index says by then.
+        self._stopped_exports: set[str] = set()
+        # Set by the sidecar to pick up a changed classifier without a restart.
+        self._classifier_file = classifier_file
+        self._reload_check_interval_s = reload_check_interval_s
+        self._last_reload_check: float | None = None
+        # Digest of the last file content that was refused, so one bad file is
+        # logged and counted once, not on every check.
+        self._refused_digest: str | None = None
         self._handlers = [
-            make_handler(e, store, ufm_version, written_by) for e in classifier.entries
+            make_handler(e, store, ufm_version, written_by, publication=publisher)
+            for e in classifier.entries
         ]
         self._by_path = {h.entry.path: h for h in self._handlers}
         # Per-sqlite-DB last-poll time so a DB is fingerprinted no more often than
         # its poll_interval_ms. The change fingerprint itself lives on the handler
         # (SqliteHandler gates its own snapshot), so there is no signature cache here.
         self._sql_last_poll: dict[str, float] = {}
-        self.state = state or HealthState()
         self._resolver = PathResolver(classifier.entries)
         self._lock = threading.Lock()
         self._dirty: set[str] = set()
@@ -183,6 +231,8 @@ class Mirror:
         Honors each entry's ``rate_limit_ms`` so a hot file is coalesced rather
         than shipped on every event; deferred paths are requeued.
         """
+        if self._fenced():
+            return 0
         with self._lock:
             dirty = list(self._dirty)
             self._dirty = set()
@@ -215,17 +265,61 @@ class Mirror:
         if requeue:
             with self._lock:
                 self._dirty |= requeue
-        deleted = self.flush_pending_deletes()
+        deleted = self.flush_pending_deletes(self._waiting_groups(requeue))
         aggregate = aggregate.plus(deleted)
         ops += deleted.writes
+        published = self._publish_manifests()
+        aggregate = aggregate.plus(published)
+        ops += published.writes
         if aggregate.backend_failures:
             self.state.mark_backend_unreachable()
         if ops:
             self.state.add_mirror_ops(ops)
         return ops
 
-    def flush_pending_deletes(self) -> MirrorResult:
+    def _fenced(self) -> bool:
+        """A fenced publisher writes nothing: not a body, a manifest or a delete."""
+        return self._publisher is not None and self._publisher.fenced
+
+    def _publish_manifests(self, heartbeat: bool = False) -> MirrorResult:
+        """Commit this cycle's changes to the export manifests.
+
+        Runs after the bodies were written and the observed deletes were taken
+        out of the file lists, so one manifest write carries every add, change,
+        delete and rename of the cycle. Then deletes the bodies whose grace
+        period is over. ``heartbeat`` also rewrites the publisher record.
+        """
+        if self._publisher is None:
+            return MirrorResult()
+        result = self._publisher.commit()
+        if heartbeat:
+            result = result.plus(self._publisher.heartbeat())
+        result = result.plus(self._publisher.collect_garbage())
+        self._record_result(result)
+        # Counted after the write: an export is migrated once its manifest says so.
+        self.state.set_legacy_migration_pending(len(self._publisher.migration_pending()))
+        return result
+
+    @staticmethod
+    def _delete_group(entry: Entry) -> tuple[str, str]:
+        """What a delete of ``entry`` waits for: its export, or the entry alone."""
+        export = getattr(entry, "export", None)
+        return ("export", export) if export else ("entry", entry.path)
+
+    def _waiting_groups(self, paths: set[str]) -> frozenset:
+        """The groups of the entries ``paths`` whose write is still owed."""
+        handlers = (self._by_path.get(path) for path in paths)
+        return frozenset(self._delete_group(h.entry) for h in handlers if h is not None)
+
+    def flush_pending_deletes(self, waiting: frozenset = frozenset()) -> MirrorResult:
         """Propagate observed deletes to the backend; retry the ones that failed.
+
+        A delete stays queued while a write of its export is still owed
+        (``waiting``, see :meth:`_waiting_groups`): the write was deferred by
+        the rate limit or it failed. A rename is a write of the new path and a
+        delete of the old one, and taking the old path out before the new one
+        is stored would leave the file in neither: a pod that restarts then
+        restores nothing of it. The delete goes out with the cycle that writes.
 
         Only keys the sidecar actually observed being deleted are in
         ``_pending_deletes``, so this never removes a backend object for a file
@@ -240,6 +334,9 @@ class Mirror:
         failures: list[BaseException] = []
         for key, (entry_path, fs_path) in items:
             self.state.heartbeat()
+            owner = self._by_path.get(entry_path)
+            if owner is not None and self._delete_group(owner.entry) in waiting:
+                continue
             try:
                 reappeared = path_exists(fs_path)
             except OSError as exc:
@@ -253,11 +350,12 @@ class Mirror:
                     self._pending_deletes.pop(key, None)
                 continue
             try:
-                self._apply_delete(entry_path, fs_path)
+                wrote = self._apply_delete(entry_path, fs_path)
                 with self._lock:
                     self._pending_deletes.pop(key, None)
-                writes += 1
-                self.state.record_write_ok()
+                if wrote:
+                    writes += 1
+                    self.state.record_write_ok()
             except Exception as exc:
                 reason = _reason(exc)
                 log.exception("delete failed for %s [%s]; will retry next cycle", key, reason)
@@ -265,14 +363,23 @@ class Mirror:
                 failures.append(exc)
         return MirrorResult(writes=writes, failures=tuple(failures))
 
-    def _apply_delete(self, entry_path: str, fs_path: str) -> None:
+    def _apply_delete(self, entry_path: str, fs_path: str) -> bool:
+        """Propagate one observed delete; return whether the backend was written."""
         handler = self._by_path.get(entry_path)
         if handler is None:
-            return
+            return False
+        if self._publisher is not None:
+            # State sharing: the file leaves the export manifest, which is what
+            # subscribers act on. The manifest is written at the end of this
+            # cycle; the body is deleted after that, when a grace period is over.
+            child = os.path.relpath(fs_path, entry_path) if handler.entry.is_directory else None
+            self._publisher.removed(handler.entry.export, handler.export_path_of(child))
+            return False
         if handler.entry.is_directory:
             handler.on_delete_child(os.path.relpath(fs_path, entry_path))
         else:
             handler.on_delete()
+        return True
 
     def full_scan(self) -> MirrorResult:
         """Mirror every entry and report all work and failures.
@@ -281,14 +388,21 @@ class Mirror:
         unobserved drift (HLD 5.3.7). Heartbeats per entry so a slow backend can
         extend the scan without tripping the liveness probe.
         """
+        if self._fenced():
+            return MirrorResult()
         aggregate = MirrorResult()
+        failed: set[str] = set()
         for handler in self._handlers:
             self.state.heartbeat()
             result = self._mirror_handler(handler)
             self._record_result(result)
             aggregate = aggregate.plus(result)
-        flushed = self.flush_pending_deletes()
+            if result.failures:
+                failed.add(handler.entry.path)
+        flushed = self.flush_pending_deletes(self._waiting_groups(failed))
         aggregate = aggregate.plus(flushed)
+        self._complete_migration(aggregate)
+        aggregate = aggregate.plus(self._publish_manifests(heartbeat=True))
         aggregate = aggregate.plus(self._scan_unexpected_deletes())
         if aggregate.backend_failures:
             # Successful siblings may have followed a failed operation. Preserve
@@ -306,6 +420,23 @@ class Mirror:
             self.state.add_mirror_ops(aggregate.writes)
         return aggregate
 
+    def _complete_migration(self, scan: MirrorResult) -> None:
+        """After a scan that wrote every body, stop restoring from the old keys.
+
+        An export whose members name a ``legacyKey`` is restored from those keys
+        until its manifest says it was published completely under its own. A
+        scan with a failure may have left a body unwritten, so it does not count.
+        """
+        if self._publisher is None:
+            return
+        if scan.succeeded:
+            for name in self._publisher.complete_migration():
+                log.info(
+                    "export %s is published under its own keys; restore no longer reads "
+                    "its old keys (they are kept in the backend)",
+                    name,
+                )
+
     def _scan_unexpected_deletes(self) -> MirrorResult:
         """Count keys present in the backend whose local file vanished (HLD 5.3.7).
 
@@ -319,6 +450,10 @@ class Mirror:
         with self._lock:
             pending = set(self._pending_deletes)
             known_at_start = set(self._known_drift)
+        if self._publisher is not None:
+            # A body that left its manifest and waits out the grace period is an
+            # intended delete, not drift.
+            pending |= self._publisher.awaiting_delete()
         current: set[str] = set()
         failures: list[BaseException] = []
         reads = 0
@@ -400,6 +535,8 @@ class Mirror:
         return key == handler.entry.redis_key
 
     def poll_sqlite(self, now: float | None = None) -> int:
+        if self._fenced():
+            return 0
         now = time.monotonic() if now is None else now
         sent = 0
         aggregate = MirrorResult()
@@ -425,6 +562,9 @@ class Mirror:
                 self.state.set_snapshot_duration(
                     os.path.basename(path), handler.last_snapshot_seconds
                 )
+        published = self._publish_manifests()
+        aggregate = aggregate.plus(published)
+        sent += published.writes
         if sent:
             self.state.add_mirror_ops(sent)
         if aggregate.backend_failures:
@@ -467,28 +607,441 @@ class Mirror:
 
     def start_watching(self) -> bool:
         """Arm every required watchdog watch; return whether strict setup passed."""
+        observer = self._arm(self._resolver, self._event_handler)
+        self._observer = observer
+        self.state.mark_watching(observer is not None, all_required_armed=observer is not None)
+        return observer is not None
+
+    def _arm(self, resolver: PathResolver, event_handler: MirrorEventHandler):
+        """Start an observer for ``resolver``; ``None`` if a required watch failed."""
         try:
-            setup = build_observer(self._resolver, self._event_handler)
+            setup = build_observer(resolver, event_handler)
             if not setup.complete:
                 for exc in setup.failures:
                     log.error("required watchdog setup failed: %s", exc)
-                self.state.mark_watching(False, all_required_armed=False)
-                return False
+                return None
             observer = setup.observer
             observer.start()
             if not self._observer_healthy(observer):
                 raise RuntimeError("watchdog observer or required emitter did not become active")
-            self._observer = observer
             log.info("watchdog observer started")
-            self.state.mark_watching(True, all_required_armed=True)
-            return True
+            return observer
         except Exception:
             log.exception("watchdog observer failed to start")
             if "observer" in locals():
                 self._cleanup_observer(observer)
-            self._observer = None
-            self.state.mark_watching(False, all_required_armed=False)
+            return None
+
+    # --- classifier reload ---------------------------------------------------
+
+    def check_classifier(self, now: float | None = None, scan: bool = True) -> bool:
+        """Apply a changed classifier file; return whether one was applied.
+
+        ``scan`` publishes what the change added at once. A startup attempt
+        passes ``False``: its own scan follows, after the publisher has started.
+
+        A file that cannot be read, is not a valid classifier, or cannot be
+        applied to a running sidecar is refused: the previous classifier stays
+        in use, the error is logged and shown in ``/metrics``, and readiness is
+        not touched. A failure of the backend is retried on the next check.
+        """
+        if self._classifier_file is None or self._fenced():
             return False
+        now = time.monotonic() if now is None else now
+        if (
+            self._last_reload_check is not None
+            and now - self._last_reload_check < self._reload_check_interval_s
+        ):
+            return False
+        self._last_reload_check = now
+        try:
+            change = self._classifier_file.poll()
+        except OSError as exc:
+            self._refuse(None, f"cannot read {self._classifier_file.path}: {exc}")
+            return False
+        if change is None:
+            if self._refused_digest is not None or self.state.classifier_reload_failed:
+                log.info("classifier file is again the classifier in use")
+                self._refused_digest = None
+                self._reload_conflicts = set()
+                self.state.clear_classifier_reload_failure()
+            return False
+        if change.digest == self._refused_digest:
+            return False
+        try:
+            classifier = change.parse()
+            self._reload_declared(classifier)
+        except (ClassifierError, ReloadRejected) as exc:
+            self._refuse(change, str(exc))
+            return False
+        except Exception as exc:
+            # Backend or local I/O failure while applying: nothing was switched.
+            # Count it once for this file, and try again on the next check.
+            reason = _reason(exc)
+            self.state.record_error(
+                reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
+            )
+            if not self.state.classifier_reload_failed:
+                self.state.record_classifier_reload_failure()
+            log.exception("classifier reload failed [%s]; will retry", reason)
+            return False
+        self._classifier_file.applied(change)
+        self._refused_digest = None
+        self._reload_conflicts = set()
+        self.state.record_classifier_reload()
+        log.info(
+            "classifier reloaded (sha256 %s): %d entries, %d export(s)",
+            change.digest[:12],
+            len(classifier),
+            len(classifier.exports),
+        )
+        if scan:
+            # Publish what the change added now, not at the next periodic scan.
+            self.full_scan()
+        return True
+
+    def _refuse(self, change: ClassifierChange | None, why: str) -> None:
+        self._refused_digest = None if change is None else change.digest
+        if change is None and self.state.classifier_reload_failed:
+            return
+        self.state.record_classifier_reload_failure()
+        log.error(
+            "classifier change refused, keeping the classifier in use%s: %s",
+            "" if change is None else f" (refused file sha256 {change.digest[:12]})",
+            why,
+        )
+
+    # --- ownership claims ----------------------------------------------------
+
+    def apply_claims(self) -> bool | None:
+        """Claim the exports of the classifier and publish only the accepted ones.
+
+        Run at startup and once per full scan, so a claim that UFM took over, or
+        one that became free, is noticed. Returns whether the sidecar may be
+        ready, or ``None`` when the index could not be read or written (nothing
+        was changed; the caller tries again).
+        """
+        if self._claims is None or self._fenced():
+            return True
+        try:
+            result = self._claims.claim(self._declared)
+        except Exception as exc:
+            self._claim_failed(exc, "ownership claim failed [%s]; will retry")
+            return None
+        self._set_rejected(result)
+        try:
+            active = active_classifier(self._declared, result)
+            if self._stopped_exports or {e.name for e in active.exports} != {
+                e.name for e in self._classifier.exports
+            }:
+                self.reload(active)
+        except Exception as exc:
+            # The index has the answer; only the switch to it failed. A rejected
+            # export must stop now and be shown, whatever stopped the switch.
+            self._claim_failed(exc, "cannot switch to the accepted exports [%s]; will retry")
+            self._stop_exports(set(result.rejected))
+            # An export that was stopped and is accepted again has no handlers
+            # until the switch succeeds: the sidecar is not ready before that.
+            self._report_claims(result, blocking=True)
+            return None
+        self._report_claims(result)
+        return not result.blocking
+
+    def _claim_failed(self, exc: Exception, message: str) -> None:
+        reason = _reason(exc)
+        log.exception(message, reason)
+        self.state.record_error(
+            reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
+        )
+
+    def _stop_exports(self, names: set[str]) -> None:
+        """Stop publishing the exports ``names`` without a reload.
+
+        Used when the reload that would drop them failed. Their handlers go, so
+        no event and no scan writes them again, and the publisher writes no
+        manifest of them, not even a change that was already waiting. Their
+        watches and stored manifests stay as they are until a later claim check
+        completes the reload.
+        """
+        if self._publisher is not None:
+            self._publisher.suspend(names)
+        with self._lock:
+            handlers = [h for h in self._handlers if h.entry.export not in names]
+            stopped = len(self._handlers) - len(handlers)
+            if not stopped:
+                return
+            self._stopped_exports |= {
+                h.entry.export for h in self._handlers if h.entry.export in names
+            }
+            self._handlers = handlers
+            self._by_path = {h.entry.path: h for h in handlers}
+            self._dirty &= set(self._by_path)
+            # Stays an OrderedDict: a full queue drops its oldest delete.
+            self._pending_deletes = OrderedDict(
+                (key, pending)
+                for key, pending in self._pending_deletes.items()
+                if pending[0] in self._by_path
+            )
+        log.error(
+            "stopped publishing %d entr%s of rejected export(s) %s",
+            stopped,
+            "y" if stopped == 1 else "ies",
+            ", ".join(sorted(names)),
+        )
+
+    def _report_claims(self, result: ClaimResult, blocking: bool = False) -> None:
+        """Log and show ``result``. ``blocking`` holds readiness whatever it says."""
+        new = set(result.rejected) - self._conflicts
+        for name in sorted(new):
+            log.error(
+                "ownership claim rejected, the export is not published: %s",
+                result.rejected[name],
+            )
+        for name in sorted(self._conflicts - set(result.rejected)):
+            log.info("ownership claim of export %s is accepted now", name)
+        for name in result.displaced:
+            log.warning("this claim took over the shared path of %s; its record is rejected", name)
+        for name, required in sorted(result.unowned.items()):
+            if name not in self.state.imports_unowned or not self.state.imports_unowned[name]:
+                log.warning(
+                    "import %s: no owner has claimed its export%s",
+                    name,
+                    " (required: not ready)" if required else "",
+                )
+        self._conflicts = set(result.rejected)
+        self.state.set_claims(
+            self._conflicts | self._reload_conflicts,
+            set(result.unowned),
+            result.blocking or blocking,
+            new_rejections=len(new),
+        )
+
+    def _reload_declared(self, declared: Classifier) -> None:
+        """Apply a changed classifier file, after its exports were claimed.
+
+        A change whose claim is rejected is refused as a whole: the sidecar
+        keeps the classifier in use and stays ready.
+        """
+        if self._claims is None:
+            self.reload(declared)
+            self._declared = declared
+            return
+        if declared.identity != self._declared.identity:
+            raise ReloadRejected(
+                "the deployment and the owner cannot change while running; "
+                "restart the pod to apply this classifier"
+            )
+        result = self._claims.claim(declared, dry_run=True)
+        self._refuse_blocking(result)
+        result = self._claims.claim(declared)
+        try:
+            self._refuse_blocking(result)
+            self._set_rejected(result)
+            self.reload(active_classifier(declared, result))
+        except Exception:
+            self._set_rejected(None)
+            self._restore_claims()
+            raise
+        self._declared = declared
+        self._report_claims(result)
+
+    def _set_rejected(self, result: ClaimResult | None) -> None:
+        """Tell the publisher which exports are held back by a rejected claim.
+
+        It keeps their file lists for restore. ``None`` puts back the exports
+        that the classifier in use holds back.
+        """
+        if self._publisher is None:
+            return
+        if result is not None:
+            self._publisher.set_rejected(set(result.rejected))
+            # Held by another owner (UFM took the path). Where another install
+            # of this owner holds it, the stored manifests are that install's.
+            # And where such an install holds any claim, the manifests under
+            # this owner's keys may be its own even when the conflict that was
+            # reported is with a third owner.
+            owner = self._declared.identity.owner
+            self._publisher.set_other_install(result.other_install)
+            self._taken_by_another_owner = (
+                set()
+                if result.other_install
+                else {
+                    name
+                    for name, conflict in result.rejected.items()
+                    if conflict.holder_owner != owner
+                }
+            )
+            return
+        active = {export.name for export in self._classifier.exports}
+        self._publisher.set_rejected({export.name for export in self._declared.exports} - active)
+
+    def _withhold_without_a_start(self) -> None:
+        """Hide what an earlier pod published of exports another owner holds now.
+
+        The publisher is not started here, so nothing else would mark those
+        manifests. Tried again with every startup attempt until it is done.
+        """
+        try:
+            if self._publisher.withhold_unstarted(self._taken_by_another_owner):
+                self.state.record_write_ok()
+        except Exception as exc:
+            reason = _reason(exc)
+            log.exception("cannot withhold the manifests of rejected exports [%s]", reason)
+            self.state.record_error(
+                reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
+            )
+
+    def _restore_claims(self) -> None:
+        """Put the claims of the classifier in use back after a reload failed.
+
+        The index already had the new claims, so the exports the change removed
+        were released, and another sidecar may have taken one of them since. Say
+        so: this sidecar keeps publishing that export until the claim check of
+        the next full scan drops it.
+        """
+        try:
+            result = self._claims.claim(self._declared)
+        except Exception:
+            log.exception(
+                "could not put the previous ownership claims back after a failed "
+                "classifier reload; the next full scan claims again"
+            )
+            return
+        if result.rejected:
+            log.error(
+                "could not put the previous ownership claims back after a failed "
+                "classifier reload; another owner took them: %s",
+                "; ".join(str(conflict) for conflict in result.rejected.values()),
+            )
+            self._report_claims(result)
+
+    def _refuse_blocking(self, result: ClaimResult) -> None:
+        if not result.blocking:
+            return
+        new = set(result.rejected) - self._reload_conflicts - self._conflicts
+        self._reload_conflicts = set(result.rejected)
+        self.state.set_claims(
+            self._conflicts | self._reload_conflicts,
+            {n for n, v in self.state.imports_unowned.items() if v},
+            self.state.claims_blocking,
+            new_rejections=len(new),
+        )
+        problems = [str(conflict) for conflict in result.rejected.values()]
+        problems += [
+            f"required import {name}: no owner has claimed its export"
+            for name, required in sorted(result.unowned.items())
+            if required
+        ]
+        raise ReloadRejected("; ".join(problems))
+
+    def reload(self, classifier: Classifier) -> None:
+        """Switch a running mirror to ``classifier``.
+
+        Raises :class:`ReloadRejected` when the change needs a restart,
+        :class:`WatchUnavailable` when its paths cannot be watched right now,
+        and any backend error from preparing a new export. In every case
+        nothing was switched. After it returns, new entries are watched and published and
+        removed entries are not. Nothing is deleted from the backend.
+        """
+        current = self._classifier
+        if (classifier.schema_version, classifier.identity) != (
+            current.schema_version,
+            current.identity,
+        ):
+            raise ReloadRejected(
+                "the schema version, the deployment and the owner cannot change while "
+                "running; restart the pod to apply this classifier"
+            )
+        if classifier.exports and (self._publisher is None or self._publisher.retire_only):
+            raise ReloadRejected(
+                "this sidecar started without exports; restart the pod to publish exports"
+            )
+        resolver = PathResolver(classifier.entries)
+        event_handler = MirrorEventHandler(resolver, self._mark_dirty, self._mark_delete)
+        # The new observer runs before the old one stops, so no event is lost.
+        observer = self._arm(resolver, event_handler)
+        if observer is None and self._observer is not None:
+            raise WatchUnavailable("cannot watch every path of the new classifier")
+        kept = {handler.entry: handler for handler in self._handlers}
+        retired: list[str] = []
+        # Whether the old key of each added entry holds state. It is read before
+        # the publisher changes: a backend error here must leave the publisher
+        # and the handlers on the same classifier.
+        old_keys: dict[Entry, bool] = {}
+        if self._publisher is not None:
+            try:
+                for entry in classifier.entries:
+                    if entry not in kept and entry.legacy_key is not None:
+                        old_keys[entry] = self._publisher.old_key_holds_state(entry)
+                retired = self._publisher.reconfigure(classifier, progress=self.state.heartbeat)
+            except Exception:
+                if observer is not None:
+                    self._cleanup_observer(observer)
+                raise
+        handlers = [
+            kept.get(entry)
+            or make_handler(
+                entry,
+                self.store,
+                self._ufm_version,
+                self._written_by,
+                publication=self._publisher,
+            )
+            for entry in classifier.entries
+            if entry in kept or not self._waits_for_restore(entry, old_keys.get(entry, False))
+        ]
+        previous = self._observer
+        with self._lock:
+            # A delete that was queued for a handler that this reload replaces or
+            # removes is dropped: the new handler of the same path may write to
+            # another key, and it must not delete what that key holds. The file
+            # stays in the backend, as with a delete the queue had to drop.
+            live = {id(handler) for handler in handlers}
+            stale = [
+                key
+                for key, (entry_path, _) in self._pending_deletes.items()
+                if id(self._by_path.get(entry_path)) not in live
+            ]
+            for key in stale:
+                del self._pending_deletes[key]
+            if stale:
+                log.warning(
+                    "classifier reload dropped %d queued delete(s) of changed or removed "
+                    "entries; those files stay in the backend",
+                    len(stale),
+                )
+            self._handlers = handlers
+            self._by_path = {h.entry.path: h for h in handlers}
+            self._resolver = resolver
+            self._event_handler = event_handler
+            self._observer = observer
+            self._classifier = classifier
+            paths = set(self._by_path)
+            self._dirty &= paths
+            self._last_ship = {p: t for p, t in self._last_ship.items() if p in paths}
+            self._sql_last_poll = {p: t for p, t in self._sql_last_poll.items() if p in paths}
+        if previous is not None:
+            self._cleanup_observer(previous)
+        elif observer is not None:
+            self.state.mark_watching(True, all_required_armed=True)
+        for name in retired:
+            self.state.forget_export(name)
+        # Every entry of ``classifier`` has a handler again.
+        self._stopped_exports = set()
+
+    def _waits_for_restore(self, entry: Entry, old_key_holds_state: bool) -> bool:
+        """Whether a reload must leave ``entry`` unpublished until the next pod start."""
+        if self._publisher is None or not self._publisher.holds_unrestored_state(
+            entry, old_key_holds_state
+        ):
+            return False
+        log.warning(
+            "%s is not published until the next pod start: its old key %s (legacyKey) holds "
+            "state that this pod did not restore, and the file here is not that state",
+            entry.path,
+            entry.legacy_key,
+        )
+        return True
 
     def startup_once(self) -> bool:
         """Attempt watcher setup plus one fail-closed startup reconcile.
@@ -507,7 +1060,27 @@ class Mirror:
             self.state.mark_watching(True, all_required_armed=True)
         if not watchers_ok:
             watchers_ok = self.start_watching()
+        # A sidecar held here by a rejected claim never reaches the loop that
+        # reads the classifier file, so read it here: the operator can then
+        # correct the classifier without restarting the pod.
+        self.check_classifier(scan=False)
+        claims_ok = self.apply_claims()
+        if claims_ok is None:
+            return self._startup_waits()
+        if self._publisher is not None and not self._publisher.started and self._nothing_accepted():
+            # Every export was rejected. Starting the publisher would take the
+            # epoch of the owner that holds them and retire what it published.
+            if not self._idle_logged:
+                log.warning("no export of this sidecar is accepted; not starting the publisher")
+                self._idle_logged = True
+            self._withhold_without_a_start()
+            return self._startup_waits()
+        self._idle_logged = False
+        if not self._start_publisher():
+            return self._startup_waits()
         result = self.full_scan()
+        if result.succeeded:
+            result = result.plus(self._sweep_unlisted())
         if not result.backend_failures and result.backend_ops == 0:
             try:
                 self.store.probe()
@@ -528,8 +1101,85 @@ class Mirror:
         if not watchers_ok and self.state.allow_poll_only:
             log.warning("UNSUPPORTED poll-only mode enabled; readiness may pass without watchdog")
         watcher_gate = watchers_ok or self.state.allow_poll_only
-        self.state.mark_initial_reconcile(result.succeeded)
-        return result.succeeded and watcher_gate
+        self.state.mark_initial_reconcile(result.succeeded and claims_ok)
+        return result.succeeded and watcher_gate and claims_ok
+
+    def _startup_waits(self) -> bool:
+        """End a startup attempt that stopped before the scan; always ``False``.
+
+        The attempt is retried, so the loop is alive. An earlier attempt that
+        reached the scan has started the liveness timer, and only the scan
+        refreshes it: without this, a backend that stays down for longer than
+        the liveness timeout would get a sidecar that is still retrying
+        restarted.
+        """
+        self.state.heartbeat()
+        return False
+
+    def _nothing_accepted(self) -> bool:
+        """The classifier declares exports and the index accepted none of them."""
+        return bool(self._declared.exports) and not self._classifier.exports
+
+    def _start_publisher(self) -> bool:
+        """Take the publisher epoch before the first body is written."""
+        if self._publisher is None or self._publisher.started:
+            return True
+        try:
+            self._publisher.start()
+        except Exception as exc:
+            reason = _reason(exc)
+            log.exception("publisher could not take its epoch [%s]", reason)
+            self.state.record_error(
+                reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
+            )
+            return False
+        self.state.record_write_ok()
+        self.state.set_publisher_epoch(self._publisher.epoch)
+        self._hold_unrestored()
+        return True
+
+    def _hold_unrestored(self) -> None:
+        """Leave unpublished the members whose old key this pod did not restore.
+
+        A reload in an earlier run of this sidecar added them and recorded it in
+        the manifest. Restore takes the record out when it has read the old
+        keys; while it is there, this is the same pod without a restore since
+        (only the sidecar started again), and the file on disk is not that state.
+        """
+        held = []
+        for handler in self._handlers:
+            entry = handler.entry
+            if entry.legacy_key is None or not self._publisher.awaits_restore(entry):
+                continue
+            try:
+                holds = self._publisher.old_key_holds_state(entry)
+            except Exception:
+                log.exception("cannot read old key %s; not publishing its file", entry.legacy_key)
+                holds = True
+            if self._waits_for_restore(entry, holds):
+                held.append(handler)
+        if not held:
+            return
+        with self._lock:
+            self._handlers = [h for h in self._handlers if h not in held]
+            self._by_path = {h.entry.path: h for h in self._handlers}
+            self._dirty &= set(self._by_path)
+
+    def _sweep_unlisted(self) -> MirrorResult:
+        """Once per run: queue the bodies an earlier run left without a manifest entry."""
+        if self._publisher is None or self._swept_unlisted or self._fenced():
+            return MirrorResult()
+        try:
+            self._publisher.sweep_unlisted()
+        except Exception as exc:
+            reason = _reason(exc)
+            log.exception("search for unlisted bodies failed [%s]", reason)
+            self.state.record_error(
+                reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
+            )
+            return MirrorResult(failures=(exc,))
+        self._swept_unlisted = True
+        return MirrorResult(reads=1)
 
     def run_forever(
         self,
@@ -561,11 +1211,13 @@ class Mirror:
                 self._wakeup.wait(timeout=poll_interval_s)
                 self._wakeup.clear()
                 now = time.monotonic()
+                self.check_classifier(now=now)
                 self.drain_once(now=now)
                 # poll_sqlite enforces each DB's own poll_interval_ms internally.
                 self.poll_sqlite(now=now)
                 if now - last_scan >= scan_interval_s:
                     self.full_scan()
+                    self.apply_claims()
                     last_scan = now
                 with self._lock:
                     dirty_depth = len(self._dirty)
@@ -597,10 +1249,43 @@ def main() -> int:
     state = HealthState(allow_poll_only=allow_poll_only)
     HealthServer(state, port=port).start()
     try:
-        classifier = Classifier.load_file(classifier_path)
+        classifier_file, classifier = ClassifierFile.load(classifier_path)
         store = build_store(backend_from_env())
+        publisher = None
+        claimant = default_claimant(classifier)
+        warn_if_default_claimant(classifier)
+        claims = Claims.for_classifier(
+            classifier, store, ufm_version=ufm_version, written_by=written_by, claimant=claimant
+        )
+        # Without exports the publisher still starts once: an earlier pod of this
+        # owner may have left manifests that list files, and they are emptied.
+        if classifier.exports or classifier.identity is not None:
+            publisher = Publisher(
+                classifier,
+                store,
+                ufm_version=ufm_version,
+                written_by=written_by,
+                claimant=claimant,
+                pod_uid=os.environ.get("POD_UID") or os.environ.get("HOSTNAME", "unknown"),
+                delete_grace_s=float(
+                    os.environ.get("STATE_MIRROR_DELETE_GRACE_SECONDS", DEFAULT_DELETE_GRACE_S)
+                ),
+                on_fenced=lambda _epoch, _pod_uid: state.mark_publisher_fenced(),
+                on_revision=state.set_export_revision,
+            )
         mirror = Mirror(
-            classifier, store, ufm_version, written_by, state=state, max_queue=max_queue
+            classifier,
+            store,
+            ufm_version,
+            written_by,
+            state=state,
+            max_queue=max_queue,
+            publisher=publisher,
+            claims=claims,
+            classifier_file=classifier_file,
+            reload_check_interval_s=float(
+                os.environ.get("STATE_MIRROR_RELOAD_CHECK_SECONDS", DEFAULT_CHECK_INTERVAL_S)
+            ),
         )
     except Exception:
         log.exception("state-mirror sidecar failed to initialize")

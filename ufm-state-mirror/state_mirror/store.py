@@ -35,7 +35,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import Optional, Protocol
 
-from state_mirror import wire
+from state_mirror import keys, wire
 from state_mirror.k8s_errors import classify_k8s_error
 from state_mirror.redis_errors import classify_redis_error
 from state_mirror.wire import Meta
@@ -65,12 +65,23 @@ class Store(ABC):
 
     @abstractmethod
     def put_if_unchanged(
-        self, key: str, expected: Optional[tuple[bytes, Meta]], body: bytes, meta: Meta
+        self,
+        key: str,
+        expected: Optional[tuple[bytes, Meta]],
+        body: bytes,
+        meta: Meta,
+        *,
+        event: Optional[tuple[str, bytes]] = None,
     ) -> bool:
         """Atomically write only when body and metadata equal ``expected``.
 
         ``expected=None`` means the key must be absent. Returns ``False``
         on a concurrent change and never overwrites that change.
+
+        ``event`` is a ``(channel, payload)`` to announce together with a
+        successful write, for readers that want to hear of the change sooner
+        than their next poll. A backend whose readers can watch the object
+        itself ignores it.
         """
 
     @abstractmethod
@@ -108,7 +119,13 @@ class RedisStore(Store):
         wire.write_pair(self._client, key, body, meta)
 
     def put_if_unchanged(
-        self, key: str, expected: Optional[tuple[bytes, Meta]], body: bytes, meta: Meta
+        self,
+        key: str,
+        expected: Optional[tuple[bytes, Meta]],
+        body: bytes,
+        meta: Meta,
+        *,
+        event: Optional[tuple[str, bytes]] = None,
     ) -> bool:
         # Lua runs atomically on Redis. Check both body and metadata presence so
         # a partial/corrupt pair can never be accepted as an absent manifest.
@@ -123,8 +140,12 @@ else
 end
 redis.call('SET', KEYS[1], ARGV[4])
 redis.call('SET', KEYS[2], ARGV[5])
+if ARGV[6] ~= '' then redis.call('PUBLISH', ARGV[6], ARGV[7]) end
 return 1
 """
+        # The announcement is sent by the same script as the write, so a reader
+        # never hears of a revision that is not stored yet.
+        channel, payload = event or ("", b"")
         expected_body, expected_meta = expected or (b"", None)
         try:
             result = self._client.eval(
@@ -137,6 +158,8 @@ return 1
                 expected_meta.to_json() if expected_meta is not None else b"",
                 body,
                 meta.to_json(),
+                channel,
+                payload,
             )
         except Exception as exc:
             reason = classify_redis_error(exc)
@@ -151,10 +174,12 @@ return 1
         # Redis server for the scan, which is unacceptable on a shared/large
         # keyspace. ``scan_iter`` walks the keyspace incrementally without
         # blocking other clients (called on directory restore and per full-scan).
-        keys = []
-        for key in self._client.scan_iter(match=prefix + "*"):
-            keys.append(key.decode() if isinstance(key, (bytes, bytearray)) else key)
-        return keys
+        # The prefix is literal text: a path such as ``cfg[1]/`` must not be
+        # read as a character class by MATCH.
+        found = []
+        for key in self._client.scan_iter(match=_glob_escape(prefix) + "*"):
+            found.append(key.decode() if isinstance(key, (bytes, bytearray)) else key)
+        return found
 
     def probe(self) -> None:
         self._client.ping()
@@ -172,6 +197,12 @@ return 1
 MANAGED_BY_LABEL = "app.kubernetes.io/managed-by"
 MANAGED_BY_VALUE = "state-mirror"
 KEY_ANNOTATION = "state-mirror.nvidia.com/key"
+# State-sharing objects also say which deployment and owner they belong to, so
+# a listing selects one owner's objects in the apiserver and never fetches the
+# others'. ``kind`` marks control objects; a subscriber watches kind=manifest.
+DEPLOYMENT_LABEL = "state-mirror.nvidia.com/deployment"
+OWNER_LABEL = "state-mirror.nvidia.com/owner"
+KIND_LABEL = "state-mirror.nvidia.com/kind"
 
 # Field names within a ConfigMap object. The body is binary (base64 in the API,
 # so arbitrary file bytes survive); the metadata is UTF-8 JSON.
@@ -204,6 +235,50 @@ def configmap_name(key: str, prefix: str = _NAME_PREFIX) -> str:
         base = base[:keep].strip("-")
     name = f"{prefix}{base}-{digest}" if base else f"{prefix}{digest}"
     return name
+
+
+def owner_label_value(owner: str) -> str:
+    """Owner as a label value: ``ufm`` or ``plugin.<name>`` (':' is not allowed)."""
+    return owner.replace(":", ".")
+
+
+def configmap_labels(key: str) -> dict[str, str]:
+    """Labels of the ConfigMap that stores ``key``.
+
+    A key of an ``entries`` classifier gets the managed-by label only, as before.
+    """
+    labels = {MANAGED_BY_LABEL: MANAGED_BY_VALUE}
+    scope = keys.scope_of(key)
+    if scope is not None:
+        labels[DEPLOYMENT_LABEL] = scope.deployment_id
+        if scope.owner is not None:
+            labels[OWNER_LABEL] = owner_label_value(scope.owner)
+        if scope.kind is not None:
+            labels[KIND_LABEL] = scope.kind
+    return labels
+
+
+def list_selector(prefix: str) -> str:
+    """Label selector for the keys under ``prefix``.
+
+    When the prefix names a deployment and an owner the selector narrows to
+    them; the caller still filters by the prefix itself.
+    """
+    selector = f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}"
+    scope = keys.scope_of(prefix)
+    if scope is not None:
+        selector += f",{DEPLOYMENT_LABEL}={scope.deployment_id}"
+        if scope.owner is not None:
+            selector += f",{OWNER_LABEL}={owner_label_value(scope.owner)}"
+    return selector
+
+
+_GLOB_SPECIAL = re.compile(r"([\\*?\[\]])")
+
+
+def _glob_escape(text: str) -> str:
+    """``text`` as a Redis MATCH pattern that matches only ``text`` itself."""
+    return _GLOB_SPECIAL.sub(r"\\\1", text)
 
 
 class ConfigMapApi(Protocol):
@@ -277,7 +352,7 @@ class ConfigMapStore(Store):
         try:
             self._api.write_cm(
                 configmap_name(key),
-                labels={MANAGED_BY_LABEL: MANAGED_BY_VALUE},
+                labels=configmap_labels(key),
                 annotations={KEY_ANNOTATION: key},
                 data=data,
                 binary_data=binary_data,
@@ -291,8 +366,16 @@ class ConfigMapStore(Store):
         log.debug("wrote configmap for %s (%d bytes)", key, len(body))
 
     def put_if_unchanged(
-        self, key: str, expected: Optional[tuple[bytes, Meta]], body: bytes, meta: Meta
+        self,
+        key: str,
+        expected: Optional[tuple[bytes, Meta]],
+        body: bytes,
+        meta: Meta,
+        *,
+        event: Optional[tuple[str, bytes]] = None,
     ) -> bool:
+        # ``event`` is not used: a reader watches the ConfigMap itself, so the
+        # write below is the announcement.
         current = self._read(key)
         if current is None:
             if expected is not None:
@@ -317,7 +400,7 @@ class ConfigMapStore(Store):
             return self._api.write_cm_cas(
                 configmap_name(key),
                 expected_resource_version=resource_version,
-                labels={MANAGED_BY_LABEL: MANAGED_BY_VALUE},
+                labels=configmap_labels(key),
                 annotations={KEY_ANNOTATION: key},
                 data=data,
                 binary_data=binary_data,
@@ -340,7 +423,7 @@ class ConfigMapStore(Store):
         log.info("deleted configmap for %s", key)
 
     def list_keys(self, prefix: str) -> list[str]:
-        selector = f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}"
+        selector = list_selector(prefix)
         try:
             items = self._api.list_cms(selector)
         except Exception as exc:
