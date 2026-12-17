@@ -264,7 +264,7 @@ class Mirror:
         if requeue:
             with self._lock:
                 self._dirty |= requeue
-        deleted = self.flush_pending_deletes()
+        deleted = self.flush_pending_deletes(self._waiting_groups(requeue))
         aggregate = aggregate.plus(deleted)
         ops += deleted.writes
         published = self._publish_manifests()
@@ -299,8 +299,26 @@ class Mirror:
         self.state.set_legacy_migration_pending(len(self._publisher.migration_pending()))
         return result
 
-    def flush_pending_deletes(self) -> MirrorResult:
+    @staticmethod
+    def _delete_group(entry: Entry) -> tuple[str, str]:
+        """What a delete of ``entry`` waits for: its export, or the entry alone."""
+        export = getattr(entry, "export", None)
+        return ("export", export) if export else ("entry", entry.path)
+
+    def _waiting_groups(self, paths: set[str]) -> frozenset:
+        """The groups of the entries ``paths`` whose write is still owed."""
+        handlers = (self._by_path.get(path) for path in paths)
+        return frozenset(self._delete_group(h.entry) for h in handlers if h is not None)
+
+    def flush_pending_deletes(self, waiting: frozenset = frozenset()) -> MirrorResult:
         """Propagate observed deletes to the backend; retry the ones that failed.
+
+        A delete stays queued while a write of its export is still owed
+        (``waiting``, see :meth:`_waiting_groups`): the write was deferred by
+        the rate limit or it failed. A rename is a write of the new path and a
+        delete of the old one, and taking the old path out before the new one
+        is stored would leave the file in neither: a pod that restarts then
+        restores nothing of it. The delete goes out with the cycle that writes.
 
         Only keys the sidecar actually observed being deleted are in
         ``_pending_deletes``, so this never removes a backend object for a file
@@ -315,6 +333,9 @@ class Mirror:
         failures: list[BaseException] = []
         for key, (entry_path, fs_path) in items:
             self.state.heartbeat()
+            owner = self._by_path.get(entry_path)
+            if owner is not None and self._delete_group(owner.entry) in waiting:
+                continue
             try:
                 reappeared = path_exists(fs_path)
             except OSError as exc:
@@ -369,12 +390,15 @@ class Mirror:
         if self._fenced():
             return MirrorResult()
         aggregate = MirrorResult()
+        failed: set[str] = set()
         for handler in self._handlers:
             self.state.heartbeat()
             result = self._mirror_handler(handler)
             self._record_result(result)
             aggregate = aggregate.plus(result)
-        flushed = self.flush_pending_deletes()
+            if result.failures:
+                failed.add(handler.entry.path)
+        flushed = self.flush_pending_deletes(self._waiting_groups(failed))
         aggregate = aggregate.plus(flushed)
         self._complete_migration(aggregate)
         aggregate = aggregate.plus(self._publish_manifests(heartbeat=True))

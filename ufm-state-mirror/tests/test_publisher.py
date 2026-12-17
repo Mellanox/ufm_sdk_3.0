@@ -18,11 +18,13 @@ Redis) and against the ConfigMap store (with the fake API).
 
 import json
 import os
+import shutil
 
 import pytest
 
 from state_mirror import keys, restore, wire
 from state_mirror.classifier import Classifier
+from state_mirror.handlers.base import MirrorResult
 from state_mirror.health import HealthState, handle_request, render_metrics
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import (
@@ -641,6 +643,88 @@ class TestDeletesAndRenames:
         assert manifest.files["tree/renamed"].hash == wire.content_hash(b"xx")
         assert manifest.files["tree/renamed"].revision == 2
 
+    def _rename_x(self, sidecar, tree):
+        """Rename ``tree/x`` as the watcher reports it; return the tree entry."""
+        os.rename(tree / "tree" / "x", tree / "tree" / "renamed")
+        entry = sidecar.classifier.entries[1]
+        sidecar.mirror._mark_dirty(entry)
+        sidecar.mirror._mark_delete(entry, str(tree / "tree" / "x"))
+        return entry
+
+    def test_rename_whose_write_is_deferred_keeps_the_old_path_listed(self, any_store, tree):
+        """The rate limit holds the write of the new path back for a cycle."""
+        sidecar = Sidecar(tree, any_store, grace=0.0).start()
+        entry = sidecar.classifier.entries[1]
+        (tree / "tree" / "sub" / "y").write_bytes(b"changed")
+        sidecar.mirror._mark_dirty(entry)
+        sidecar.mirror.drain_once(now=10.0)
+        before = sidecar.manifest().revision
+
+        self._rename_x(sidecar, tree)
+        sidecar.mirror.drain_once(now=10.01)
+
+        manifest = sidecar.manifest()
+        assert manifest.revision == before
+        assert "tree/x" in manifest.files
+        assert any_store.get(PREFIX + "conf:tree/x") is not None
+
+        sidecar.mirror.drain_once(now=11.0)
+        manifest = sidecar.manifest()
+        assert manifest.revision == before + 1
+        assert "tree/x" not in manifest.files
+        assert manifest.files["tree/renamed"].hash == wire.content_hash(b"xx")
+
+    @pytest.mark.parametrize("cycle", ["drain", "scan"])
+    def test_rename_whose_write_fails_keeps_the_old_path_listed(
+        self, any_store, tree, monkeypatch, cycle
+    ):
+        sidecar = Sidecar(tree, any_store).start()
+        mirror = sidecar.mirror
+        write = mirror._mirror_handler
+
+        def fail_tree(handler):
+            if handler.entry.is_directory:
+                return MirrorResult(failures=(ConnectionError("backend down"),))
+            return write(handler)
+
+        self._rename_x(sidecar, tree)
+        monkeypatch.setattr(mirror, "_mirror_handler", fail_tree)
+        if cycle == "drain":
+            mirror.drain_once(now=0.0, rate_limited=False)
+        else:
+            assert not mirror.full_scan().succeeded
+
+        manifest = sidecar.manifest()
+        assert "tree/x" in manifest.files
+        assert "tree/renamed" not in manifest.files
+        # A pod that restarts now still restores the file, under its old name.
+        shutil.rmtree(tree / "tree")
+        assert restore.run(sidecar.classifier, any_store, UFM_VERSION) == 0
+        assert (tree / "tree" / "x").read_bytes() == b"xx"
+        os.rename(tree / "tree" / "x", tree / "tree" / "renamed")
+
+        monkeypatch.setattr(mirror, "_mirror_handler", write)
+        if cycle == "drain":
+            mirror.drain_once(now=1.0, rate_limited=False)
+        else:
+            assert mirror.full_scan().succeeded
+        manifest = sidecar.manifest()
+        assert "tree/x" not in manifest.files
+        assert manifest.files["tree/renamed"].hash == wire.content_hash(b"xx")
+
+    def test_delete_of_another_export_is_not_held_by_a_failed_write(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store).start()
+        mirror = sidecar.mirror
+        entry = sidecar.classifier.entries[1]
+        (tree / "tree" / "x").unlink()
+        mirror._mark_delete(entry, str(tree / "tree" / "x"))
+
+        waiting = frozenset({("export", "other")})
+        mirror.flush_pending_deletes(waiting)
+        mirror._publish_manifests()
+
+        assert "tree/x" not in sidecar.manifest().files
+
     def test_file_missing_without_an_observed_delete_stays_and_is_drift(self, any_store, tree):
         sidecar = Sidecar(tree, any_store).start()
         (tree / "tree" / "x").unlink()  # the watcher saw nothing
@@ -688,6 +772,86 @@ class TestDeletesAndRenames:
         sidecar.mirror.drain_once(now=0.0)
         assert "a.conf" not in sidecar.manifest().files
         assert any_store.get(PREFIX + "conf:a.conf") is None
+
+
+def _moved(root, members):
+    """The ``conf`` export with ``members``, for a classifier that moves one."""
+    return Classifier.from_dict(
+        {
+            "schemaVersion": 2,
+            "deploymentId": "fabric-a",
+            "owner": "ufm",
+            "exports": [
+                {
+                    "name": "conf",
+                    "root": str(root),
+                    "sharedRoot": "/opt/ufm/files/conf",
+                    "members": members,
+                }
+            ],
+        }
+    )
+
+
+class TestRestoreOfAMemberThatMovedAndKeptItsKey:
+    """An upgrade moves a member to another path and keeps its ``key``."""
+
+    def _upgrade(self, store, root, before, after):
+        old = _moved(root, before)
+        publisher = Publisher(old, store, ufm_version=UFM_VERSION, written_by="t")
+        mirror = Mirror(old, store, UFM_VERSION, "t", publisher=publisher)
+        assert mirror._start_publisher()
+        assert mirror.full_scan().succeeded
+        new = _moved(root, after)
+        return new, restore.run(new, store, UFM_VERSION)
+
+    def test_file_is_restored_at_its_new_path(self, any_store, tmp_path):
+        (tmp_path / "a.conf").write_bytes(b"saved")
+        new, rc = self._upgrade(
+            any_store,
+            tmp_path,
+            [{"path": "a.conf", "handler": "blob", "key": "a.conf"}],
+            [{"path": "b.conf", "handler": "blob", "key": "a.conf", "baseline": "empty"}],
+        )
+        assert rc == 0
+        assert (tmp_path / "b.conf").read_bytes() == b"saved"
+
+        # The first scan of the new pod publishes the saved state, not a default.
+        publisher = Publisher(new, any_store, ufm_version=UFM_VERSION, written_by="t")
+        mirror = Mirror(new, any_store, UFM_VERSION, "t", publisher=publisher)
+        assert mirror._start_publisher()
+        assert mirror.full_scan().succeeded
+        assert any_store.get(PREFIX + "conf:a.conf")[0] == b"saved"
+        assert "b.conf" in read_manifest(any_store, UFM, "conf").files
+
+    def test_directory_children_are_restored_below_its_new_path(self, any_store, tmp_path):
+        (tmp_path / "old" / "sub").mkdir(parents=True)
+        (tmp_path / "old" / "x").write_bytes(b"x")
+        (tmp_path / "old" / "sub" / "y").write_bytes(b"y")
+        _new, rc = self._upgrade(
+            any_store,
+            tmp_path,
+            [{"path": "old", "handler": "directory", "recursive": True, "key": "tree"}],
+            [{"path": "new", "handler": "directory", "recursive": True, "key": "tree"}],
+        )
+        assert rc == 0
+        assert (tmp_path / "new" / "x").read_bytes() == b"x"
+        assert (tmp_path / "new" / "sub" / "y").read_bytes() == b"y"
+
+    def test_missing_body_of_a_moved_file_fails_closed(self, any_store, tmp_path, caplog):
+        (tmp_path / "a.conf").write_bytes(b"saved")
+        old = _moved(tmp_path, [{"path": "a.conf", "handler": "blob", "key": "a.conf"}])
+        publisher = Publisher(old, any_store, ufm_version=UFM_VERSION, written_by="t")
+        mirror = Mirror(old, any_store, UFM_VERSION, "t", publisher=publisher)
+        assert mirror._start_publisher()
+        assert mirror.full_scan().succeeded
+        any_store.delete(PREFIX + "conf:a.conf")
+        new = _moved(
+            tmp_path, [{"path": "b.conf", "handler": "blob", "key": "a.conf", "baseline": "empty"}]
+        )
+
+        assert restore.run(new, any_store, UFM_VERSION) == 1
+        assert not (tmp_path / "b.conf").exists()
 
 
 class TestRestoreFollowsTheManifest:
