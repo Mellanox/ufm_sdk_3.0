@@ -188,6 +188,13 @@ other's directory.
 - The claim belongs to `STATE_MIRROR_CLAIMANT`, so a pod restart, an upgrade,
   or disable and enable keeps it. A second install with the same owner name is
   rejected.
+- A sidecar that runs without `STATE_MIRROR_CLAIMANT` claims as
+  `unset/<owner>`. When the variable is set later, the new pod takes those
+  records over and logs it, so setting the variable needs no manual step. The
+  other changes of the value do not carry the claim over: removing the variable
+  again, or changing it from one name to another, leaves the old claim in the
+  index and the new pod is rejected and not ready. Release the old claim to
+  let it in.
 - A claim is released only on purpose, and releasing it does not delete data:
 
 ```bash

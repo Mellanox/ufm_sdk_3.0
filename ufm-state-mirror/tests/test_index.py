@@ -354,6 +354,34 @@ class TestRejectedSecondOwner:
         record = _index(any_store).exports["plugin:pdr/pdr"]
         assert (record.claimant, record.state) == ("ns/release-1/pdr", STATE_CLAIMED)
 
+    @pytest.mark.parametrize("owner", [PDR, UFM], ids=["plugin", "ufm"])
+    def test_claim_held_without_a_claimant_name_is_taken_over_when_one_is_set(
+        self, any_store, tree, owner, caplog
+    ):
+        """The chart starts to set STATE_MIRROR_CLAIMANT: same install, new name."""
+        label = _label(owner)
+        export = _export(tree, "conf", SHARED)
+        doc = _doc(owner, [export], [_import("other", TFS, "tfs")] if owner is PDR else None)
+        unnamed = Sidecar(tree, any_store, doc, index_mod.fallback_claimant(label))
+        assert unnamed.start()
+
+        named = Sidecar(tree, any_store, doc, "ns/release/workload")
+        assert named.start()
+
+        assert named.ready() == 200
+        index = _index(any_store)
+        assert {record.claimant for record in index.exports.values()} == {"ns/release/workload"}
+        assert {sub.claimant for sub in index.subscriptions.values()} <= {"ns/release/workload"}
+        assert f"held as unset/{label}" in caplog.text
+
+    def test_named_claim_is_not_taken_over_by_a_sidecar_without_a_name(self, any_store, tree):
+        _plugin(tree, any_store, PDR, claimant="ns/release-1/pdr").start()
+        unnamed = _plugin(tree, any_store, PDR, claimant=index_mod.fallback_claimant("plugin:pdr"))
+
+        assert not unnamed.start()
+
+        assert _index(any_store).exports["plugin:pdr/pdr"].claimant == "ns/release-1/pdr"
+
     def test_second_install_with_other_export_names_and_paths_is_rejected(self, any_store, tree):
         _plugin(tree, any_store, PDR, claimant="ns/release-1/pdr").start()
         second = _plugin(

@@ -90,6 +90,11 @@ def default_claimant(classifier: Classifier, env: Optional[dict] = None) -> str:
     if value:
         return value
     owner = classifier.identity.owner if classifier.identity else "unknown"
+    return fallback_claimant(owner)
+
+
+def fallback_claimant(owner: str) -> str:
+    """The claimant of a sidecar that runs without ``STATE_MIRROR_CLAIMANT``."""
     return f"unset/{owner}"
 
 
@@ -308,6 +313,9 @@ class ClaimResult:
     unowned: dict[str, bool] = field(default_factory=dict)
     # Records of plugins that this (UFM) claim took over.
     displaced: tuple[str, ...] = ()
+    # Records of this owner that were held without a claimant name and now
+    # carry this sidecar's (see ``Claims._adopt``).
+    adopted: int = 0
     wrote: bool = False
 
     @property
@@ -381,13 +389,22 @@ class Claims:
             meta = wire.build_meta(body, INDEX_HANDLER, self._ufm_version, self._written_by)
             if self._store.put_if_unchanged(self._key, stored, body, meta):
                 result.wrote = True
+                if result.adopted:
+                    log.warning(
+                        "took over %d index record(s) of %s that were held as %s (a sidecar "
+                        "without STATE_MIRROR_CLAIMANT); they are held as %s now",
+                        result.adopted,
+                        self.owner,
+                        fallback_claimant(self.owner),
+                        self.claimant,
+                    )
                 return result
             log.info("index changed while claiming; reading it again")
         raise IndexUnusable(f"{self._key}: could not write the claim, the index keeps changing")
 
     def _apply(self, index: Index, classifier: Classifier) -> ClaimResult:
         now = wire.utcnow_iso()
-        result = ClaimResult()
+        result = ClaimResult(adopted=self._adopt(index))
         accepted: list[str] = []
         displaced: list[str] = []
         wanted = {export.name for export in classifier.exports}
@@ -448,6 +465,31 @@ class Claims:
         result.accepted = tuple(accepted)
         result.displaced = tuple(displaced)
         return result
+
+    def _adopt(self, index: Index) -> int:
+        """Take over what this owner held without a claimant name; return how many.
+
+        A sidecar that ran without ``STATE_MIRROR_CLAIMANT`` claimed as
+        ``unset/<owner>``. When the chart starts to set the variable, the
+        replacement pod is the same install under a new name, and its own old
+        claim must not reject it. The fallback name stands for "an install that
+        did not say which one it is", so a named claimant of the same owner
+        takes its records over. The other direction is not taken over: a
+        sidecar without the variable cannot show that it is the named install.
+        """
+        fallback = fallback_claimant(self.owner)
+        if self.claimant == fallback:
+            return 0
+        adopted = 0
+        for record in index.exports.values():
+            if record.owner == self.owner and record.claimant == fallback:
+                record.claimant = self.claimant
+                adopted += 1
+        for sub in index.subscriptions.values():
+            if sub.subscriber == self.owner and sub.claimant == fallback:
+                sub.claimant = self.claimant
+                adopted += 1
+        return adopted
 
     def _conflict(
         self, index: Index, mine: ExportRecord
