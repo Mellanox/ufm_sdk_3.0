@@ -379,6 +379,45 @@ class TestInterruptedMigration:
         assert pod.manifest("conf").legacy_migrated is True
         assert pod.pending() == 0
 
+    def test_default_on_disk_is_not_published_over_an_old_key_added_by_a_reload(self, installed):
+        """An image default at the path of a member that a reload adds with ``legacyKey``."""
+        store, root, _before = installed
+        full = new_doc(root)
+        conf = full["exports"][0]
+        started_with = dict(full, exports=[dict(conf, members=[conf["members"][0]])])
+        with_old_key = dict(full, exports=[conf])
+        pod = Pod(store, root, started_with).run()
+        (root / "conf" / "b.conf").write_bytes(b"image default")
+
+        pod.mirror.reload(Classifier.from_dict(with_old_key))
+        assert pod.scan().succeeded
+
+        assert store.get(NEW + "conf:b.conf") is None
+        assert "b.conf" not in pod.manifest("conf").files
+        assert pod.pending() == 1
+        lose_pod(root)
+        write_state(root, {"conf/b.conf": b"image default"})
+
+        pod = Pod(store, root, with_old_key).run()
+        assert (root / "conf" / "b.conf").read_bytes() == STATE["conf/b.conf"]
+        assert store.get(NEW + "conf:b.conf")[0] == STATE["conf/b.conf"]
+        assert pod.pending() == 0
+
+    def test_member_added_by_a_reload_is_published_when_its_old_key_is_empty(self, installed):
+        store, root, _before = installed
+        full = new_doc(root)
+        conf = full["exports"][0]
+        started_with = dict(full, exports=[dict(conf, members=[conf["members"][0]])])
+        new_member = {"path": "c.conf", "handler": "blob", "legacyKey": "ufm:cfg:c.conf"}
+        with_new = dict(full, exports=[dict(conf, members=[conf["members"][0], new_member])])
+        pod = Pod(store, root, started_with).run()
+        (root / "conf" / "c.conf").write_bytes(b"new file")
+
+        pod.mirror.reload(Classifier.from_dict(with_new))
+        assert pod.scan().succeeded
+
+        assert store.get(NEW + "conf:c.conf")[0] == b"new file"
+
     def test_pending_count_stays_until_the_mark_is_stored(self, installed, monkeypatch):
         store, root, _before = installed
         pod = Pod(store, root).restore().start_sidecar()
@@ -573,6 +612,43 @@ class TestFileMissingBeforeItsFirstPublication:
             assert checksums(tmp_path) == before
         assert pod.manifest("db").migrated("ufm:db:gateway") is True
         assert pod.pending() == 0
+
+
+class TestDirectoryChildMissingBeforeItsFirstPublication:
+    """The old prefix stays readable while it holds the only copy of a child."""
+
+    def test_child_that_vanished_unobserved_comes_back_at_the_next_start(self, installed):
+        store, root, before = installed
+        pod = Pod(store, root).restore()
+        (root / "tree" / "sub" / "y").unlink()
+        pod.start_sidecar()
+        assert pod.scan().succeeded
+
+        assert pod.manifest("tree").migrated("ufm:tree:") is False
+        assert pod.manifest("conf").legacy_migrated is True
+        assert pod.pending() == 1
+        lose_pod(root)
+
+        pod = Pod(store, root).run()
+        assert checksums(root) == before
+        assert pod.manifest("tree").migrated("ufm:tree:") is True
+        assert pod.pending() == 0
+
+    def test_child_whose_delete_was_observed_does_not_hold_the_migration(self, installed):
+        store, root, _before = installed
+        pod = Pod(store, root).run()
+        path = str(root / "tree" / "sub" / "y")
+        (root / "tree" / "sub" / "y").unlink()
+        pod.mirror._mark_delete(pod.mirror._resolver.resolve(path), path)
+        pod.mirror.drain_once(now=0.0, rate_limited=False)
+        assert pod.scan().succeeded
+
+        assert pod.manifest("tree").migrated("ufm:tree:") is True
+        lose_pod(root)
+
+        Pod(store, root).run()
+        assert not (root / "tree" / "sub" / "y").exists()
+        assert (root / "tree" / "x").read_bytes() == STATE["tree/x"]
 
 
 class TestOldKeyAddedAfterTheMigration:

@@ -394,6 +394,41 @@ class TestExportRootBoundary:
         assert handler.mirror().succeeded
         assert any_store.get(entry.redis_key)[0] == b"inside"
 
+    @pytest.mark.parametrize("member", ["file", "whole-root"])
+    def test_root_replaced_by_a_symlink_after_start_is_not_published(
+        self, any_store, tmp_path, member
+    ):
+        """The root's parent is writable: the root is renamed and a symlink takes its place."""
+        root = tmp_path / "config"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "opensm.conf").write_text("secret")
+        root.mkdir()
+        (root / "opensm.conf").write_text("first")
+        if member == "file":
+            classifier = self._classifier(root)
+        else:
+            classifier = _directory_classifier(root, [{"path": ".", "handler": "directory"}])
+        entry = classifier.entries[0]
+        handler = make_handler(
+            entry, any_store, UFM_VERSION, WRITTEN_BY, publication=_Publication(classifier.identity)
+        )
+        assert handler.mirror().succeeded
+        key = entry.redis_key or entry.redis_key_prefix + "opensm.conf"
+
+        root.rename(tmp_path / "config.moved")
+        root.symlink_to(outside, target_is_directory=True)
+
+        if member == "file":
+            with pytest.raises(OSError, match="resolves to .*outside now"):
+                handler.mirror()
+        else:
+            # A directory reports the failure in its result.
+            failures = handler.mirror().failures
+            assert len(failures) == 1
+            assert "outside now" in str(failures[0])
+        assert any_store.get(key)[0] == b"first"
+
     def test_restore_does_not_seed_a_baseline_through_a_symlinked_parent(self, any_store, tmp_path):
         root = tmp_path / "config"
         outside = tmp_path / "outside"

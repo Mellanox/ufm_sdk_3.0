@@ -924,6 +924,7 @@ class Mirror:
                 publication=self._publisher,
             )
             for entry in classifier.entries
+            if entry in kept or not self._waits_for_restore(entry)
         ]
         previous = self._observer
         with self._lock:
@@ -963,6 +964,18 @@ class Mirror:
             self.state.forget_export(name)
         # Every entry of ``classifier`` has a handler again.
         self._stopped_exports = set()
+
+    def _waits_for_restore(self, entry: Entry) -> bool:
+        """Whether a reload must leave ``entry`` unpublished until the next pod start."""
+        if self._publisher is None or not self._publisher.holds_unrestored_state(entry):
+            return False
+        log.warning(
+            "%s is not published until the next pod start: its old key %s (legacyKey) holds "
+            "state that this pod did not restore, and the file here is not that state",
+            entry.path,
+            entry.legacy_key,
+        )
+        return True
 
     def startup_once(self) -> bool:
         """Attempt watcher setup plus one fail-closed startup reconcile.

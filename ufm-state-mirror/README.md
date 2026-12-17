@@ -56,6 +56,20 @@ The same image runs in two roles inside the UFM pod:
   its baseline again. A body that differs from its manifest entry is restored
   and logged as a warning, because the owner writes a body before the manifest
   that lists it.
+  **If restore fails because a listed body is missing** ("lists ... but its
+  body is not in the backend"), the pod stays in its init container, and the
+  sidecar that would publish the file again never starts. A sidecar that is
+  still running repairs this by itself on its next full scan. When there is
+  none, delete the manifest object of that export, and nothing else: on Redis
+  the key `ufm:<deployment-id>:owner:<owner>:state-mirror:manifest:<export>`
+  and the same key with `:meta`; on ConfigMaps the ConfigMap whose
+  `state-mirror.nvidia.com/key` annotation is that key. Restore then treats
+  the export as having no manifest: it restores every stored body, seeds a
+  missing single file from its baseline, and the sidecar writes a new manifest
+  on its first scan. The cost: the manifest's record of deletes is gone, so a
+  file that was deleted and whose body was not removed yet comes back, and a
+  single file deleted earlier is seeded from its baseline again. Do not delete
+  the publisher record or the bodies.
   The manifest is one backend object, so on the `configmap` backend it is under
   the same ~1 MiB cap: an export holds **about 4,000 files** there (each file
   costs 200 to 280 bytes of it, by the length of its path). Above that the manifest write is

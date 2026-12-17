@@ -181,6 +181,9 @@ class BaseHandler:
         # Restore only: this handler reads the key an ``entries`` classifier
         # used. Nothing an owner published is ever taken from there.
         self.reads_old_keys = False
+        # Where the export root led when this handler first used it (see
+        # ``check_inside_export_root``).
+        self._trusted_root: Optional[str] = None
 
     def check_inside_export_root(self) -> None:
         """Refuse an export member whose path leads out of its export root.
@@ -192,16 +195,31 @@ class BaseHandler:
         file is about to be opened. A symlink that stays inside the root is
         allowed. The members of an ``entries`` classifier have no root and are
         not checked.
+
+        The root itself is held to where it led at the first check. Resolving
+        it anew each time would follow a root that was replaced by a symlink
+        to another directory, and every path below it would then pass.
         """
         entry = self.boundary
-        if entry.export is None or entry.export_path in (None, os.curdir):
+        if entry.export is None or entry.export_path is None:
             return
-        suffix = os.sep + entry.export_path
-        if not entry.path.endswith(suffix):
-            return
-        # A file right under "/" leaves an empty string, and realpath("") is the
-        # working directory, not the root.
-        root = os.path.realpath(entry.path[: -len(suffix)] or os.sep)
+        if entry.export_path == os.curdir:
+            configured = entry.path
+        else:
+            suffix = os.sep + entry.export_path
+            if not entry.path.endswith(suffix):
+                return
+            # A file right under "/" leaves an empty string, and realpath("") is
+            # the working directory, not the root.
+            configured = entry.path[: -len(suffix)] or os.sep
+        root = os.path.realpath(configured)
+        if self._trusted_root is None:
+            self._trusted_root = root
+        elif root != self._trusted_root:
+            raise OSError(
+                f"the root {configured} of export {entry.export} resolves to {root} now; "
+                f"it was {self._trusted_root} when this sidecar started"
+            )
         resolved = os.path.realpath(entry.path)
         if os.path.commonpath([root, resolved]) != root:
             raise OSError(

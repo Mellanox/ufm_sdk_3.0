@@ -364,7 +364,7 @@ class TestRejectedSecondOwner:
         self, any_store, tree, owner, caplog
     ):
         """The chart starts to set STATE_MIRROR_CLAIMANT: same install, new name."""
-        label = _label(owner)
+        label = owner
         export = _export(tree, "conf", SHARED)
         doc = _doc(owner, [export], [_import("other", TFS, "tfs")] if owner is PDR else None)
         unnamed = Sidecar(tree, any_store, doc, index_mod.fallback_claimant(label))

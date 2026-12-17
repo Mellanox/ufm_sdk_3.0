@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -322,6 +323,18 @@ def _manifest_of(stored: tuple[bytes, wire.Meta], identity: wire.Identity, expor
     return manifest
 
 
+def old_children(store: Store, prefix: str):
+    """Paths, below ``prefix``, of the bodies an ``entries`` classifier stored there.
+
+    Keys of the state-sharing layout are left out: an old prefix can be the
+    beginning of an owner's prefix, and what lies there is not old state.
+    """
+    for key in store.list_keys(prefix):
+        child = key[len(prefix) :]
+        if keys.scope_of(key) is None and not child.endswith(wire.META_SUFFIX):
+            yield child
+
+
 def _legacy_members(export: Export) -> frozenset:
     """The members of ``export`` that name an old key, with the root they are under."""
     return frozenset((export.root, member) for member in export.members if member.legacy_key)
@@ -351,6 +364,10 @@ class _ExportState:
     member_paths: frozenset[str] = frozenset()
     # Those of them whose delete was observed (``Manifest.deleted``).
     deleted: set[str] = field(default_factory=set)
+    # Every path whose delete this pod observed, a directory's children
+    # included. Not stored: it only tells a deliberate delete from a file that
+    # went missing while its old key is still the one restore reads.
+    observed_deletes: set[str] = field(default_factory=set)
     # The export left the classifier; its manifest is being written empty, or
     # with its files and ``withheld`` when its ownership claim is rejected.
     retired: bool = False
@@ -776,6 +793,8 @@ class Publisher:
         if path in state.member_paths and path not in state.deleted:
             state.deleted.add(path)
             state.dirty = True
+        if state.unmigrated:
+            state.observed_deletes.add(path)
         return len(targets)
 
     def listed_keys(self) -> set[str]:
@@ -851,18 +870,56 @@ class Publisher:
         missing here without a word (a SQLite database that was deleted keeps
         its snapshot for recovery, and a file can vanish before the first
         scan): if the old key still holds a body, that body is the only copy
-        and restore must go on reading it. A directory is covered by the scan
-        that listed it.
+        and restore must go on reading it. A directory is held to the same
+        rule for each child stored under its old prefix.
         """
-        if member.handler is Handler.DIRECTORY:
-            return True
-        if member.path in state.files or member.path in state.deleted:
-            return True
         try:
+            if member.handler is Handler.DIRECTORY:
+                return all(
+                    self._accounted_for(state, os.path.normpath(os.path.join(member.path, child)))
+                    for child in old_children(self._store, member.legacy_key)
+                )
+            if member.path in state.files or member.path in state.deleted:
+                return True
             return self._store.get_meta(member.legacy_key) is None
         except Exception:
             log.exception("cannot read old key %s; its migration stays pending", member.legacy_key)
             return False
+
+    @staticmethod
+    def _accounted_for(state: _ExportState, path: str) -> bool:
+        """Whether the old child ``path`` is published, replaced, or deleted on purpose."""
+        parts = path.split(os.sep)
+        above = {os.sep.join(parts[:n]) for n in range(1, len(parts) + 1)}
+        if above & state.files.keys() or above & state.observed_deletes:
+            # Listed itself, below a file that took its place, or deleted (alone
+            # or with a directory above it).
+            return True
+        below = path + os.sep
+        return any(listed.startswith(below) for listed in state.files)
+
+    def holds_unrestored_state(self, entry: Any) -> bool:
+        """Whether ``entry`` must not be published by this pod.
+
+        True for a member with an old key (``legacyKey``) that a reload added
+        while running, as long as that old key holds state. Restore did not
+        read it into this pod, so what is on disk at the member's path is not
+        that state (it may be a default from the image). Publishing it would
+        put it under the new key, where the next restore prefers it to the old
+        key. The member is published after the next pod start.
+        """
+        if entry.legacy_key is None or entry.export not in self._exports:
+            return False
+        state = self._exports[entry.export]
+        if entry.legacy_key not in state.unmigrated:
+            return False
+        restored = self._restored_at_start.get(entry.export, frozenset())
+        member = next((m for m in state.export.members if m.legacy_key == entry.legacy_key), None)
+        if member is None or (state.export.root, member) in restored:
+            return False
+        if entry.is_directory:
+            return any(True for _ in old_children(self._store, entry.legacy_key))
+        return self._store.get_meta(entry.legacy_key) is not None
 
     def _not_restored(self, name: str, state: _ExportState) -> bool:
         """Whether ``state`` names an old key that restore did not read at pod start."""
