@@ -24,7 +24,7 @@ import yaml
 
 from state_mirror import index as index_mod
 from state_mirror import keys, restore, wire
-from state_mirror.classifier import Classifier
+from state_mirror.classifier import VIEW_ROOTS_ENV, Classifier
 from state_mirror.health import (
     LIVENESS_TIMEOUT_S,
     HealthState,
@@ -49,17 +49,19 @@ DEPLOYMENT = "fabric-a"
 INDEX_KEY = keys.index_key(DEPLOYMENT)
 SHARED = "/opt/ufm/files/conf/shared"
 
-UFM = {"type": "ufm"}
-PDR = {"type": "plugin", "name": "pdr"}
+UFM = "ufm"
+PDR = "plugin:pdr"
 PDR_KEYS = "ufm:fabric-a:owner:plugin:pdr:pdr:"
-TFS = {"type": "plugin", "name": "tfs"}
+TFS = "plugin:tfs"
 
 BLOB = {"path": "a.conf", "handler": "blob"}
 TREE = {"path": "tree", "handler": "directory", "recursive": True}
 
 
-def _label(owner):
-    return "ufm" if owner["type"] == "ufm" else f"plugin:{owner['name']}"
+@pytest.fixture(autouse=True)
+def _view_roots(monkeypatch):
+    """What the chart sets for a pod that imports."""
+    monkeypatch.setenv(VIEW_ROOTS_ENV, "/opt/ufm/shared")
 
 
 def _export(root, name, shared_root, members=(BLOB,)):
@@ -71,7 +73,7 @@ def _export(root, name, shared_root, members=(BLOB,)):
     }
 
 
-def _doc(owner, exports=(), imports=None, view_roots=None):
+def _doc(owner, exports=(), imports=None):
     doc = {
         "schemaVersion": 2,
         "deploymentId": DEPLOYMENT,
@@ -80,15 +82,13 @@ def _doc(owner, exports=(), imports=None, view_roots=None):
     }
     if imports:
         doc["imports"] = imports
-        doc["viewRoots"] = view_roots or ["/opt/ufm/shared"]
     return doc
 
 
 def _import(name, owner, export, required=False):
     return {
         "name": name,
-        "owner": owner,
-        "export": export,
+        "from": f"{owner}/{export}",
         "destination": f"/opt/ufm/shared/{name}",
         "required": required,
     }
@@ -100,7 +100,7 @@ class Sidecar:
     def __init__(self, root, store, doc, claimant):
         self.root = root
         self.store = store
-        self.owner = _label(doc["owner"])
+        self.owner = doc["owner"]
         self.path = root / f"classifier-{claimant.replace('/', '_')}.yaml"
         self.path.write_text(yaml.safe_dump(doc))
         self.state = HealthState(allow_poll_only=True)
@@ -109,7 +109,7 @@ class Sidecar:
             classifier, store, ufm_version=UFM_VERSION, written_by=WRITTEN_BY, claimant=claimant
         )
         self.publisher = None
-        if classifier.exports:
+        if classifier.exports or classifier.identity is not None:
             self.publisher = Publisher(
                 classifier,
                 store,
@@ -179,7 +179,7 @@ def _ufm(tree, store, exports=None, claimant="ns/ufm/ufm"):
 
 
 def _plugin(tree, store, owner=PDR, exports=None, claimant=None, imports=None):
-    name = owner["name"]
+    name = owner.split(":")[1]
     exports = [_export(tree, name, SHARED)] if exports is None else exports
     return Sidecar(tree, store, _doc(owner, exports, imports), claimant or f"ns/{name}/{name}")
 
@@ -364,7 +364,7 @@ class TestRejectedSecondOwner:
         self, any_store, tree, owner, caplog
     ):
         """The chart starts to set STATE_MIRROR_CLAIMANT: same install, new name."""
-        label = _label(owner)
+        label = owner
         export = _export(tree, "conf", SHARED)
         doc = _doc(owner, [export], [_import("other", TFS, "tfs")] if owner is PDR else None)
         unnamed = Sidecar(tree, any_store, doc, index_mod.fallback_claimant(label))
@@ -623,6 +623,96 @@ class TestUfmPriority:
         assert sorted(manifest.files) == ["a.conf", "tree/x"]
         assert fresh.files("pdr") == []
 
+    def test_rejection_found_at_a_start_with_every_export_rejected_is_withheld(
+        self, any_store, tree
+    ):
+        """The publisher is not started, and the old manifest must not stay visible."""
+        exports = [_export(tree, "pdr", SHARED, members=(BLOB, TREE))]
+        assert _plugin(tree, any_store, PDR, exports=exports).start()
+        ufm = _ufm(tree, any_store)
+        assert ufm.start()
+        epoch = _epoch(any_store, "plugin:pdr")
+        ufm_manifest = any_store.get(keys.manifest_key(DEPLOYMENT, "ufm", "conf"))[0]
+
+        fresh = _plugin(tree, any_store, PDR, exports=exports)
+        assert fresh.start() is False
+
+        manifest = fresh.manifest("pdr")
+        assert manifest.withheld is True
+        assert sorted(manifest.files) == ["a.conf", "tree/x"]
+        assert fresh.files("pdr") == []
+        # No epoch was taken, and UFM's manifest is as it was.
+        assert _epoch(any_store, "plugin:pdr") == epoch
+        assert not fresh.publisher.started
+        assert any_store.get(keys.manifest_key(DEPLOYMENT, "ufm", "conf"))[0] == ufm_manifest
+        revision = manifest.revision
+        assert fresh.start() is False
+        assert fresh.manifest("pdr").revision == revision
+
+        # Accepted again: published again by the same pod.
+        assert ufm.claims.release("ufm") == 1
+        assert fresh.start()
+        assert fresh.manifest("pdr").withheld is False
+        assert fresh.files("pdr") == ["a.conf", "tree/x"]
+
+    def test_second_install_of_an_owner_does_not_withhold_the_manifest_of_the_first(
+        self, any_store, tree
+    ):
+        first = _plugin(tree, any_store, PDR, claimant="ns/one/pdr")
+        assert first.start()
+        body = any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:pdr", "pdr"))[0]
+
+        second = _plugin(tree, any_store, PDR, claimant="ns/two/pdr")
+        assert second.start() is False
+
+        assert any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:pdr", "pdr"))[0] == body
+        assert first.manifest("pdr").withheld is False
+
+    def test_second_install_rejected_by_a_third_owner_does_not_withhold_the_first(
+        self, any_store, tree
+    ):
+        """The conflict that is reported is with another owner, not with the first install."""
+        tfs_path = "/opt/ufm/files/conf/tfs-only"
+        assert _plugin(tree, any_store, PDR).start()
+        first = _plugin(
+            tree, any_store, TFS, exports=[_export(tree, "tfs", tfs_path)], claimant="ns/one/tfs"
+        )
+        assert first.start()
+        body = any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:tfs", "tfs"))[0]
+
+        second = _plugin(
+            tree, any_store, TFS, exports=[_export(tree, "tfs", SHARED)], claimant="ns/two/tfs"
+        )
+        assert second.start() is False
+
+        assert any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:tfs", "tfs"))[0] == body
+        assert first.files("tfs") == ["a.conf"]
+
+    def test_install_that_only_imports_leaves_another_install_of_its_owner_alone(
+        self, any_store, tree
+    ):
+        first = _plugin(tree, any_store, PDR, claimant="ns/one/pdr")
+        assert first.start()
+        epoch = _epoch(any_store, "plugin:pdr")
+        body = any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:pdr", "pdr"))[0]
+
+        second = _plugin(
+            tree,
+            any_store,
+            PDR,
+            exports=[],
+            imports=[_import("conf", "ufm", "conf")],
+            claimant="ns/two/pdr",
+        )
+        second.start()
+        second.mirror.full_scan()
+        first.mirror.full_scan()
+
+        assert _epoch(any_store, "plugin:pdr") == epoch
+        assert any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:pdr", "pdr"))[0] == body
+        assert not first.publisher.fenced
+        assert first.files("pdr") == ["a.conf"]
+
     def test_export_accepted_again_in_the_same_pod_is_published_again(self, any_store, tree):
         plugin, ufm, _exports = self._taken_over(any_store, tree)
         assert plugin.mirror.apply_claims() is False
@@ -830,7 +920,7 @@ class TestSubscriptions:
         subscriber = _plugin(
             tree,
             any_store,
-            {"type": "plugin", "name": "reader"},
+            "plugin:reader",
             exports=[],
             imports=[_import("pdr-conf", PDR, "pdr", required=True)],
         )

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -137,6 +138,18 @@ class Manifest:
     # does not seed these from their baseline: an absent path that is not named
     # here was never published (a first install, or a member added later).
     deleted: tuple[str, ...] = ()
+    # True once the export was published completely under these keys; restore
+    # then stops reading the keys of the ``entries`` classifier it came from.
+    legacy_migrated: bool = False
+    # The old keys that the mark covers. An old key that a later classifier
+    # adds is not in it, and restore still reads that one. ``None`` in a
+    # manifest written before the keys were recorded: the mark covers all.
+    legacy_keys: Optional[tuple[str, ...]] = None
+    # Old keys of members that a reload added while their old key held state.
+    # The pod that added them did not restore that state, so it does not
+    # publish them; restore reads those keys at the next pod start and takes
+    # them out of this list (``clear_unrestored``).
+    unrestored_keys: tuple[str, ...] = ()
     # The ownership claim of the export is rejected: it is not published, and
     # ``files`` is kept only so that restore finds the state of the owner again.
     withheld: bool = False
@@ -145,6 +158,10 @@ class Manifest:
     def published_files(self) -> dict[str, ManifestFile]:
         """What a reader of the export may see: nothing while it is withheld."""
         return {} if self.withheld else self.files
+
+    def migrated(self, legacy_key: str) -> bool:
+        """Whether the state under ``legacy_key`` was republished under this export."""
+        return self.legacy_migrated and (self.legacy_keys is None or legacy_key in self.legacy_keys)
 
     def key_of(self, path: str) -> str:
         """Backend key of the body of ``path``."""
@@ -180,6 +197,17 @@ class Manifest:
                 "state_mirror_version": self.state_mirror_version,
                 "key_prefix": self.key_prefix,
                 "files": files,
+                **({"legacy_migrated": True} if self.legacy_migrated else {}),
+                **(
+                    {"unrestored_keys": sorted(self.unrestored_keys)}
+                    if self.unrestored_keys
+                    else {}
+                ),
+                **(
+                    {"legacy_keys": sorted(self.legacy_keys)}
+                    if self.legacy_migrated and self.legacy_keys is not None
+                    else {}
+                ),
             }
         )
 
@@ -222,7 +250,22 @@ class Manifest:
             files=files,
             deleted=tuple(deleted),
             withheld=withheld,
+            legacy_migrated=data.get("legacy_migrated") is True,
+            legacy_keys=_legacy_keys(data.get("legacy_keys"), key),
+            unrestored_keys=_key_list(data.get("unrestored_keys"), key, "unrestored_keys") or (),
         )
+
+
+def _legacy_keys(raw: Any, key: str) -> Optional[tuple[str, ...]]:
+    return _key_list(raw, key, "legacy_keys")
+
+
+def _key_list(raw: Any, key: str, field_name: str) -> Optional[tuple[str, ...]]:
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item for item in raw):
+        raise PublisherError(f"{key}: '{field_name}' must be a list of keys")
+    return tuple(raw)
 
 
 @dataclass
@@ -295,6 +338,48 @@ def _manifest_of(stored: tuple[bytes, wire.Meta], identity: wire.Identity, expor
     return manifest
 
 
+def clear_unrestored(
+    store: Store, identity: wire.Identity, export: str, ufm_version: str, written_by: str
+) -> bool:
+    """Record that restore has read the old keys of ``export``; say whether it wrote.
+
+    Called by restore after it restored every entry. The manifest keeps its
+    epoch and revision: nothing changes for a reader. Raises when the manifest
+    keeps changing, so that restore fails and is run again.
+    """
+    key = keys.manifest_key(identity.deployment_id, identity.owner, export)
+    for _attempt in range(_MAX_ATTEMPTS):
+        stored = _read(store, key)
+        if stored is None:
+            return False
+        manifest = _manifest_of(stored, identity, export)
+        if not manifest.unrestored_keys:
+            return False
+        manifest.unrestored_keys = ()
+        body = manifest.to_body()
+        meta = wire.build_meta(body, MANIFEST_HANDLER, ufm_version, written_by, identity=identity)
+        if store.put_if_unchanged(key, stored, body, meta):
+            return True
+    raise PublisherError(f"{key}: could not record the restore, the manifest keeps changing")
+
+
+def old_children(store: Store, prefix: str):
+    """Paths, below ``prefix``, of the bodies an ``entries`` classifier stored there.
+
+    Keys of the state-sharing layout are left out: an old prefix can be the
+    beginning of an owner's prefix, and what lies there is not old state.
+    """
+    for key in store.list_keys(prefix):
+        child = key[len(prefix) :]
+        if keys.scope_of(key) is None and not child.endswith(wire.META_SUFFIX):
+            yield child
+
+
+def _legacy_members(export: Export) -> frozenset:
+    """The members of ``export`` that name an old key, with the root they are under."""
+    return frozenset((export.root, member) for member in export.members if member.legacy_key)
+
+
 def _member_paths(classifier: Classifier, export: str) -> frozenset[str]:
     """Paths of the single-file members of ``export`` (see ``Manifest.deleted``)."""
     return frozenset(
@@ -319,10 +404,48 @@ class _ExportState:
     member_paths: frozenset[str] = frozenset()
     # Those of them whose delete was observed (``Manifest.deleted``).
     deleted: set[str] = field(default_factory=set)
+    # Every path whose delete this pod observed, a directory's children
+    # included. Not stored: it only tells a deliberate delete from a file that
+    # went missing while its old key is still the one restore reads.
+    observed_deletes: set[str] = field(default_factory=set)
     # The export left the classifier; its manifest is being written empty, or
     # with its files and ``withheld`` when its ownership claim is rejected.
     retired: bool = False
     withheld: bool = False
+    # Added by a reload and not committed yet: the publisher record is read
+    # once more before the first manifest write (see ``Publisher.commit``).
+    unconfirmed: bool = False
+    # The export was published completely under its own keys at least once, so
+    # restore no longer reads the keys of the ``entries`` classifier (1.3).
+    legacy_migrated: bool = False
+    # Listed paths that no member covers any more, by the backend key that a
+    # member still uses (it moved and kept its key): key -> old path.
+    moved: dict[str, str] = field(default_factory=dict)
+    # Old keys that wait for a restore (``Manifest.unrestored_keys``).
+    unrestored: set[str] = field(default_factory=set)
+    # The old keys the mark covers (``Manifest.legacy_keys``).
+    migrated_keys: Optional[set[str]] = None
+    # The stored manifest carries the mark for every old key of the export.
+    # ``legacy_migrated`` alone is the intention: it is set before the
+    # manifest write, which can fail.
+    migrated_stored: bool = False
+
+    @property
+    def has_legacy_keys(self) -> bool:
+        return any(member.legacy_key for member in self.export.members)
+
+    @property
+    def unmigrated(self) -> set[str]:
+        """The old keys of the export that the mark does not cover."""
+        current = {member.legacy_key for member in self.export.members if member.legacy_key}
+        if not self.legacy_migrated:
+            return current
+        return set() if self.migrated_keys is None else current - self.migrated_keys
+
+    def take_mark(self, manifest: "Manifest") -> None:
+        self.legacy_migrated = manifest.legacy_migrated
+        self.migrated_keys = None if manifest.legacy_keys is None else set(manifest.legacy_keys)
+        self.unrestored = set(manifest.unrestored_keys)
 
 
 def _covered(path: str, members) -> bool:
@@ -385,9 +508,24 @@ class Publisher:
         self._suspended: set[str] = set()
         # Exports of the classifier whose ownership claim is rejected.
         self._rejected: frozenset[str] = frozenset()
+        # The members with an old key that this pod was started with: restore
+        # read those old keys. One that a reload adds later (in a new export or
+        # in one that was there) was not restored, so the migration of its
+        # export cannot be completed by this pod (see ``complete_migration``).
+        self._restored_at_start = {
+            name: _legacy_members(state.export) for name, state in self._exports.items()
+        }
         self._entries = list(classifier.entries)
         for state in self._exports.values():
             state.member_paths = _member_paths(classifier, state.export.name)
+        # A classifier without exports (imports only). The publisher then only
+        # takes the files out of the manifests an earlier pod of this owner
+        # left, and holds the publisher record no longer than that takes.
+        self.retire_only = not classifier.exports
+        # Another install of this owner holds a claim (``set_other_install``).
+        self._other_install = False
+        # Directory members already reported by ``_report_uncovered``.
+        self._uncovered_reported: set[str] = set()
         self.epoch: Optional[int] = None
         self.fenced = False
         self._record: Optional[PublisherRecord] = None
@@ -410,11 +548,30 @@ class Publisher:
         backend failure; the caller retries.
         """
         loaded = {name: self._load(state) for name, state in self._exports.items()}
-        highest = max((m.epoch for m in loaded.values() if m is not None), default=0)
+        retired, retired_epoch = self._find_retired()
+        if self.retire_only and (not retired or self._other_install):
+            # Nothing was published by this owner and nothing will be: no
+            # epoch is taken, so its pods do not fence each other. The same
+            # when another install of this owner holds a claim: the manifests
+            # found are its own, and taking the epoch would stop it.
+            self.epoch = 0
+            log.info(
+                "publisher %s has no exports and %s",
+                self.identity.owner,
+                "leaves the manifests to the other install of this owner"
+                if retired
+                else "nothing to retire",
+            )
+            return
+        # The manifest of a removed export counts too: it is written once more,
+        # and its epoch must not go down.
+        highest = max(
+            [m.epoch for m in loaded.values() if m is not None] + [retired_epoch], default=0
+        )
         epoch = self._take_epoch(highest)
-        retired = self._find_retired()
         for name, state in self._exports.items():
             self._stamp_manifest(state, loaded[name], epoch)
+            self._drop_uncovered(state)
         self._retired = retired
         self.epoch = epoch
         log.info(
@@ -424,26 +581,69 @@ class Publisher:
             len(self._exports),
         )
 
-    def _find_retired(self) -> dict[str, _ExportState]:
+    def _drop_uncovered(self, state: _ExportState) -> None:
+        """Take out of the file list what no member of the export covers.
+
+        A member can be removed from an export together with a pod restart, and
+        then no running sidecar saw it go. Its files leave the manifest with
+        the first write of this pod, so subscribers stop seeing them. The
+        bodies stay in the backend, as after a reload.
+
+        A path whose body a member of the export still uses stays for now: the
+        member moved and kept its key. Its old listing is what makes restore
+        find the saved body, so it leaves only when the body is published at
+        the new path (see ``published``).
+        """
+        entries = [entry for entry in self._entries if entry.export == state.export.name]
+        dropped = []
+        for path, listed in state.files.items():
+            if _covered(path, state.export.members):
+                continue
+            key = listed.key or state.export.key_prefix + path
+            if any(
+                key.startswith(entry.redis_key_prefix)
+                if entry.is_directory
+                else key == entry.redis_key
+                for entry in entries
+            ):
+                state.moved[key] = path
+            else:
+                dropped.append(path)
+        for path in dropped:
+            del state.files[path]
+        if dropped:
+            state.dirty = True
+            log.warning(
+                "export %s no longer has the member(s) of %d listed file(s); taking them "
+                "out of its manifest (their stored bodies are kept)",
+                state.export.name,
+                len(dropped),
+            )
+
+    def _find_retired(self) -> tuple[dict[str, _ExportState], int]:
         """Manifests of this owner that list files of an export it no longer has.
 
         An export can be removed from the classifier together with a pod
         restart, and then no running sidecar saw it go. Its manifest is written
         once more with no files, so subscribers stop seeing them. The bodies
-        stay in the backend, as after a reload.
+        stay in the backend, as after a reload. Also returns the highest epoch
+        found in those manifests.
         """
         prefix = keys.manifest_prefix(self.identity.deployment_id, self.identity.owner)
         retired: dict[str, _ExportState] = {}
+        highest = 0
         for key in self._store.list_keys(prefix):
             name = key[len(prefix) :]
-            if key.endswith(wire.META_SUFFIX) or name in self._exports:
+            if name.endswith(wire.META_SUFFIX) or name in self._exports:
                 continue
             state = _ExportState(Export(name, "", "", "", ()), key)
             manifest = self._load(state)
             if manifest is None or not manifest.files:
                 continue
+            highest = max(highest, manifest.epoch)
             state.export = Export(name, "", "", manifest.key_prefix, ())
             state.revision = manifest.revision
+            state.take_mark(manifest)
             state.dirty = True
             state.retired = True
             if name in self._rejected:
@@ -469,7 +669,7 @@ class Publisher:
                 name,
                 len(manifest.files),
             )
-        return retired
+        return retired, highest
 
     def _load(self, state: _ExportState) -> Optional[Manifest]:
         state.stored = _read(self._store, state.manifest_key)
@@ -527,11 +727,13 @@ class Publisher:
                 state.files = dict(manifest.files)
                 state.revision = manifest.revision
                 state.deleted = set(manifest.deleted) & state.member_paths
+                state.take_mark(manifest)
             body = self._manifest(state, epoch, state.revision).to_body()
             written = self._put_control(state.manifest_key, state.stored, body, MANIFEST_HANDLER)
             if written is not None:
                 state.stored = written
                 state.dirty = False
+                state.migrated_stored = state.legacy_migrated and not state.unmigrated
                 self._report_revision(state)
                 return
             manifest = self._load(state)
@@ -566,6 +768,17 @@ class Publisher:
                 f"({self.identity} to {classifier.identity})"
             )
         wanted = {export.name: export for export in classifier.exports}
+        if self.retire_only and wanted:
+            raise PublisherError(
+                "this publisher was started without exports; restart the pod to publish exports"
+            )
+        adds = self.started and any(name not in self._exports for name in wanted)
+        # A replacement pod may hold the publisher record and not know the
+        # export that is added here; no manifest of it would stop this pod.
+        if adds and self._check_fence():
+            raise PublisherError(
+                "a newer publisher holds the record of this owner; no export is added"
+            )
         added: dict[str, _ExportState] = {}
         for name, export in wanted.items():
             if name in self._exports:
@@ -603,12 +816,20 @@ class Publisher:
         for name, state in added.items():
             self._retired.pop(name, None)
             state.retired = False
+            state.unconfirmed = self.started
             if state.withheld:
                 state.withheld = False
                 state.dirty = True
             self._narrow(state, wanted[name])
             self._exports[name] = state
         self._entries = list(classifier.entries)
+        for name, state in sorted(self._exports.items()):
+            if self._not_restored(name, state) and state.unmigrated:
+                log.warning(
+                    "export %s got old keys (legacyKey) while running; they are read at the "
+                    "next pod start, and its migration completes after that",
+                    name,
+                )
         for name, state in self._exports.items():
             # A member added here is recorded when it is deleted later; the
             # record of a member that is gone leaves the manifest.
@@ -629,6 +850,49 @@ class Publisher:
         a new pod restores the state of the owner and nothing is swept.
         """
         self._rejected = frozenset(names)
+
+    def set_other_install(self, present: bool) -> None:
+        """Say whether another install of this owner holds a claim in the index."""
+        self._other_install = present
+
+    def withhold_unstarted(self, names: set[str]) -> int:
+        """Mark the stored manifests of ``names`` withheld, without taking an epoch.
+
+        For a sidecar that finds every export rejected at its start: the
+        publisher is then not started, and the manifests that an earlier pod
+        of this claimant wrote would go on listing files. Each is rewritten
+        with the epoch it has, one revision up and ``withheld``; the file list
+        stays for restore. A write that is refused is tried again by the next
+        call. The caller names only exports that another *owner* holds: where
+        another install of this owner holds the path, the manifests are its own.
+        Returns how many manifests were written.
+        """
+        if self.started:
+            return 0
+        written = 0
+        for name in sorted(names):
+            key = keys.manifest_key(self.identity.deployment_id, self.identity.owner, name)
+            stored = _read(self._store, key)
+            if stored is None:
+                continue
+            manifest = _manifest_of(stored, self.identity, name)
+            if manifest.withheld or not manifest.files:
+                continue
+            manifest.withheld = True
+            manifest.revision += 1
+            manifest.updated_at = wire.utcnow_iso()
+            event = _dumps({"export": name, "epoch": manifest.epoch, "revision": manifest.revision})
+            if self._put_control(
+                key, stored, manifest.to_body(), MANIFEST_HANDLER, event=(self._channel, event)
+            ):
+                written += 1
+                log.warning(
+                    "the ownership claim of export %s is rejected; withholding its %d file(s) "
+                    "from readers (the list is kept for restore)",
+                    name,
+                    len(manifest.files),
+                )
+        return written
 
     def suspend(self, names: set[str]) -> None:
         """Write no manifest of the exports ``names`` until the next reconfigure.
@@ -680,6 +944,11 @@ class Publisher:
         if file.path in state.deleted:
             state.deleted.discard(file.path)
             state.dirty = True
+        # The body of a member that moved is listed at its new path now.
+        old = state.moved.pop(file.key, None)
+        if old is not None and old != file.path and old in state.files:
+            del state.files[old]
+            state.dirty = True
         # A file that is published again is no longer waiting to be deleted.
         self._garbage.pop(file.key, None)
         if file.key in state.removed_keys:
@@ -702,6 +971,8 @@ class Publisher:
         if path in state.member_paths and path not in state.deleted:
             state.deleted.add(path)
             state.dirty = True
+        if state.unmigrated:
+            state.observed_deletes.add(path)
         return len(targets)
 
     def listed_keys(self) -> set[str]:
@@ -719,6 +990,178 @@ class Publisher:
             waiting.update(state.removed_keys)
         return waiting
 
+    # --- migration from the keys of an ``entries`` classifier ---------------
+
+    def migration_pending(self) -> list[str]:
+        """Exports that restore still reads from the old keys.
+
+        An export counts until the manifest that carries its mark is stored.
+        """
+        return sorted(
+            name
+            for name, state in self._exports.items()
+            if state.has_legacy_keys and (not state.migrated_stored or state.unmigrated)
+        )
+
+    def complete_migration(self) -> list[str]:
+        """Mark every export as migrated; the next manifest write records it.
+
+        Called after a full scan in which every body was written. From the
+        manifest that carries the mark on, restore reads only this owner's own
+        keys. The old keys are left as they are, for a rollback.
+
+        An export that got an old key by a reload while running is left out,
+        whether the reload added the export or only a member (or a
+        ``legacyKey``) of it. That old key was not restored into this pod, so a
+        file that exists only there is not local and was not copied. The
+        export stays pending until the next pod start, where restore reads
+        the old keys first.
+
+        The old key of a single file is covered only when nothing can be lost
+        with it (see ``_copied``). The others of the export are marked; the
+        export is returned once all of them are.
+        """
+        marked = []
+        for name, state in sorted(self._exports.items()):
+            pending = state.unmigrated
+            if not pending or self._not_restored(name, state):
+                continue
+            copied = {
+                member.legacy_key
+                for member in state.export.members
+                if member.legacy_key in pending and self._copied(state, member)
+            }
+            if not copied:
+                continue
+            state.migrated_keys = (state.migrated_keys or set()) | copied
+            state.legacy_migrated = True
+            state.dirty = True
+            if copied == pending:
+                marked.append(name)
+        return marked
+
+    def _copied(self, state: _ExportState, member: Any) -> bool:
+        """Whether restore can stop reading the old key of ``member``.
+
+        A single file that is in the manifest was published under its own key.
+        One whose delete was observed is gone on purpose. Otherwise the file is
+        missing here without a word (a SQLite database that was deleted keeps
+        its snapshot for recovery, and a file can vanish before the first
+        scan): if the old key still holds a body, that body is the only copy
+        and restore must go on reading it. A directory is held to the same
+        rule for each child stored under its old prefix.
+        """
+        try:
+            if member.handler is Handler.DIRECTORY:
+                missing = [
+                    child
+                    for child in old_children(self._store, member.legacy_key)
+                    if not self._accounted_for(
+                        state, os.path.normpath(os.path.join(member.path, child))
+                    )
+                ]
+                self._report_uncovered(state, member, missing)
+                return not missing
+            if member.path in state.files or member.path in state.deleted:
+                return True
+            return self._store.get_meta(member.legacy_key) is None
+        except Exception:
+            log.exception("cannot read old key %s; its migration stays pending", member.legacy_key)
+            return False
+
+    def _report_uncovered(self, state: _ExportState, member: Any, missing: list[str]) -> None:
+        """Say once which old children a directory that is not recursive cannot publish.
+
+        An ``entries`` classifier may have stored the directory recursively. A
+        member without ``recursive: true`` never scans a child in a
+        subdirectory, so that child is restored from the old key at every start
+        and never published: its migration cannot complete, and changes to it
+        are lost at the next restart.
+        """
+        nested = sorted(child for child in missing if "/" in child)
+        if member.recursive or not nested or member.legacy_key in self._uncovered_reported:
+            return
+        self._uncovered_reported.add(member.legacy_key)
+        shown = ", ".join(nested[:5]) + (" ..." if len(nested) > 5 else "")
+        log.warning(
+            "export %s: directory %s is not recursive, and its old key %s holds %d file(s) in "
+            "subdirectories (%s). They are restored but never published, so the migration "
+            "of this export stays pending. Set 'recursive: true' on the member to keep "
+            "them, or delete them from the old key if they are no longer needed",
+            state.export.name,
+            member.path,
+            member.legacy_key,
+            len(nested),
+            shown,
+        )
+
+    @staticmethod
+    def _accounted_for(state: _ExportState, path: str) -> bool:
+        """Whether the old child ``path`` is published, replaced, or deleted on purpose."""
+        parts = path.split(os.sep)
+        above = {os.sep.join(parts[:n]) for n in range(1, len(parts) + 1)}
+        if above & state.files.keys() or above & state.observed_deletes:
+            # Listed itself, below a file that took its place, or deleted (alone
+            # or with a directory above it).
+            return True
+        below = path + os.sep
+        return any(listed.startswith(below) for listed in state.files)
+
+    def old_key_holds_state(self, entry: Any) -> bool:
+        """Read whether the old key (``legacyKey``) of ``entry`` holds state.
+
+        This is the only backend read of the decision in
+        :meth:`holds_unrestored_state`. A reload makes it before it changes
+        anything, so a backend error leaves the previous classifier in place.
+        """
+        if entry.is_directory:
+            return any(True for _ in old_children(self._store, entry.legacy_key))
+        return self._store.get_meta(entry.legacy_key) is not None
+
+    def holds_unrestored_state(self, entry: Any, old_key_holds_state: bool) -> bool:
+        """Whether ``entry`` must not be published by this pod.
+
+        True for a member with an old key (``legacyKey``) that a reload added
+        while running, as long as that old key holds state
+        (``old_key_holds_state``, read with :meth:`old_key_holds_state`).
+        Restore did not read it into this pod, so what is on disk at the
+        member's path is not that state (it may be a default from the image).
+        Publishing it would put it under the new key, where the next restore
+        prefers it to the old key. The member is published after the next pod
+        start. This reads nothing from the backend.
+        """
+        if entry.legacy_key is None or entry.export not in self._exports:
+            return False
+        state = self._exports[entry.export]
+        if entry.legacy_key not in state.unmigrated:
+            return False
+        restored = self._restored_at_start.get(entry.export, frozenset())
+        member = next((m for m in state.export.members if m.legacy_key == entry.legacy_key), None)
+        if member is None:
+            return False
+        waiting = entry.legacy_key in state.unrestored
+        if (state.export.root, member) in restored and not waiting:
+            return False
+        # Recorded in the manifest: a sidecar that starts again in this pod,
+        # with no restore before it, must not take the member for restored.
+        if old_key_holds_state != waiting:
+            (state.unrestored.add if old_key_holds_state else state.unrestored.discard)(
+                entry.legacy_key
+            )
+            state.dirty = True
+        return old_key_holds_state
+
+    def awaits_restore(self, entry: Any) -> bool:
+        """Whether the manifest records that the old key of ``entry`` was not restored."""
+        state = self._exports.get(entry.export)
+        return state is not None and entry.legacy_key in state.unrestored
+
+    def _not_restored(self, name: str, state: _ExportState) -> bool:
+        """Whether ``state`` names an old key that restore did not read at pod start."""
+        restored = self._restored_at_start.get(name, frozenset())
+        named = {member.legacy_key for member in state.export.members if member.legacy_key}
+        return bool(_legacy_members(state.export) - restored) or bool(state.unrestored & named)
+
     # --- commit: write the manifests ---------------------------------------
 
     def commit(self) -> MirrorResult:
@@ -731,6 +1174,13 @@ class Publisher:
             if not state.dirty or (not state.retired and state.export.name in self._suspended):
                 continue
             try:
+                if state.unconfirmed:
+                    # First write of an export that a reload added: a newer
+                    # publisher that does not have it left nothing in its
+                    # manifest to refuse this write.
+                    if self._check_fence():
+                        break
+                    state.unconfirmed = False
                 if self._commit_export(state):
                     writes += 1
             except Exception as exc:
@@ -748,6 +1198,9 @@ class Publisher:
                 failures.append(exc)
         for name in [name for name, state in self._retired.items() if not state.dirty]:
             del self._retired[name]
+        if self.retire_only and not self._retired:
+            # Every manifest is empty: stand down, the record is not kept alive.
+            self._record = None
         return MirrorResult(writes=writes, failures=tuple(failures))
 
     def _commit_export(self, state: _ExportState) -> bool:
@@ -767,6 +1220,7 @@ class Publisher:
         state.stored = written
         state.revision = revision
         state.dirty = False
+        state.migrated_stored = state.legacy_migrated and not state.unmigrated
         due = self._monotonic() + self._delete_grace_s
         for key in state.removed_keys:
             self._garbage[key] = due
@@ -798,6 +1252,8 @@ class Publisher:
 
     def _check_fence(self) -> bool:
         """Read the publisher record; fence this publisher if a newer one holds it."""
+        if self.retire_only and self._record is None:
+            return False
         stored = _read(self._store, self._record_key)
         if stored is None:
             return False
@@ -805,6 +1261,19 @@ class Publisher:
         if record.epoch <= self.epoch:
             self._record_stored = stored
             return False
+        if self.retire_only:
+            # Another pod of this owner retires the manifests. This pod has
+            # nothing else to publish, so it stands down and is not fenced: it
+            # stays ready and keeps its import claims.
+            log.info(
+                "publisher %s: pod %s took epoch %d; leaving the removed exports to it",
+                self.identity.owner,
+                record.pod_uid,
+                record.epoch,
+            )
+            self._retired = {}
+            self._record = None
+            return True
         self.fenced = True
         log.error(
             "publisher %s is fenced: epoch %d was taken by pod %s (%s); this publisher has "
@@ -825,7 +1294,7 @@ class Publisher:
         Shows the owner as running, and is the periodic check for a newer
         publisher when no file changes.
         """
-        if self.fenced or not self.started:
+        if self.fenced or not self.started or self._record is None:
             return MirrorResult()
         self._record.heartbeat_at = wire.utcnow_iso()
         try:
@@ -893,7 +1362,7 @@ class Publisher:
                 stored = [
                     key
                     for key in self._store.list_keys(entry.redis_key_prefix)
-                    if not key.endswith(wire.META_SUFFIX)
+                    if not key[len(entry.redis_key_prefix) :].endswith(wire.META_SUFFIX)
                 ]
             else:
                 present = self._store.get_meta(entry.redis_key) is not None
@@ -921,6 +1390,9 @@ class Publisher:
             files=dict(sorted(state.files.items())),
             deleted=tuple(sorted(state.deleted)),
             withheld=state.withheld,
+            legacy_migrated=state.legacy_migrated,
+            legacy_keys=None if state.migrated_keys is None else tuple(sorted(state.migrated_keys)),
+            unrestored_keys=tuple(sorted(state.unrestored)),
         )
 
     def _put_control(

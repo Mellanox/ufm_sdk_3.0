@@ -317,6 +317,10 @@ class ClaimResult:
     # carry this sidecar's (see ``Claims._adopt``).
     adopted: int = 0
     wrote: bool = False
+    # Whether another install of this owner (another claimant) holds a claim.
+    # The manifests and the publisher record under this owner's keys are then
+    # that install's, and this sidecar leaves them alone.
+    other_install: bool = False
 
     @property
     def blocking(self) -> bool:
@@ -462,6 +466,12 @@ class Claims:
             index.exports[mine.name] = mine
             accepted.append(export.name)
         self._subscribe(index, classifier, result, now)
+        result.other_install = any(
+            record.owner == self.owner
+            and record.claimant != self.claimant
+            and record.state == STATE_CLAIMED
+            for record in index.exports.values()
+        )
         result.accepted = tuple(accepted)
         result.displaced = tuple(displaced)
         return result

@@ -56,6 +56,20 @@ The same image runs in two roles inside the UFM pod:
   its baseline again. A body that differs from its manifest entry is restored
   and logged as a warning, because the owner writes a body before the manifest
   that lists it.
+  **If restore fails because a listed body is missing** ("lists ... but its
+  body is not in the backend"), the pod stays in its init container, and the
+  sidecar that would publish the file again never starts. A sidecar that is
+  still running repairs this by itself on its next full scan. When there is
+  none, delete the manifest object of that export, and nothing else: on Redis
+  the key `ufm:<deployment-id>:owner:<owner>:state-mirror:manifest:<export>`
+  and the same key with `:meta`; on ConfigMaps the ConfigMap whose
+  `state-mirror.nvidia.com/key` annotation is that key. Restore then treats
+  the export as having no manifest: it restores every stored body, seeds a
+  missing single file from its baseline, and the sidecar writes a new manifest
+  on its first scan. The cost: the manifest's record of deletes is gone, so a
+  file that was deleted and whose body was not removed yet comes back, and a
+  single file deleted earlier is seeded from its baseline again. Do not delete
+  the publisher record or the bodies.
   The manifest is one backend object, so on the `configmap` backend it is under
   the same ~1 MiB cap: an export holds **about 4,000 files** there (each file
   costs 200 to 280 bytes of it, by the length of its path). Above that the manifest write is
@@ -71,6 +85,11 @@ The same image runs in two roles inside the UFM pod:
   manifest, with `withheld: true`. A reader of the export treats a withheld
   manifest as one without files. Restore still follows the list, so the owner
   gets its state back in a new pod, and its stored bodies are kept.
+  An export or a member that is removed from the classifier leaves the
+  manifest, and its stored bodies are kept. That holds for a reload and for a
+  removal that comes with a pod restart, the last export of an owner included:
+  a sidecar whose classifier has only imports empties the manifests an earlier
+  pod of its owner left, and then holds no publisher record.
 
 ## Resilience model
 
@@ -141,6 +160,9 @@ State sharing (classifier `schemaVersion: 2`) and classifier reload add:
   and refused while running.
 - `state_mirror_classifier_reload_failed` — 1 while the classifier file on
   disk was refused and is not the classifier in use.
+- `state_mirror_legacy_migration_pending` — number of exports that restore
+  still reads from the keys of the `entries` classifier (see "Migration from an
+  `entries` classifier"). 0 once the migration is complete.
 
 The Helm chart ships an optional `ServiceMonitor` + `PrometheusRule`
 (`stateMirror.metrics.*`) that alert on these.
@@ -177,6 +199,104 @@ as a directory: a ConfigMap mounted with `subPath` is never updated.
 - A change of `schemaVersion`, `deploymentId` or `owner`, and a change whose
   ownership claim is rejected, is refused in the same way.
 
+## Classifier format (`schemaVersion: 2`)
+
+A version 2 classifier names an owner, the files it publishes (`exports`) and
+the exports of other owners it reads (`imports`). An unknown field is an error
+unless its name starts with `x-`.
+
+```yaml
+schemaVersion: 2
+deploymentId: cw-fabric-a-ufm-1     # the same in every pod of one deployment
+owner: plugin:port-warden           # or: ufm
+exports:
+  - name: config                    # short form: one file or one directory
+    source: /config
+    handler: directory
+    recursive: true
+imports:
+  - name: opensm-config
+    from: ufm/opensm                # <owner>/<export>
+    destination: /opt/ufm/files/conf/opensm
+    include: [opensm.conf]
+    required: true
+    fileMode: "0644"
+```
+
+Several files under one export name use `root` and `members` in place of
+`source`:
+
+```yaml
+exports:
+  - name: opensm
+    root: /opt/ufm/files/conf/opensm
+    members:
+      - {path: opensm.conf, handler: blob}
+      - {path: guid2lid, handler: atomic_blob}
+```
+
+Complete files are in `examples/classifier-v2-*.yaml`.
+
+Top level:
+
+| Field | Required | Meaning |
+|-------|----------|---------|
+| `schemaVersion` | yes | `2`. |
+| `deploymentId` | yes | Names the deployment; part of every backend key. Lowercase letters, digits and `-`, 1 to 48 characters. Two pods share files only when it is equal. |
+| `owner` | yes | `ufm` or `plugin:<name>`, as in logs, metadata and the ownership index. |
+| `exports` | one of the two | Files this owner publishes. |
+| `imports` | one of the two | Exports of other owners copied into local views. |
+
+An export:
+
+| Field | Required | Meaning |
+|-------|----------|---------|
+| `name` | yes | Name of the export. `state-mirror` is reserved. |
+| `source` | short form | Absolute path of the one file or directory. Takes the member fields below, except `path`, on the export itself. |
+| `root` | long form | Absolute directory that the member paths are relative to. |
+| `members` | long form | Non-empty list of members. |
+| `sharedRoot` | no | The path under `/opt/ufm/files` that the root stands for, used for the ownership claim. Default: the root itself when it is under `/opt/ufm/files`; for a plugin, `/config` and `/data` stand for `/opt/ufm/files/conf/plugins/<name>` and `/opt/ufm/files/data/plugins/<name>`. |
+
+A member:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `path` | required | Path relative to the root; `.` is the root itself. |
+| `handler` | required | `blob`, `atomic_blob`, `directory` or `sqlite`. |
+| `recursive` | `false` | For a directory: also the files of its subdirectories. |
+| `key` | the path | Text of the backend key below the export prefix. Set it to rename `path` and keep the stored state. |
+| `rateLimitMs` | `100` | Shortest time between two publications of the file. |
+| `pollIntervalMs` | `200` | For `sqlite`: how often the database is checked for a change. |
+| `snapshotMethod` | _(none)_ | For `sqlite`: how the snapshot is taken, for example `online_backup`. |
+| `baseline` | `skip` | What a first install starts with: `skip`, `empty` or `image`. |
+| `baselinePath` | _(none)_ | The file to copy when `baseline` is `image`. |
+| `legacyKey` | _(none)_ | The key the path had in an `entries` classifier (see the migration section). |
+
+An import:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `name` | required | Name of the import in this classifier. |
+| `from` | required | `<owner>/<export>`, for example `ufm/opensm` or `plugin:ndt/config`. Not this classifier's own owner. |
+| `destination` | required | Absolute directory of the local view. It must be inside a directory of `STATE_MIRROR_VIEW_ROOTS`, which the chart sets to the volumes mounted for imports. |
+| `include` | every file | Which files of the export to copy, as paths relative to the export root. |
+| `required` | `false` | Whether the pod is ready only when this import has an owner. |
+| `fileMode` | the published mode | Permission bits of the copied files, as a quoted octal string such as `"0644"`. |
+
+`notify` is refused: this release has no change hook.
+
+The member fields are the fields of an `entries` classifier under these names:
+
+| `entries` classifier | Version 2 member |
+|----------------------|------------------|
+| `path` (absolute) | `path` (relative to `root`), or `source` |
+| `handler`, `recursive`, `baseline` | the same |
+| `redis_key`, `redis_key_prefix` | `key` (optional; the deployment, owner and export are added by the engine) |
+| `rate_limit_ms` | `rateLimitMs` |
+| `poll_interval_ms` | `pollIntervalMs` |
+| `snapshot_method` | `snapshotMethod` |
+| `baseline_path` | `baselinePath` |
+
 ## File ownership (classifier `schemaVersion: 2`)
 
 Before a sidecar publishes an export it writes a claim for it into the index of
@@ -208,6 +328,78 @@ python -m state_mirror.index --deployment-id <id> show
 python -m state_mirror.index --deployment-id <id> release --owner plugin:<name>
 ```
 
+### Files of an export
+
+- A member is read and written inside its export root only. Its path is
+  resolved each time the file is opened; when a symlink at the path or at one
+  of its parents leads out of the root, the mirror pass of that member fails
+  and restore fails closed. A symlink that stays inside the root is followed.
+  A directory member never follows a symlink below its own directory.
+- A file whose name ends with `:meta` is not mirrored, and an error is logged:
+  its key would be the metadata key of the file without that suffix. A file
+  named `meta` is mirrored as any other.
+- An import's `fileMode` is a quoted octal string of 3 or 4 digits, such as
+  `"0644"`. A number is refused, because YAML reads an unquoted `644` as the
+  decimal 644, which is the mode `1204`.
+- An import cannot name the export `state-mirror`: the name is reserved, so no
+  owner can publish it.
+
+## Migration from an `entries` classifier
+
+An install that ran with an `entries` classifier has its state under the keys
+that classifier named (for example `ufm:opensm:opensm.conf`). A version 2
+classifier stores the same file under `ufm:<deploymentId>:owner:<owner>:<export>:<key>`.
+To move an existing install, each member names its old key:
+
+```yaml
+exports:
+  - name: opensm
+    root: /opt/ufm/files/conf/opensm
+    members:
+      - {path: opensm.conf, handler: blob, legacyKey: "ufm:opensm:opensm.conf"}
+  - name: plugins
+    source: /opt/ufm/files/conf/plugins
+    handler: directory
+    recursive: true
+    legacyKey: "ufm:cfg:plugins:"   # for a directory: the old key prefix
+```
+
+- **Restore** reads the old key of a member while its export is not migrated.
+  A body that already exists under the new key wins over the old one, also
+  when the export manifest does not list it yet; for a directory the old
+  children are restored first and the new children on top.
+- **The sidecar** then publishes every file under the new keys, as on any
+  start. After the first full scan in which every write succeeded it records
+  `legacy_migrated: true` in the export manifest. From then on restore reads
+  only the new keys, so a file deleted later does not come back.
+- **The old keys are never written or deleted.** A release that is rolled back
+  to the `entries` classifier restores from them and gets the state as it was
+  at the upgrade. Changes made after the upgrade are not in the old keys.
+  Removing the old keys is a manual step, to be done when a rollback is no
+  longer wanted.
+- A run that stops at any point can be started again: until the mark is
+  written the old keys still hold the complete state.
+- One limit: if the pod stops before the mark is written, a file that was
+  deleted in that short time comes back from its old key at the next start.
+- An export with `legacyKey` that is added by a classifier reload is not
+  marked migrated by the running pod, because its old keys were not restored
+  into that pod. `state_mirror_legacy_migration_pending` stays above 0 until
+  the next pod start, which restores from the old keys and completes the
+  migration.
+  The manifest records such an old key (`unrestored_keys`) until restore has
+  read it, so a sidecar that starts again in the same pod, where restore does
+  not run, still does not publish the file at that path.
+- A directory that the `entries` classifier stored recursively needs
+  `recursive: true` on its member. Without it the files in subdirectories are
+  restored from the old key but never published, the migration of the export
+  stays pending, and the sidecar logs a warning that names them.
+- `state_mirror_legacy_migration_pending` counts an export until the manifest
+  with its mark is stored.
+- `legacyKey` can stay in the classifier after the migration and can be removed
+  in a later release; the mark is kept in the manifest.
+- A member without `legacyKey` is never read from an old key, and a new install
+  has nothing under the old keys, so the same classifier serves both.
+
 ## Configuration (environment)
 
 | Variable | Default | Meaning |
@@ -221,6 +413,7 @@ python -m state_mirror.index --deployment-id <id> release --owner plugin:<name>
 | `STATE_MIRROR_CLAIMANT` | `unset/<owner>` | Who holds this sidecar's ownership claims: `<namespace>/<Helm release>/<workload>`. Must be the same after a pod restart and different for a second install. |
 | `STATE_MIRROR_DELETE_GRACE_SECONDS` | `10` | Time between a file leaving its export manifest and the delete of its stored body. |
 | `POD_UID` | `$HOSTNAME` | Written to the publisher record, to tell which pod holds the epoch. |
+| `STATE_MIRROR_VIEW_ROOTS` | _(none)_ | Directories an import may write its view below, separated by `:`. The chart sets it to the volumes it mounts for imports. Without it every import is refused. |
 | `STATE_MIRROR_DEPLOYMENT_ID` | _(none)_ | Default of `--deployment-id` for `python -m state_mirror.index`. |
 | `STATE_MIRROR_BACKEND` | `configmap` | Install-wide storage backend: `configmap` (default, etcd-backed) or `redis` (BYO). Invalid values fail closed at startup. |
 | `STATE_MIRROR_LOG_LEVEL` | `INFO` | Log level. |

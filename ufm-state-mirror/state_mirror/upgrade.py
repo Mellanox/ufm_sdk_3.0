@@ -36,7 +36,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
-from state_mirror import wire
+from state_mirror import keys, wire
 from state_mirror.backends import Backend, backend_from_env, build_store
 from state_mirror.classifier import Classifier, Entry
 from state_mirror.k8s_client import K8sConfigMapApi, detect_namespace
@@ -250,11 +250,16 @@ def validate_path_ownership(classifier: Classifier) -> None:
         key = entry.redis_key_prefix if entry.is_directory else entry.redis_key
         assert key is not None
         reserved = (MANIFEST_KEY, wire.meta_key(MANIFEST_KEY))
-        if (
-            entry.is_directory
-            and any(key.startswith(item) or item.startswith(key) for item in reserved)
-        ) or (not entry.is_directory and key in reserved):
-            conflicts.append(f"backend key {key!r} overlaps the durable upgrade manifest")
+        for candidate in (key, entry.legacy_key):
+            if candidate is None:
+                continue
+            if (
+                entry.is_directory
+                and any(
+                    candidate.startswith(item) or item.startswith(candidate) for item in reserved
+                )
+            ) or (not entry.is_directory and candidate in reserved):
+                conflicts.append(f"backend key {candidate!r} overlaps the durable upgrade manifest")
     if conflicts:
         raise UpgradeError("classifier/Helm path ownership conflict: " + "; ".join(conflicts))
 
@@ -298,12 +303,31 @@ def load_manifest(store: Store) -> Optional[UpgradeManifest]:
 
 
 def _entry_store_keys(raw_keys: set[str], entry: Entry) -> set[str]:
+    """Stored objects of ``entry``, under its key and under its old key (1.3).
+
+    A version 2 classifier names the key its path had in the ``entries``
+    classifier. Until the sidecar has republished the state, the old objects are
+    the only ones that carry the UFM version that wrote it.
+    """
     key = entry.redis_key_prefix if entry.is_directory else entry.redis_key
     assert key is not None
-    if entry.is_directory:
+    found = _stored_keys(raw_keys, key, entry.is_directory)
+    if entry.legacy_key is not None:
+        # As restore reads them: an old prefix can be the beginning of an
+        # owner's prefix, and what that owner published is not old state.
+        found |= {
+            stored
+            for stored in _stored_keys(raw_keys, entry.legacy_key, entry.is_directory)
+            if keys.scope_of(stored) is None
+        }
+    return found
+
+
+def _stored_keys(raw_keys: set[str], key: str, is_directory: bool) -> set[str]:
+    if is_directory:
         return {
             candidate[: -len(wire.META_SUFFIX)]
-            if candidate.endswith(wire.META_SUFFIX)
+            if candidate[len(key) :].endswith(wire.META_SUFFIX)
             else candidate
             for candidate in raw_keys
             if candidate.startswith(key)

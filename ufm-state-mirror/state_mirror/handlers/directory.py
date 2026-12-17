@@ -24,8 +24,9 @@ import logging
 import os
 import stat
 from contextlib import suppress
+from typing import Optional
 
-from state_mirror import wire
+from state_mirror import keys, wire
 from state_mirror.handlers.base import BaseHandler, MirrorResult
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,10 @@ DEFAULT_RESTORED_DIR_MODE = 0o755
 
 
 class DirectoryHandler(BaseHandler):
+    # Restore of old keys only: the children stored under the new keys of the
+    # same member. They are restored after these and take their place.
+    superseded: Optional[list[str]] = None
+
     def _key_for_rel(self, relpath: str) -> str:
         return self.entry.redis_key_prefix + relpath
 
@@ -66,10 +71,28 @@ class DirectoryHandler(BaseHandler):
 
     def _iter_redis_relpaths(self):
         prefix = self.entry.redis_key_prefix
+        foreign = 0
         for key in self.store.list_keys(prefix):
-            if key.endswith(wire.META_SUFFIX):
+            if self.reads_old_keys and keys.scope_of(key) is not None:
+                # An old prefix can be the beginning of an owner's prefix
+                # ("...:owner:plugin:nd" of "...:owner:plugin:ndt:"). What lies
+                # there belongs to that owner and is not old state.
+                foreign += 1
                 continue
-            yield key[len(prefix) :]
+            relpath = key[len(prefix) :]
+            # Tested on the path below the prefix, not on the whole key: a
+            # prefix ends with ':', so the body of a file named ``meta`` right
+            # under it has a key that ends with ':meta' too.
+            if relpath.endswith(wire.META_SUFFIX):
+                continue
+            yield relpath
+        if foreign:
+            log.warning(
+                "old key prefix %s (legacyKey) also matches %d key(s) that an owner "
+                "published; they are not restored",
+                prefix,
+                foreign,
+            )
 
     def restore(self) -> bool:
         """Restore children only after every backend path passes containment.
@@ -78,8 +101,9 @@ class DirectoryHandler(BaseHandler):
         corrupt key escapes the configured root, no earlier safe child should
         already have been written before the entry fails closed.
         """
+        self.check_inside_export_root()
         count = 0
-        children = [rel for rel in self._iter_redis_relpaths() if self.is_listed(rel)]
+        children = self._not_superseded(self.stored_children())
         for relpath in children:
             self._validate_relpath(relpath)
         self._require_listed_children(children)
@@ -90,16 +114,48 @@ class DirectoryHandler(BaseHandler):
         log.info("restore: %s restored %d child file(s)", self.entry.path, count)
         return count > 0
 
+    def stored_children(self) -> list[str]:
+        """The children restore takes from the backend, as paths below the entry."""
+        return [
+            rel
+            for rel in self._iter_redis_relpaths()
+            if self.is_listed(rel, self._key_for_rel(rel))
+        ]
+
+    def _not_superseded(self, children: list[str]) -> list[str]:
+        """``children`` without those a newer child takes the place of.
+
+        Dropped are the same path, a path below a newer file, and a file where
+        a newer path needs a directory (see ``superseded``).
+        """
+        if not self.superseded:
+            return children
+        newer = set(self.superseded)
+        newer_dirs = {
+            os.sep.join(parts[:n])
+            for parts in (path.split(os.sep) for path in newer)
+            for n in range(1, len(parts))
+        }
+
+        def stays(relpath: str) -> bool:
+            parts = relpath.split(os.sep)
+            own = (os.sep.join(parts[:n]) for n in range(1, len(parts) + 1))
+            return relpath not in newer_dirs and not any(path in newer for path in own)
+
+        return [relpath for relpath in children if stays(relpath)]
+
     def _require_listed_children(self, stored: list[str]) -> None:
         """Fail closed when the manifest lists a child that has no stored body."""
         if self.manifest is None:
             return
-        below = "" if self.entry.export_path == "." else self.entry.export_path + os.sep
+        # By key and not by path: a member that moved and kept its key is
+        # still listed under its old path, and its bodies are still required.
+        prefix = self.entry.redis_key_prefix
         have = set(stored)
         for path in self.manifest.files:
-            child = path[len(below) :]
-            if path.startswith(below) and child not in have:
-                self.require_unlisted(self._key_for_rel(child), child)
+            key = self.manifest.key_of(path)
+            if key.startswith(prefix) and key[len(prefix) :] not in have:
+                self.require_unlisted(key, key[len(prefix) :])
 
     @staticmethod
     def _validate_relpath(relpath: str) -> list[str]:
@@ -197,7 +253,17 @@ class DirectoryHandler(BaseHandler):
         reads = 0
         failures: list[BaseException] = []
         try:
+            self.check_inside_export_root()
             for relpath, full in self._iter_local_files():
+                if relpath.endswith(wire.META_SUFFIX):
+                    # Its key would be the metadata key of the file without
+                    # the suffix, and restore could not tell the two apart.
+                    log.error(
+                        "mirror: %s is not mirrored: a file name cannot end with %r",
+                        full,
+                        wire.META_SUFFIX,
+                    )
+                    continue
                 try:
                     body = self._read_file_nofollow(relpath)
                     key = self._key_for_rel(relpath)
