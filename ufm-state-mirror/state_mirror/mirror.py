@@ -98,6 +98,7 @@ class Mirror:
         # ``_declared`` is the classifier as written; ``_classifier`` is the one
         # in use, which leaves out the exports whose ownership claim was rejected.
         self._declared = classifier
+        self._taken_by_another_owner: set[str] = set()
         self._classifier = classifier
         # Set for a version 2 classifier: the claims of this sidecar in the index.
         self._claims = claims
@@ -854,9 +855,31 @@ class Mirror:
             return
         if result is not None:
             self._publisher.set_rejected(set(result.rejected))
+            # Held by another owner (UFM took the path). Where another install
+            # of this owner holds it, the stored manifests are that install's.
+            owner = self._declared.identity.owner
+            self._taken_by_another_owner = {
+                name for name, conflict in result.rejected.items() if conflict.holder_owner != owner
+            }
             return
         active = {export.name for export in self._classifier.exports}
         self._publisher.set_rejected({export.name for export in self._declared.exports} - active)
+
+    def _withhold_without_a_start(self) -> None:
+        """Hide what an earlier pod published of exports another owner holds now.
+
+        The publisher is not started here, so nothing else would mark those
+        manifests. Tried again with every startup attempt until it is done.
+        """
+        try:
+            if self._publisher.withhold_unstarted(self._taken_by_another_owner):
+                self.state.record_write_ok()
+        except Exception as exc:
+            reason = _reason(exc)
+            log.exception("cannot withhold the manifests of rejected exports [%s]", reason)
+            self.state.record_error(
+                reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
+            )
 
     def _restore_claims(self) -> None:
         """Put the claims of the classifier in use back after a reload failed.
@@ -1040,6 +1063,7 @@ class Mirror:
             if not self._idle_logged:
                 log.warning("no export of this sidecar is accepted; not starting the publisher")
                 self._idle_logged = True
+            self._withhold_without_a_start()
             return self._startup_waits()
         self._idle_logged = False
         if not self._start_publisher():

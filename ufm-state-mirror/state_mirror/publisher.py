@@ -775,6 +775,45 @@ class Publisher:
         """
         self._rejected = frozenset(names)
 
+    def withhold_unstarted(self, names: set[str]) -> int:
+        """Mark the stored manifests of ``names`` withheld, without taking an epoch.
+
+        For a sidecar that finds every export rejected at its start: the
+        publisher is then not started, and the manifests that an earlier pod
+        of this claimant wrote would go on listing files. Each is rewritten
+        with the epoch it has, one revision up and ``withheld``; the file list
+        stays for restore. A write that is refused is tried again by the next
+        call. The caller names only exports that another *owner* holds: where
+        another install of this owner holds the path, the manifests are its own.
+        Returns how many manifests were written.
+        """
+        if self.started:
+            return 0
+        written = 0
+        for name in sorted(names):
+            key = keys.manifest_key(self.identity.deployment_id, self.identity.owner, name)
+            stored = _read(self._store, key)
+            if stored is None:
+                continue
+            manifest = _manifest_of(stored, self.identity, name)
+            if manifest.withheld or not manifest.files:
+                continue
+            manifest.withheld = True
+            manifest.revision += 1
+            manifest.updated_at = wire.utcnow_iso()
+            event = _dumps({"export": name, "epoch": manifest.epoch, "revision": manifest.revision})
+            if self._put_control(
+                key, stored, manifest.to_body(), MANIFEST_HANDLER, event=(self._channel, event)
+            ):
+                written += 1
+                log.warning(
+                    "the ownership claim of export %s is rejected; withholding its %d file(s) "
+                    "from readers (the list is kept for restore)",
+                    name,
+                    len(manifest.files),
+                )
+        return written
+
     def suspend(self, names: set[str]) -> None:
         """Write no manifest of the exports ``names`` until the next reconfigure.
 

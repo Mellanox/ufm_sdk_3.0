@@ -623,6 +623,51 @@ class TestUfmPriority:
         assert sorted(manifest.files) == ["a.conf", "tree/x"]
         assert fresh.files("pdr") == []
 
+    def test_rejection_found_at_a_start_with_every_export_rejected_is_withheld(
+        self, any_store, tree
+    ):
+        """The publisher is not started, and the old manifest must not stay visible."""
+        exports = [_export(tree, "pdr", SHARED, members=(BLOB, TREE))]
+        assert _plugin(tree, any_store, PDR, exports=exports).start()
+        ufm = _ufm(tree, any_store)
+        assert ufm.start()
+        epoch = _epoch(any_store, "plugin:pdr")
+        ufm_manifest = any_store.get(keys.manifest_key(DEPLOYMENT, "ufm", "conf"))[0]
+
+        fresh = _plugin(tree, any_store, PDR, exports=exports)
+        assert fresh.start() is False
+
+        manifest = fresh.manifest("pdr")
+        assert manifest.withheld is True
+        assert sorted(manifest.files) == ["a.conf", "tree/x"]
+        assert fresh.files("pdr") == []
+        # No epoch was taken, and UFM's manifest is as it was.
+        assert _epoch(any_store, "plugin:pdr") == epoch
+        assert not fresh.publisher.started
+        assert any_store.get(keys.manifest_key(DEPLOYMENT, "ufm", "conf"))[0] == ufm_manifest
+        revision = manifest.revision
+        assert fresh.start() is False
+        assert fresh.manifest("pdr").revision == revision
+
+        # Accepted again: published again by the same pod.
+        assert ufm.claims.release("ufm") == 1
+        assert fresh.start()
+        assert fresh.manifest("pdr").withheld is False
+        assert fresh.files("pdr") == ["a.conf", "tree/x"]
+
+    def test_second_install_of_an_owner_does_not_withhold_the_manifest_of_the_first(
+        self, any_store, tree
+    ):
+        first = _plugin(tree, any_store, PDR, claimant="ns/one/pdr")
+        assert first.start()
+        body = any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:pdr", "pdr"))[0]
+
+        second = _plugin(tree, any_store, PDR, claimant="ns/two/pdr")
+        assert second.start() is False
+
+        assert any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:pdr", "pdr"))[0] == body
+        assert first.manifest("pdr").withheld is False
+
     def test_export_accepted_again_in_the_same_pod_is_published_again(self, any_store, tree):
         plugin, ufm, _exports = self._taken_over(any_store, tree)
         assert plugin.mirror.apply_claims() is False
