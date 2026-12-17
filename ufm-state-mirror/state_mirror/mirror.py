@@ -857,10 +857,20 @@ class Mirror:
             self._publisher.set_rejected(set(result.rejected))
             # Held by another owner (UFM took the path). Where another install
             # of this owner holds it, the stored manifests are that install's.
+            # And where such an install holds any claim, the manifests under
+            # this owner's keys may be its own even when the conflict that was
+            # reported is with a third owner.
             owner = self._declared.identity.owner
-            self._taken_by_another_owner = {
-                name for name, conflict in result.rejected.items() if conflict.holder_owner != owner
-            }
+            self._publisher.set_other_install(result.other_install)
+            self._taken_by_another_owner = (
+                set()
+                if result.other_install
+                else {
+                    name
+                    for name, conflict in result.rejected.items()
+                    if conflict.holder_owner != owner
+                }
+            )
             return
         active = {export.name for export in self._classifier.exports}
         self._publisher.set_rejected({export.name for export in self._declared.exports} - active)
@@ -1125,7 +1135,35 @@ class Mirror:
             return False
         self.state.record_write_ok()
         self.state.set_publisher_epoch(self._publisher.epoch)
+        self._hold_unrestored()
         return True
+
+    def _hold_unrestored(self) -> None:
+        """Leave unpublished the members whose old key this pod did not restore.
+
+        A reload in an earlier run of this sidecar added them and recorded it in
+        the manifest. Restore takes the record out when it has read the old
+        keys; while it is there, this is the same pod without a restore since
+        (only the sidecar started again), and the file on disk is not that state.
+        """
+        held = []
+        for handler in self._handlers:
+            entry = handler.entry
+            if entry.legacy_key is None or not self._publisher.awaits_restore(entry):
+                continue
+            try:
+                holds = self._publisher.old_key_holds_state(entry)
+            except Exception:
+                log.exception("cannot read old key %s; not publishing its file", entry.legacy_key)
+                holds = True
+            if self._waits_for_restore(entry, holds):
+                held.append(handler)
+        if not held:
+            return
+        with self._lock:
+            self._handlers = [h for h in self._handlers if h not in held]
+            self._by_path = {h.entry.path: h for h in self._handlers}
+            self._dirty &= set(self._by_path)
 
     def _sweep_unlisted(self) -> MirrorResult:
         """Once per run: queue the bodies an earlier run left without a manifest entry."""

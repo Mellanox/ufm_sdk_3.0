@@ -838,6 +838,24 @@ class TestRestoreOfAMemberThatMovedAndKeptItsKey:
         assert (tmp_path / "new" / "x").read_bytes() == b"x"
         assert (tmp_path / "new" / "sub" / "y").read_bytes() == b"y"
 
+    def test_missing_body_of_a_moved_directory_child_fails_closed(self, any_store, tmp_path):
+        (tmp_path / "old").mkdir()
+        (tmp_path / "old" / "x").write_bytes(b"x")
+        (tmp_path / "old" / "z").write_bytes(b"z")
+        old = _moved(
+            tmp_path, [{"path": "old", "handler": "directory", "recursive": True, "key": "tree/"}]
+        )
+        publisher = Publisher(old, any_store, ufm_version=UFM_VERSION, written_by="t")
+        mirror = Mirror(old, any_store, UFM_VERSION, "t", publisher=publisher)
+        assert mirror._start_publisher()
+        assert mirror.full_scan().succeeded
+        any_store.delete(PREFIX + "conf:tree/x")
+        new = _moved(
+            tmp_path, [{"path": "new", "handler": "directory", "recursive": True, "key": "tree/"}]
+        )
+
+        assert restore.run(new, any_store, UFM_VERSION) == 1
+
     def test_missing_body_of_a_moved_file_fails_closed(self, any_store, tmp_path, caplog):
         (tmp_path / "a.conf").write_bytes(b"saved")
         old = _moved(tmp_path, [{"path": "a.conf", "handler": "blob", "key": "a.conf"}])

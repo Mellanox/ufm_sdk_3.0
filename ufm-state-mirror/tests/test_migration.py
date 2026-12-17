@@ -446,6 +446,59 @@ class TestInterruptedMigration:
         assert pod.scan().succeeded
         assert "added" in pod.manifest("tree").files
 
+    def test_sidecar_that_starts_again_without_a_restore_keeps_the_member_unpublished(
+        self, installed
+    ):
+        """Only the sidecar container restarts: the init container does not run again."""
+        store, root, _before = installed
+        full = new_doc(root)
+        conf = full["exports"][0]
+        started_with = dict(full, exports=[dict(conf, members=[conf["members"][0]])])
+        with_old_key = dict(full, exports=[conf])
+        pod = Pod(store, root, started_with).run()
+        (root / "conf" / "b.conf").write_bytes(b"image default")
+        pod.mirror.reload(Classifier.from_dict(with_old_key))
+        assert pod.scan().succeeded
+        assert pod.manifest("conf").unrestored_keys == ("ufm:cfg:b.conf",)
+
+        again = Pod(store, root, with_old_key).start_sidecar()
+        assert again.scan().succeeded
+
+        assert store.get(NEW + "conf:b.conf") is None
+        assert "b.conf" not in again.manifest("conf").files
+        assert again.manifest("conf").migrated("ufm:cfg:b.conf") is False
+        assert again.pending() == 1
+        lose_pod(root)
+        write_state(root, {"conf/b.conf": b"image default"})
+
+        # A pod start restores the old key, and the member is published.
+        pod = Pod(store, root, with_old_key).run()
+        assert pod.manifest("conf").unrestored_keys == ()
+        assert (root / "conf" / "b.conf").read_bytes() == STATE["conf/b.conf"]
+        assert store.get(NEW + "conf:b.conf")[0] == STATE["conf/b.conf"]
+        assert pod.pending() == 0
+
+    def test_old_children_that_a_directory_without_recursive_cannot_publish_are_named(
+        self, installed, caplog
+    ):
+        """The old classifier stored the tree recursively; the new member does not."""
+        store, root, _before = installed
+        doc = new_doc(root)
+        del doc["exports"][1]["recursive"]
+
+        for _start in range(2):
+            pod = Pod(store, root, doc).run()
+            assert pod.scan().succeeded
+            assert pod.pending() == 1
+            lose_pod(root)
+
+        assert "x" in pod.manifest("tree").files
+        warnings = [r.getMessage() for r in caplog.records if "is not recursive" in r.getMessage()]
+        # Once per sidecar start, not once per scan.
+        assert len(warnings) == 2
+        assert "sub/y" in warnings[0]
+        assert "recursive: true" in warnings[0]
+
     def test_member_added_by_a_reload_is_published_when_its_old_key_is_empty(self, installed):
         store, root, _before = installed
         full = new_doc(root)

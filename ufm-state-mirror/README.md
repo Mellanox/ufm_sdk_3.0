@@ -386,6 +386,13 @@ exports:
   into that pod. `state_mirror_legacy_migration_pending` stays above 0 until
   the next pod start, which restores from the old keys and completes the
   migration.
+  The manifest records such an old key (`unrestored_keys`) until restore has
+  read it, so a sidecar that starts again in the same pod, where restore does
+  not run, still does not publish the file at that path.
+- A directory that the `entries` classifier stored recursively needs
+  `recursive: true` on its member. Without it the files in subdirectories are
+  restored from the old key but never published, the migration of the export
+  stays pending, and the sidecar logs a warning that names them.
 - `state_mirror_legacy_migration_pending` counts an export until the manifest
   with its mark is stored.
 - `legacyKey` can stay in the classifier after the migration and can be removed

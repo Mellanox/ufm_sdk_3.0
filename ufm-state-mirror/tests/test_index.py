@@ -109,7 +109,7 @@ class Sidecar:
             classifier, store, ufm_version=UFM_VERSION, written_by=WRITTEN_BY, claimant=claimant
         )
         self.publisher = None
-        if classifier.exports:
+        if classifier.exports or classifier.identity is not None:
             self.publisher = Publisher(
                 classifier,
                 store,
@@ -667,6 +667,51 @@ class TestUfmPriority:
 
         assert any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:pdr", "pdr"))[0] == body
         assert first.manifest("pdr").withheld is False
+
+    def test_second_install_rejected_by_a_third_owner_does_not_withhold_the_first(
+        self, any_store, tree
+    ):
+        """The conflict that is reported is with another owner, not with the first install."""
+        tfs_path = "/opt/ufm/files/conf/tfs-only"
+        assert _plugin(tree, any_store, PDR).start()
+        first = _plugin(
+            tree, any_store, TFS, exports=[_export(tree, "tfs", tfs_path)], claimant="ns/one/tfs"
+        )
+        assert first.start()
+        body = any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:tfs", "tfs"))[0]
+
+        second = _plugin(
+            tree, any_store, TFS, exports=[_export(tree, "tfs", SHARED)], claimant="ns/two/tfs"
+        )
+        assert second.start() is False
+
+        assert any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:tfs", "tfs"))[0] == body
+        assert first.files("tfs") == ["a.conf"]
+
+    def test_install_that_only_imports_leaves_another_install_of_its_owner_alone(
+        self, any_store, tree
+    ):
+        first = _plugin(tree, any_store, PDR, claimant="ns/one/pdr")
+        assert first.start()
+        epoch = _epoch(any_store, "plugin:pdr")
+        body = any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:pdr", "pdr"))[0]
+
+        second = _plugin(
+            tree,
+            any_store,
+            PDR,
+            exports=[],
+            imports=[_import("conf", "ufm", "conf")],
+            claimant="ns/two/pdr",
+        )
+        second.start()
+        second.mirror.full_scan()
+        first.mirror.full_scan()
+
+        assert _epoch(any_store, "plugin:pdr") == epoch
+        assert any_store.get(keys.manifest_key(DEPLOYMENT, "plugin:pdr", "pdr"))[0] == body
+        assert not first.publisher.fenced
+        assert first.files("pdr") == ["a.conf"]
 
     def test_export_accepted_again_in_the_same_pod_is_published_again(self, any_store, tree):
         plugin, ufm, _exports = self._taken_over(any_store, tree)

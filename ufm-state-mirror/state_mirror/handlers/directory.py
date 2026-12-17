@@ -148,12 +148,14 @@ class DirectoryHandler(BaseHandler):
         """Fail closed when the manifest lists a child that has no stored body."""
         if self.manifest is None:
             return
-        below = "" if self.entry.export_path == "." else self.entry.export_path + os.sep
+        # By key and not by path: a member that moved and kept its key is
+        # still listed under its old path, and its bodies are still required.
+        prefix = self.entry.redis_key_prefix
         have = set(stored)
         for path in self.manifest.files:
-            child = path[len(below) :]
-            if path.startswith(below) and child not in have:
-                self.require_unlisted(self._key_for_rel(child), child)
+            key = self.manifest.key_of(path)
+            if key.startswith(prefix) and key[len(prefix) :] not in have:
+                self.require_unlisted(key, key[len(prefix) :])
 
     @staticmethod
     def _validate_relpath(relpath: str) -> list[str]:
