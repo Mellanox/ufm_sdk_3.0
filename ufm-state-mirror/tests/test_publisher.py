@@ -824,6 +824,47 @@ class TestRestoreOfAMemberThatMovedAndKeptItsKey:
         assert any_store.get(PREFIX + "conf:a.conf")[0] == b"saved"
         assert "b.conf" in read_manifest(any_store, UFM, "conf").files
 
+    @pytest.mark.parametrize("kind", ["file", "directory"])
+    def test_old_listing_stays_until_the_new_path_is_published(
+        self, any_store, tmp_path, monkeypatch, kind
+    ):
+        """The first publication at the new path fails, and the pod restarts again."""
+        if kind == "file":
+            (tmp_path / "a.conf").write_bytes(b"saved")
+            before = [{"path": "a.conf", "handler": "blob", "key": "a.conf"}]
+            after = [{"path": "b.conf", "handler": "blob", "key": "a.conf", "baseline": "empty"}]
+            old_path, new_path, new_file = "a.conf", "b.conf", tmp_path / "b.conf"
+        else:
+            (tmp_path / "old").mkdir()
+            (tmp_path / "old" / "x").write_bytes(b"saved")
+            before = [{"path": "old", "handler": "directory", "recursive": True, "key": "tree/"}]
+            after = [{"path": "new", "handler": "directory", "recursive": True, "key": "tree/"}]
+            old_path, new_path, new_file = "old/x", "new/x", tmp_path / "new" / "x"
+        new, rc = self._upgrade(any_store, tmp_path, before, after)
+        assert rc == 0
+
+        publisher = Publisher(new, any_store, ufm_version=UFM_VERSION, written_by="t")
+        mirror = Mirror(new, any_store, UFM_VERSION, "t", publisher=publisher)
+        assert mirror._start_publisher()
+        monkeypatch.setattr(
+            mirror,
+            "_mirror_handler",
+            lambda _handler: MirrorResult(failures=(ConnectionError("backend down"),)),
+        )
+        assert not mirror.full_scan().succeeded
+        assert old_path in read_manifest(any_store, UFM, "conf").files
+
+        # The pod restarts before a scan succeeded: the saved body is still found.
+        new_file.unlink()
+        assert restore.run(new, any_store, UFM_VERSION) == 0
+        assert new_file.read_bytes() == b"saved"
+
+        publisher = Publisher(new, any_store, ufm_version=UFM_VERSION, written_by="t")
+        mirror = Mirror(new, any_store, UFM_VERSION, "t", publisher=publisher)
+        assert mirror._start_publisher()
+        assert mirror.full_scan().succeeded
+        assert sorted(read_manifest(any_store, UFM, "conf").files) == [new_path]
+
     def test_directory_children_are_restored_below_its_new_path(self, any_store, tmp_path):
         (tmp_path / "old" / "sub").mkdir(parents=True)
         (tmp_path / "old" / "x").write_bytes(b"x")

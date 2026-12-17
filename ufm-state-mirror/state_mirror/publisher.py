@@ -418,6 +418,9 @@ class _ExportState:
     # The export was published completely under its own keys at least once, so
     # restore no longer reads the keys of the ``entries`` classifier (1.3).
     legacy_migrated: bool = False
+    # Listed paths that no member covers any more, by the backend key that a
+    # member still uses (it moved and kept its key): key -> old path.
+    moved: dict[str, str] = field(default_factory=dict)
     # Old keys that wait for a restore (``Manifest.unrestored_keys``).
     unrestored: set[str] = field(default_factory=set)
     # The old keys the mark covers (``Manifest.legacy_keys``).
@@ -578,16 +581,34 @@ class Publisher:
             len(self._exports),
         )
 
-    @staticmethod
-    def _drop_uncovered(state: _ExportState) -> None:
+    def _drop_uncovered(self, state: _ExportState) -> None:
         """Take out of the file list what no member of the export covers.
 
         A member can be removed from an export together with a pod restart, and
         then no running sidecar saw it go. Its files leave the manifest with
         the first write of this pod, so subscribers stop seeing them. The
         bodies stay in the backend, as after a reload.
+
+        A path whose body a member of the export still uses stays for now: the
+        member moved and kept its key. Its old listing is what makes restore
+        find the saved body, so it leaves only when the body is published at
+        the new path (see ``published``).
         """
-        dropped = [path for path in state.files if not _covered(path, state.export.members)]
+        entries = [entry for entry in self._entries if entry.export == state.export.name]
+        dropped = []
+        for path, listed in state.files.items():
+            if _covered(path, state.export.members):
+                continue
+            key = listed.key or state.export.key_prefix + path
+            if any(
+                key.startswith(entry.redis_key_prefix)
+                if entry.is_directory
+                else key == entry.redis_key
+                for entry in entries
+            ):
+                state.moved[key] = path
+            else:
+                dropped.append(path)
         for path in dropped:
             del state.files[path]
         if dropped:
@@ -922,6 +943,11 @@ class Publisher:
             state.dirty = True
         if file.path in state.deleted:
             state.deleted.discard(file.path)
+            state.dirty = True
+        # The body of a member that moved is listed at its new path now.
+        old = state.moved.pop(file.key, None)
+        if old is not None and old != file.path and old in state.files:
+            del state.files[old]
             state.dirty = True
         # A file that is published again is no longer waiting to be deleted.
         self._garbage.pop(file.key, None)
