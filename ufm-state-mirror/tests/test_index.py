@@ -548,6 +548,36 @@ class TestUfmPriority:
         plugin.mirror.full_scan()
         assert plugin.files("pdr") == []
 
+    def test_waiting_manifest_change_of_a_rejected_export_is_not_written(self, any_store, tree):
+        """A manifest change was waiting when the switch to the accepted exports failed."""
+        plugin = _plugin(tree, any_store, PDR)
+        plugin.start()
+        _ufm(tree, any_store).start()
+        switch = plugin.mirror.reload
+        publisher = plugin.mirror._publisher
+        state = publisher._exports["pdr"]
+        listed = plugin.files("pdr")
+        assert listed
+        state.files = {}
+        state.dirty = True
+
+        def cannot_watch(_classifier):
+            raise ReloadRejected("cannot watch every path of the new classifier")
+
+        plugin.mirror.reload = cannot_watch
+        assert plugin.mirror.apply_claims() is None
+        assert publisher.commit().succeeded
+        plugin.mirror.drain_once(now=0.0, rate_limited=False)
+        plugin.mirror.full_scan()
+
+        assert plugin.files("pdr") == listed
+
+        # The switch writes the manifest of the export it drops.
+        plugin.mirror.reload = switch
+        assert plugin.mirror.apply_claims() is False
+        plugin.mirror.full_scan()
+        assert plugin.files("pdr") == []
+
     def _stopped_plugin(self, any_store, tree):
         """A plugin whose export UFM took, and whose switch to the rest failed."""
         plugin = _plugin(tree, any_store, PDR)

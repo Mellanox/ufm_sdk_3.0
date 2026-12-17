@@ -365,6 +365,8 @@ class Publisher:
         # Exports that a reload removed and whose manifest still lists files.
         # Their manifest is written once more, with no files, and then forgotten.
         self._retired: dict[str, _ExportState] = {}
+        # Exports whose manifest is not written until the next reconfigure.
+        self._suspended: set[str] = set()
         self._entries = list(classifier.entries)
         for state in self._exports.values():
             state.member_paths = _member_paths(classifier, state.export.name)
@@ -570,7 +572,18 @@ class Publisher:
             if state.deleted - state.member_paths:
                 state.deleted &= state.member_paths
                 state.dirty = True
+        # The classifier decides again which exports are published.
+        self._suspended = set()
         return removed
+
+    def suspend(self, names: set[str]) -> None:
+        """Write no manifest of the exports ``names`` until the next reconfigure.
+
+        For an export that must stop at once while the reconfigure that drops
+        it cannot run: a manifest change that was already waiting is not
+        written either. The stored manifest stays as it is.
+        """
+        self._suspended |= names & self._exports.keys()
 
     def _new_state(self, export: Export) -> _ExportState:
         return _ExportState(
@@ -661,7 +674,7 @@ class Publisher:
         for state in [*self._exports.values(), *self._retired.values()]:
             if self.fenced:
                 break
-            if not state.dirty:
+            if not state.dirty or (not state.retired and state.export.name in self._suspended):
                 continue
             try:
                 if self._commit_export(state):

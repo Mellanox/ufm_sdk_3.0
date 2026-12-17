@@ -712,9 +712,13 @@ class Mirror:
         """Stop publishing the exports ``names`` without a reload.
 
         Used when the reload that would drop them failed. Their handlers go, so
-        no event and no scan writes them again; their watches and manifests
-        stay as they are until a later claim check completes the reload.
+        no event and no scan writes them again, and the publisher writes no
+        manifest of them, not even a change that was already waiting. Their
+        watches and stored manifests stay as they are until a later claim check
+        completes the reload.
         """
+        if self._publisher is not None:
+            self._publisher.suspend(names)
         with self._lock:
             handlers = [h for h in self._handlers if h.entry.export not in names]
             stopped = len(self._handlers) - len(handlers)
