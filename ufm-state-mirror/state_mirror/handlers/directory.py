@@ -79,15 +79,27 @@ class DirectoryHandler(BaseHandler):
         already have been written before the entry fails closed.
         """
         count = 0
-        children = list(self._iter_redis_relpaths())
+        children = [rel for rel in self._iter_redis_relpaths() if self.is_listed(rel)]
         for relpath in children:
             self._validate_relpath(relpath)
+        self._require_listed_children(children)
         os.makedirs(self.entry.path, exist_ok=True)
         for relpath in children:
             if self._restore_child_secure(relpath):
                 count += 1
         log.info("restore: %s restored %d child file(s)", self.entry.path, count)
         return count > 0
+
+    def _require_listed_children(self, stored: list[str]) -> None:
+        """Fail closed when the manifest lists a child that has no stored body."""
+        if self.manifest is None:
+            return
+        below = "" if self.entry.export_path == "." else self.entry.export_path + os.sep
+        have = set(stored)
+        for path in self.manifest.files:
+            child = path[len(below) :]
+            if path.startswith(below) and child not in have:
+                self.require_unlisted(self._key_for_rel(child), child)
 
     @staticmethod
     def _validate_relpath(relpath: str) -> list[str]:
@@ -130,6 +142,7 @@ class DirectoryHandler(BaseHandler):
             return False
         body, meta = result
         self._verify_owner(meta, self._key_for_rel(relpath))
+        self.compare_with_manifest(self._key_for_rel(relpath), body, relpath)
         parent_fd, name = self._open_parent(relpath, create=True)
         tmp = name + ".statemirror.tmp"
         prev = None

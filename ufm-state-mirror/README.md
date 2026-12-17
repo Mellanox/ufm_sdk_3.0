@@ -48,6 +48,25 @@ The same image runs in two roles inside the UFM pod:
   to grant the pod's ServiceAccount ConfigMap RBAC in its namespace (HLD 8.7).
   Choose `redis` (BYO Redis/Valkey) when state exceeds the ConfigMap cap or is
   high-churn; a Redis install never loads the kubernetes client.
+- **Export manifest** (`schemaVersion: 2` classifier): each export has one
+  manifest object that lists every file with its hash, size and mode. It is
+  what the owner has committed, and restore follows it: a stored body that it
+  does not list is not restored, a listed file whose body is missing fails the
+  restore, and a single-file member that the owner deleted is not seeded from
+  its baseline again. A body that differs from its manifest entry is restored
+  and logged as a warning, because the owner writes a body before the manifest
+  that lists it.
+  The manifest is one backend object, so on the `configmap` backend it is under
+  the same ~1 MiB cap: an export holds **about 4,000 files** there (each file
+  costs 200 to 280 bytes of it, by the length of its path). Above that the manifest write is
+  refused, the log names the export and its file count, and nothing of that
+  export is published until it has fewer files. Split a large tree into several
+  exports, or use the `redis` backend, which has no such cap.
+  The publisher record fences an old owner pod: once a newer pod holds it, the
+  old one writes no manifest and deletes no body. The check and the delete are
+  two backend calls, so a pod that is replaced during a delete can still remove
+  one body that its replacement has just published again. That window is one
+  backend round trip. Closing it needs a conditional delete in each store.
 
 ## Resilience model
 
@@ -104,6 +123,11 @@ The same image runs in two roles inside the UFM pod:
   RBAC (`forbidden`) on ConfigMap, or an OOM that a Sentinel failover would
   **not** fix (HLD 8.6.2).
 
+State sharing (classifier `schemaVersion: 2`) adds:
+
+- `state_mirror_publisher_epoch`, `state_mirror_publisher_fenced`,
+  `state_mirror_export_revision{export="..."}` — the publisher of an owner.
+
 The Helm chart ships an optional `ServiceMonitor` + `PrometheusRule`
 (`stateMirror.metrics.*`) that alert on these.
 
@@ -131,6 +155,8 @@ still running, but newer snapshots are not durable.
 | `STATE_MIRROR_METRICS_PORT` | `9180` | HTTP port. |
 | `STATE_MIRROR_MAX_QUEUE` | `100000` | Max observed-delete queue; drop-oldest on overflow (dropped deletes fall back to backend-wins, D2/HLD 8.2). |
 | `STATE_MIRROR_ALLOW_POLL_ONLY` | `false` | Internal unsupported escape hatch: permit readiness without watchdog after a clean reconcile; emits warnings and metrics. |
+| `STATE_MIRROR_DELETE_GRACE_SECONDS` | `10` | Time between a file leaving its export manifest and the delete of its stored body. |
+| `POD_UID` | `$HOSTNAME` | Written to the publisher record, to tell which pod holds the epoch. |
 | `STATE_MIRROR_BACKEND` | `configmap` | Install-wide storage backend: `configmap` (default, etcd-backed) or `redis` (BYO). Invalid values fail closed at startup. |
 | `STATE_MIRROR_LOG_LEVEL` | `INFO` | Log level. |
 | `STATE_MIRROR_LOG_TO_FILE` | `false` | Also log to `/opt/ufm/files/log/state_mirror.log` when explicitly enabled. |

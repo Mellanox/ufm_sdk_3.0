@@ -28,7 +28,7 @@ import sqlite3
 import stat
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol
 
 from state_mirror import wire
 from state_mirror.classifier import Baseline, Entry
@@ -168,6 +168,11 @@ class BaseHandler:
         # with ``identity`` and never publishes.
         self.publication = publication
         self.identity = publication.identity if publication is not None else identity
+        # Restore only: the export manifest (``publisher.Manifest``), when the
+        # owner has written one. A body it does not list belongs to a deleted
+        # file whose body was not removed yet, and must not come back; a body
+        # it lists must be there.
+        self.manifest: Optional[Any] = None
 
     def restore(self) -> bool:
         """Materialize this entry's file(s) from the store.
@@ -175,12 +180,17 @@ class BaseHandler:
         Returns True if a stored object was restored, False if the store has no
         object yet (first install -> caller should bootstrap).
         """
+        if not self.is_listed():
+            log.info("restore: %s is not in its export manifest, skipping", self.entry.path)
+            return False
         result = self.store.get(self.entry.redis_key)
         if result is None:
+            self.require_unlisted(self.entry.redis_key)
             log.debug("restore: no stored object for %s", self.entry.path)
             return False
         body, meta = result
         self._verify_owner(meta, self.entry.redis_key)
+        self.compare_with_manifest(self.entry.redis_key, body)
         self._write_file(self.entry.path, body)
         log.info(
             "restore: wrote %s (%d bytes) from %s", self.entry.path, len(body), self.entry.redis_key
@@ -301,7 +311,7 @@ class BaseHandler:
             mode = stat.S_IMODE(status.st_mode)
         file = PublishedFile(
             export=self.entry.export,
-            path=self._export_path(child),
+            path=self.export_path_of(child),
             key=key,
             content_hash=wire.content_hash(body),
             size=len(body),
@@ -311,11 +321,70 @@ class BaseHandler:
         self.publication.published(file)
         return sent
 
-    def _export_path(self, child: Optional[str] = None) -> str:
+    def export_path_of(self, child: Optional[str] = None) -> str:
         """Path relative to the export root, as the manifest names the file."""
         if child is None:
             return self.entry.export_path
         return os.path.normpath(os.path.join(self.entry.export_path, child))
+
+    def is_listed(self, child: Optional[str] = None) -> bool:
+        """Whether restore may materialize this file (see ``manifest``)."""
+        return self.manifest is None or self.export_path_of(child) in self.manifest.files
+
+    def deleted_by_owner(self) -> bool:
+        """Whether the manifest records that the owner deleted this file.
+
+        Restore then leaves it absent instead of seeding it from its baseline.
+        Only a single-file member is ever recorded.
+        """
+        return self.manifest is not None and self.entry.export_path in self.manifest.deleted
+
+    def require_unlisted(self, key: str, child: Optional[str] = None) -> None:
+        """Fail closed when the manifest lists a file whose body ``key`` is gone.
+
+        The owner committed that file, so its absence is lost state, not a
+        first install: seeding a baseline over it, or skipping it, would start
+        the consumer on less than what was published. A file the manifest
+        records under another key (the classifier changed since) is not judged.
+        """
+        if self.manifest is None:
+            return
+        path = self.export_path_of(child)
+        if path in self.manifest.files and self.manifest.key_of(path) == key:
+            raise wire.WireError(
+                f"{key}: export manifest revision {self.manifest.revision} lists {path!r} "
+                "but its body is not in the backend"
+            )
+
+    def compare_with_manifest(self, key: str, body: bytes, child: Optional[str] = None) -> None:
+        """Report a body that is not the one its manifest entry describes.
+
+        Not a failure: the owner writes a body before the manifest that lists
+        it, so after a crash between the two the body is the newer state, and
+        refusing it would keep the pod from ever starting again. The same
+        difference is left by a publisher that wrote while it was being
+        replaced; the two cannot be told apart here, so it is logged.
+        """
+        if self.manifest is None:
+            return
+        path = self.export_path_of(child)
+        listed = self.manifest.files.get(path)
+        if listed is None or self.manifest.key_of(path) != key:
+            return
+        found = (wire.content_hash(body), len(body))
+        if found != (listed.hash, listed.size):
+            log.warning(
+                "restore: body %s (%s, %d bytes) is not what export manifest revision %d lists "
+                "for %r (%s, %d bytes); restoring the body, the owner publishes it again on "
+                "its first scan",
+                key,
+                found[0],
+                found[1],
+                self.manifest.revision,
+                path,
+                listed.hash,
+                listed.size,
+            )
 
     def _verify_owner(self, meta: wire.Meta, key: str) -> None:
         """Fail closed on an object of another deployment or owner."""
