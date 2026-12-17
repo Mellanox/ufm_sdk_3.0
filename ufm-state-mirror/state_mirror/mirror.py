@@ -905,15 +905,22 @@ class Mirror:
         observer = self._arm(resolver, event_handler)
         if observer is None and self._observer is not None:
             raise WatchUnavailable("cannot watch every path of the new classifier")
+        kept = {handler.entry: handler for handler in self._handlers}
         retired: list[str] = []
+        # Whether the old key of each added entry holds state. It is read before
+        # the publisher changes: a backend error here must leave the publisher
+        # and the handlers on the same classifier.
+        old_keys: dict[Entry, bool] = {}
         if self._publisher is not None:
             try:
+                for entry in classifier.entries:
+                    if entry not in kept and entry.legacy_key is not None:
+                        old_keys[entry] = self._publisher.old_key_holds_state(entry)
                 retired = self._publisher.reconfigure(classifier, progress=self.state.heartbeat)
             except Exception:
                 if observer is not None:
                     self._cleanup_observer(observer)
                 raise
-        kept = {handler.entry: handler for handler in self._handlers}
         handlers = [
             kept.get(entry)
             or make_handler(
@@ -924,7 +931,7 @@ class Mirror:
                 publication=self._publisher,
             )
             for entry in classifier.entries
-            if entry in kept or not self._waits_for_restore(entry)
+            if entry in kept or not self._waits_for_restore(entry, old_keys.get(entry, False))
         ]
         previous = self._observer
         with self._lock:
@@ -965,9 +972,11 @@ class Mirror:
         # Every entry of ``classifier`` has a handler again.
         self._stopped_exports = set()
 
-    def _waits_for_restore(self, entry: Entry) -> bool:
+    def _waits_for_restore(self, entry: Entry, old_key_holds_state: bool) -> bool:
         """Whether a reload must leave ``entry`` unpublished until the next pod start."""
-        if self._publisher is None or not self._publisher.holds_unrestored_state(entry):
+        if self._publisher is None or not self._publisher.holds_unrestored_state(
+            entry, old_key_holds_state
+        ):
             return False
         log.warning(
             "%s is not published until the next pod start: its old key %s (legacyKey) holds "

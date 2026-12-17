@@ -898,15 +898,28 @@ class Publisher:
         below = path + os.sep
         return any(listed.startswith(below) for listed in state.files)
 
-    def holds_unrestored_state(self, entry: Any) -> bool:
+    def old_key_holds_state(self, entry: Any) -> bool:
+        """Read whether the old key (``legacyKey``) of ``entry`` holds state.
+
+        This is the only backend read of the decision in
+        :meth:`holds_unrestored_state`. A reload makes it before it changes
+        anything, so a backend error leaves the previous classifier in place.
+        """
+        if entry.is_directory:
+            return any(True for _ in old_children(self._store, entry.legacy_key))
+        return self._store.get_meta(entry.legacy_key) is not None
+
+    def holds_unrestored_state(self, entry: Any, old_key_holds_state: bool) -> bool:
         """Whether ``entry`` must not be published by this pod.
 
         True for a member with an old key (``legacyKey``) that a reload added
-        while running, as long as that old key holds state. Restore did not
-        read it into this pod, so what is on disk at the member's path is not
-        that state (it may be a default from the image). Publishing it would
-        put it under the new key, where the next restore prefers it to the old
-        key. The member is published after the next pod start.
+        while running, as long as that old key holds state
+        (``old_key_holds_state``, read with :meth:`old_key_holds_state`).
+        Restore did not read it into this pod, so what is on disk at the
+        member's path is not that state (it may be a default from the image).
+        Publishing it would put it under the new key, where the next restore
+        prefers it to the old key. The member is published after the next pod
+        start. This reads nothing from the backend.
         """
         if entry.legacy_key is None or entry.export not in self._exports:
             return False
@@ -917,9 +930,7 @@ class Publisher:
         member = next((m for m in state.export.members if m.legacy_key == entry.legacy_key), None)
         if member is None or (state.export.root, member) in restored:
             return False
-        if entry.is_directory:
-            return any(True for _ in old_children(self._store, entry.legacy_key))
-        return self._store.get_meta(entry.legacy_key) is not None
+        return old_key_holds_state
 
     def _not_restored(self, name: str, state: _ExportState) -> bool:
         """Whether ``state`` names an old key that restore did not read at pod start."""

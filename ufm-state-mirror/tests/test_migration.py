@@ -403,6 +403,49 @@ class TestInterruptedMigration:
         assert store.get(NEW + "conf:b.conf")[0] == STATE["conf/b.conf"]
         assert pod.pending() == 0
 
+    def test_reload_that_cannot_read_an_old_key_changes_nothing(self, installed, monkeypatch):
+        """The publisher and the handlers stay on the previous classifier."""
+        store, root, _before = installed
+        full = new_doc(root)
+        conf = full["exports"][0]
+        started_with = dict(
+            full, exports=[dict(conf, members=[conf["members"][0]]), full["exports"][1]]
+        )
+        with_old_key = dict(full, exports=[conf])
+        pod = Pod(store, root, started_with).run()
+        mirror = pod.mirror
+        before = mirror._classifier
+        read_meta = store.get_meta
+
+        def refuse(key, *args, **kwargs):
+            if key == "ufm:cfg:b.conf":
+                raise ConnectionError("backend down")
+            return read_meta(key, *args, **kwargs)
+
+        class Watcher:
+            stopped = False
+
+            def stop(self):
+                self.stopped = True
+
+            def join(self, timeout=None):
+                pass
+
+        watcher = Watcher()
+        monkeypatch.setattr(store, "get_meta", refuse)
+        monkeypatch.setattr(mirror, "_arm", lambda *_args: watcher)
+
+        with pytest.raises(ConnectionError):
+            mirror.reload(Classifier.from_dict(with_old_key))
+
+        assert watcher.stopped
+        assert mirror._classifier is before
+        assert sorted(mirror._publisher._exports) == ["conf", "tree"]
+        # The export that the refused classifier removes is still published.
+        (root / "tree" / "added").write_bytes(b"new")
+        assert pod.scan().succeeded
+        assert "added" in pod.manifest("tree").files
+
     def test_member_added_by_a_reload_is_published_when_its_old_key_is_empty(self, installed):
         store, root, _before = installed
         full = new_doc(root)
