@@ -25,7 +25,7 @@ from state_mirror.classifier import Classifier, ClassifierError
 from state_mirror.health import HealthState, handle_request, render_metrics
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import Publisher, read_manifest
-from state_mirror.reload import ClassifierFile, ReloadRejected
+from state_mirror.reload import ClassifierFile, ReloadRejected, WatchUnavailable
 from state_mirror.watcher import ObserverSetup
 
 UFM_VERSION = "7.0.1"
@@ -655,10 +655,36 @@ class TestObserver:
         sidecar.mirror._observer = watching
         sidecar.mirror._cleanup_observer = lambda _observer: None
 
-        with pytest.raises(ReloadRejected, match="cannot watch"):
+        with pytest.raises(WatchUnavailable, match="cannot watch"):
             sidecar.mirror.reload(
                 Classifier.from_dict(_doc(tree, [_export(tree, "conf", [BLOB_A, BLOB_B])]))
             )
 
         assert sidecar.mirror._observer is watching
         assert len(sidecar.mirror._handlers) == 1
+
+    def test_watch_failure_is_retried_with_the_same_file(self, any_store, tree, caplog):
+        """A watch that cannot be set up now is not a reason to refuse the file for good."""
+        sidecar = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        sidecar.mirror._observer = object()
+        sidecar.mirror._cleanup_observer = lambda _observer: None
+        attempts = []
+        sidecar.mirror._arm = lambda _resolver, _handler: attempts.append(1)
+
+        assert not sidecar.reload(_doc(tree, [_export(tree, "conf", [BLOB_A, BLOB_B])]))
+        assert not sidecar.mirror.check_classifier()
+        assert not sidecar.mirror.check_classifier()
+
+        # Tried on every check, counted and shown once, and the backend is not blamed.
+        assert len(attempts) == 3
+        assert sidecar.metric("state_mirror_classifier_reload_failed") == 1
+        assert sidecar.metric("state_mirror_classifier_reload_failures_total") == 1
+        assert sidecar.state.backend_reachable
+        assert sidecar.files("conf") == ["a.conf"]
+
+        # The watch problem clears: the same file is applied, with no edit and no restart.
+        sidecar.mirror._arm = lambda _resolver, _handler: object()
+        assert sidecar.mirror.check_classifier()
+
+        assert sidecar.files("conf") == ["a.conf", "b.conf"]
+        assert sidecar.metric("state_mirror_classifier_reload_failed") == 0

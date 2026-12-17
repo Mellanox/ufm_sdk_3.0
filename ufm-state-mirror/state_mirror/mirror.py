@@ -43,6 +43,7 @@ from state_mirror.reload import (
     ClassifierChange,
     ClassifierFile,
     ReloadRejected,
+    WatchUnavailable,
 )
 from state_mirror.watcher import MirrorEventHandler, PathResolver, build_observer
 
@@ -641,9 +642,10 @@ class Mirror:
     def reload(self, classifier: Classifier) -> None:
         """Switch a running mirror to ``classifier``.
 
-        Raises :class:`ReloadRejected` when the change needs a restart, and any
-        backend error from preparing a new export. In both cases nothing was
-        switched. After it returns, new entries are watched and published and
+        Raises :class:`ReloadRejected` when the change needs a restart,
+        :class:`WatchUnavailable` when its paths cannot be watched right now,
+        and any backend error from preparing a new export. In every case
+        nothing was switched. After it returns, new entries are watched and published and
         removed entries are not. Nothing is deleted from the backend.
         """
         current = self._classifier
@@ -664,7 +666,7 @@ class Mirror:
         # The new observer runs before the old one stops, so no event is lost.
         observer = self._arm(resolver, event_handler)
         if observer is None and self._observer is not None:
-            raise ReloadRejected("cannot watch every path of the new classifier")
+            raise WatchUnavailable("cannot watch every path of the new classifier")
         retired: list[str] = []
         if self._publisher is not None:
             try:

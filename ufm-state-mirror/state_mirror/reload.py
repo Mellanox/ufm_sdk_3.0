@@ -45,6 +45,14 @@ class ReloadRejected(Exception):
     """
 
 
+class WatchUnavailable(OSError):
+    """The watches of the new classifier could not be set up right now.
+
+    Not a property of the classifier file: the same file can be applied once
+    the watch problem is gone, so the change is tried again on the next check.
+    """
+
+
 @dataclass(frozen=True)
 class ClassifierChange:
     """A classifier file whose content differs from the one in use."""
