@@ -25,7 +25,7 @@ from state_mirror.classifier import Classifier, ClassifierError
 from state_mirror.health import HealthState, handle_request, render_metrics
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import Publisher, read_manifest
-from state_mirror.reload import ClassifierFile, ReloadRejected, WatchUnavailable
+from state_mirror.reload import ClassifierFile, WatchUnavailable
 from state_mirror.watcher import ObserverSetup
 
 UFM_VERSION = "7.0.1"
