@@ -919,7 +919,7 @@ class Mirror:
                 "the schema version, the deployment and the owner cannot change while "
                 "running; restart the pod to apply this classifier"
             )
-        if classifier.exports and self._publisher is None:
+        if classifier.exports and (self._publisher is None or self._publisher.retire_only):
             raise ReloadRejected(
                 "this sidecar started without exports; restart the pod to publish exports"
             )
@@ -1195,7 +1195,9 @@ def main() -> int:
         claims = Claims.for_classifier(
             classifier, store, ufm_version=ufm_version, written_by=written_by, claimant=claimant
         )
-        if classifier.exports:
+        # Without exports the publisher still starts once: an earlier pod of this
+        # owner may have left manifests that list files, and they are emptied.
+        if classifier.exports or classifier.identity is not None:
             publisher = Publisher(
                 classifier,
                 store,

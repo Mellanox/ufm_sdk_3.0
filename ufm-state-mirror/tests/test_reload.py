@@ -16,12 +16,14 @@ Every test that takes ``any_store`` runs against the Redis store (with the fake
 Redis) and against the ConfigMap store (with the fake API).
 """
 
+import json
+
 import pytest
 import yaml
 
 from state_mirror import keys, restore, wire
 from state_mirror import mirror as mirror_mod
-from state_mirror.classifier import Classifier, ClassifierError
+from state_mirror.classifier import VIEW_ROOTS_ENV, Classifier, ClassifierError
 from state_mirror.health import HealthState, handle_request, render_metrics
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import Publisher, read_manifest
@@ -79,7 +81,7 @@ class Sidecar:
         self.clock = Clock()
         self.file, classifier = ClassifierFile.load(str(self.path))
         self.publisher = None
-        if classifier.exports:
+        if classifier.exports or classifier.identity is not None:
             self.publisher = Publisher(
                 classifier,
                 store,
@@ -249,6 +251,152 @@ class TestAdd:
 
         assert sidecar.mirror._handlers[0] is before
         assert len(sidecar.mirror._handlers) == 2
+
+
+IMPORT = {
+    "name": "pdr",
+    "from": "plugin:pdr/pdr",
+    "destination": "/opt/ufm/shared/pdr",
+    "required": False,
+}
+RECORD_KEY = keys.publisher_key("fabric-a", "ufm")
+
+
+def _epoch(store, export):
+    return read_manifest(store, UFM, export).epoch
+
+
+class TestRemovedTogetherWithAPodRestart:
+    """The classifier changed while no sidecar was running to see it."""
+
+    @pytest.fixture(autouse=True)
+    def _view_roots(self, monkeypatch):
+        monkeypatch.setenv(VIEW_ROOTS_ENV, "/opt/ufm/shared")
+
+    def test_removed_member_leaves_the_manifest_and_keeps_its_body(self, any_store, tree):
+        Sidecar(
+            tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A, BLOB_B, TREE])])
+        ).start()
+        revision = read_manifest(any_store, UFM, "conf").revision
+
+        new = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+
+        manifest = read_manifest(any_store, UFM, "conf")
+        assert sorted(manifest.files) == ["a.conf"]
+        assert manifest.revision == revision + 1
+        new.clock.now += 3600
+        new.mirror.full_scan()
+        assert any_store.get(PREFIX + "conf:b.conf")[0] == b"two"
+        assert any_store.get(PREFIX + "conf:tree/x")[0] == b"xx"
+
+    def test_unchanged_members_cause_no_manifest_write(self, any_store, tree):
+        doc = _doc(tree, [_export(tree, "conf", [BLOB_A, TREE])])
+        Sidecar(tree, any_store, doc).start()
+        revision = read_manifest(any_store, UFM, "conf").revision
+
+        Sidecar(tree, any_store, doc).start()
+
+        assert read_manifest(any_store, UFM, "conf").revision == revision
+
+    def test_removed_export_is_written_with_an_epoch_above_its_own(self, any_store, tree):
+        """The publisher record is lost, and the removed export has the highest epoch."""
+        both = _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [CERT])])
+        for _pod in range(3):
+            Sidecar(tree, any_store, both).start()
+        assert _epoch(any_store, "certs") == 3
+        # ``conf`` is left behind at a lower epoch, as after a restore of old data.
+        key = keys.manifest_key("fabric-a", "ufm", "conf")
+        body, meta = any_store.get(key)
+        old = json.loads(body)
+        old["epoch"] = 1
+        again = json.dumps(old, sort_keys=True, separators=(",", ":")).encode()
+        any_store.put(
+            key, again, wire.build_meta(again, meta.handler, UFM_VERSION, "t", identity=UFM)
+        )
+        any_store.delete(RECORD_KEY)
+
+        Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+
+        assert read_manifest(any_store, UFM, "certs").files == {}
+        assert _epoch(any_store, "certs") > 3
+
+    def test_last_export_removed_is_emptied_by_a_sidecar_that_only_imports(self, any_store, tree):
+        Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A, TREE])])).start()
+
+        new = Sidecar(tree, any_store, _doc(tree, [], imports=[IMPORT])).start()
+
+        assert read_manifest(any_store, UFM, "conf").files == {}
+        assert any_store.get(PREFIX + "conf:a.conf")[0] == b"one"
+        assert new.ready() == 200
+        # It does not keep the publisher record alive after that.
+        beat = any_store.get(RECORD_KEY)[0]
+        new.mirror.full_scan()
+        assert any_store.get(RECORD_KEY)[0] == beat
+
+    def test_sidecar_that_only_imports_takes_no_epoch_when_nothing_is_left(self, any_store, tree):
+        first = Sidecar(tree, any_store, _doc(tree, [], imports=[IMPORT])).start()
+        second = Sidecar(tree, any_store, _doc(tree, [], imports=[IMPORT])).start()
+
+        assert any_store.get(RECORD_KEY) is None
+        first.mirror.full_scan()
+        second.mirror.full_scan()
+        assert (first.ready(), second.ready()) == (200, 200)
+        assert not first.publisher.fenced
+        assert not second.publisher.fenced
+
+    def test_two_sidecars_that_only_import_do_not_fence_each_other(self, any_store, tree):
+        """Both start while the manifest of the removed export still lists files."""
+        Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        doc = _doc(tree, [], imports=[IMPORT])
+        first = Sidecar(tree, any_store, doc)
+        second = Sidecar(tree, any_store, doc)
+        assert first.mirror._start_publisher()
+        assert second.mirror._start_publisher()
+
+        first.mirror.full_scan()
+        second.mirror.full_scan()
+        first.mirror.full_scan()
+
+        assert read_manifest(any_store, UFM, "conf").files == {}
+        assert not first.publisher.fenced
+        assert not second.publisher.fenced
+
+    def test_sidecar_that_only_imports_still_needs_a_restart_to_publish(self, any_store, tree):
+        sidecar = Sidecar(tree, any_store, _doc(tree, [], imports=[IMPORT])).start()
+
+        assert not sidecar.reload(_doc(tree, [_export(tree, "conf", [BLOB_A])], imports=[IMPORT]))
+
+        assert read_manifest(any_store, UFM, "conf") is None
+
+
+class TestExportAddedWhileThePodIsReplaced:
+    """A replacement pod holds the publisher record and does not have the new export."""
+
+    def test_export_is_not_added_by_the_old_pod(self, any_store, tree):
+        doc = _doc(tree, [_export(tree, "conf", [BLOB_A])])
+        old = Sidecar(tree, any_store, doc).start()
+        Sidecar(tree, any_store, doc).start()
+
+        old.reload(_doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [CERT])]))
+        old.mirror.full_scan()
+
+        assert old.publisher.fenced
+        assert read_manifest(any_store, UFM, "certs") is None
+        assert any_store.get(PREFIX + "certs:web.crt") is None
+
+    def test_export_added_just_before_the_replacement_is_not_committed(self, any_store, tree):
+        doc = _doc(tree, [_export(tree, "conf", [BLOB_A])])
+        old = Sidecar(tree, any_store, doc).start()
+        with_certs = Classifier.from_dict(
+            _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [CERT])])
+        )
+        old.mirror.reload(with_certs)
+        Sidecar(tree, any_store, doc).start()
+
+        old.mirror.full_scan()
+
+        assert old.publisher.fenced
+        assert read_manifest(any_store, UFM, "certs").files == {}
 
 
 class TestRemove:

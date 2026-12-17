@@ -372,6 +372,9 @@ class _ExportState:
     # with its files and ``withheld`` when its ownership claim is rejected.
     retired: bool = False
     withheld: bool = False
+    # Added by a reload and not committed yet: the publisher record is read
+    # once more before the first manifest write (see ``Publisher.commit``).
+    unconfirmed: bool = False
     # The export was published completely under its own keys at least once, so
     # restore no longer reads the keys of the ``entries`` classifier (1.3).
     legacy_migrated: bool = False
@@ -469,6 +472,10 @@ class Publisher:
         self._entries = list(classifier.entries)
         for state in self._exports.values():
             state.member_paths = _member_paths(classifier, state.export.name)
+        # A classifier without exports (imports only). The publisher then only
+        # takes the files out of the manifests an earlier pod of this owner
+        # left, and holds the publisher record no longer than that takes.
+        self.retire_only = not classifier.exports
         self.epoch: Optional[int] = None
         self.fenced = False
         self._record: Optional[PublisherRecord] = None
@@ -491,11 +498,22 @@ class Publisher:
         backend failure; the caller retries.
         """
         loaded = {name: self._load(state) for name, state in self._exports.items()}
-        highest = max((m.epoch for m in loaded.values() if m is not None), default=0)
+        retired, retired_epoch = self._find_retired()
+        if self.retire_only and not retired:
+            # Nothing was published by this owner and nothing will be: no
+            # epoch is taken, so its pods do not fence each other.
+            self.epoch = 0
+            log.info("publisher %s has no exports and nothing to retire", self.identity.owner)
+            return
+        # The manifest of a removed export counts too: it is written once more,
+        # and its epoch must not go down.
+        highest = max(
+            [m.epoch for m in loaded.values() if m is not None] + [retired_epoch], default=0
+        )
         epoch = self._take_epoch(highest)
-        retired = self._find_retired()
         for name, state in self._exports.items():
             self._stamp_manifest(state, loaded[name], epoch)
+            self._drop_uncovered(state)
         self._retired = retired
         self.epoch = epoch
         log.info(
@@ -505,16 +523,39 @@ class Publisher:
             len(self._exports),
         )
 
-    def _find_retired(self) -> dict[str, _ExportState]:
+    @staticmethod
+    def _drop_uncovered(state: _ExportState) -> None:
+        """Take out of the file list what no member of the export covers.
+
+        A member can be removed from an export together with a pod restart, and
+        then no running sidecar saw it go. Its files leave the manifest with
+        the first write of this pod, so subscribers stop seeing them. The
+        bodies stay in the backend, as after a reload.
+        """
+        dropped = [path for path in state.files if not _covered(path, state.export.members)]
+        for path in dropped:
+            del state.files[path]
+        if dropped:
+            state.dirty = True
+            log.warning(
+                "export %s no longer has the member(s) of %d listed file(s); taking them "
+                "out of its manifest (their stored bodies are kept)",
+                state.export.name,
+                len(dropped),
+            )
+
+    def _find_retired(self) -> tuple[dict[str, _ExportState], int]:
         """Manifests of this owner that list files of an export it no longer has.
 
         An export can be removed from the classifier together with a pod
         restart, and then no running sidecar saw it go. Its manifest is written
         once more with no files, so subscribers stop seeing them. The bodies
-        stay in the backend, as after a reload.
+        stay in the backend, as after a reload. Also returns the highest epoch
+        found in those manifests.
         """
         prefix = keys.manifest_prefix(self.identity.deployment_id, self.identity.owner)
         retired: dict[str, _ExportState] = {}
+        highest = 0
         for key in self._store.list_keys(prefix):
             name = key[len(prefix) :]
             if name.endswith(wire.META_SUFFIX) or name in self._exports:
@@ -523,6 +564,7 @@ class Publisher:
             manifest = self._load(state)
             if manifest is None or not manifest.files:
                 continue
+            highest = max(highest, manifest.epoch)
             state.export = Export(name, "", "", manifest.key_prefix, ())
             state.revision = manifest.revision
             state.take_mark(manifest)
@@ -551,7 +593,7 @@ class Publisher:
                 name,
                 len(manifest.files),
             )
-        return retired
+        return retired, highest
 
     def _load(self, state: _ExportState) -> Optional[Manifest]:
         state.stored = _read(self._store, state.manifest_key)
@@ -650,6 +692,17 @@ class Publisher:
                 f"({self.identity} to {classifier.identity})"
             )
         wanted = {export.name: export for export in classifier.exports}
+        if self.retire_only and wanted:
+            raise PublisherError(
+                "this publisher was started without exports; restart the pod to publish exports"
+            )
+        adds = self.started and any(name not in self._exports for name in wanted)
+        # A replacement pod may hold the publisher record and not know the
+        # export that is added here; no manifest of it would stop this pod.
+        if adds and self._check_fence():
+            raise PublisherError(
+                "a newer publisher holds the record of this owner; no export is added"
+            )
         added: dict[str, _ExportState] = {}
         for name, export in wanted.items():
             if name in self._exports:
@@ -687,6 +740,7 @@ class Publisher:
         for name, state in added.items():
             self._retired.pop(name, None)
             state.retired = False
+            state.unconfirmed = self.started
             if state.withheld:
                 state.withheld = False
                 state.dirty = True
@@ -949,6 +1003,13 @@ class Publisher:
             if not state.dirty or (not state.retired and state.export.name in self._suspended):
                 continue
             try:
+                if state.unconfirmed:
+                    # First write of an export that a reload added: a newer
+                    # publisher that does not have it left nothing in its
+                    # manifest to refuse this write.
+                    if self._check_fence():
+                        break
+                    state.unconfirmed = False
                 if self._commit_export(state):
                     writes += 1
             except Exception as exc:
@@ -966,6 +1027,9 @@ class Publisher:
                 failures.append(exc)
         for name in [name for name, state in self._retired.items() if not state.dirty]:
             del self._retired[name]
+        if self.retire_only and not self._retired:
+            # Every manifest is empty: stand down, the record is not kept alive.
+            self._record = None
         return MirrorResult(writes=writes, failures=tuple(failures))
 
     def _commit_export(self, state: _ExportState) -> bool:
@@ -1017,6 +1081,8 @@ class Publisher:
 
     def _check_fence(self) -> bool:
         """Read the publisher record; fence this publisher if a newer one holds it."""
+        if self.retire_only and self._record is None:
+            return False
         stored = _read(self._store, self._record_key)
         if stored is None:
             return False
@@ -1024,6 +1090,19 @@ class Publisher:
         if record.epoch <= self.epoch:
             self._record_stored = stored
             return False
+        if self.retire_only:
+            # Another pod of this owner retires the manifests. This pod has
+            # nothing else to publish, so it stands down and is not fenced: it
+            # stays ready and keeps its import claims.
+            log.info(
+                "publisher %s: pod %s took epoch %d; leaving the removed exports to it",
+                self.identity.owner,
+                record.pod_uid,
+                record.epoch,
+            )
+            self._retired = {}
+            self._record = None
+            return True
         self.fenced = True
         log.error(
             "publisher %s is fenced: epoch %d was taken by pod %s (%s); this publisher has "
@@ -1044,7 +1123,7 @@ class Publisher:
         Shows the owner as running, and is the periodic check for a newer
         publisher when no file changes.
         """
-        if self.fenced or not self.started:
+        if self.fenced or not self.started or self._record is None:
             return MirrorResult()
         self._record.heartbeat_at = wire.utcnow_iso()
         try:

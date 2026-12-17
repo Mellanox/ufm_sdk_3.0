@@ -85,6 +85,11 @@ The same image runs in two roles inside the UFM pod:
   manifest, with `withheld: true`. A reader of the export treats a withheld
   manifest as one without files. Restore still follows the list, so the owner
   gets its state back in a new pod, and its stored bodies are kept.
+  An export or a member that is removed from the classifier leaves the
+  manifest, and its stored bodies are kept. That holds for a reload and for a
+  removal that comes with a pod restart, the last export of an owner included:
+  a sidecar whose classifier has only imports empties the manifests an earlier
+  pod of its owner left, and then holds no publisher record.
 
 ## Resilience model
 
