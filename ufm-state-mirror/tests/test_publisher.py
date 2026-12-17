@@ -173,6 +173,29 @@ class TestManifest:
         assert body == json.dumps(json.loads(body), sort_keys=True, separators=(",", ":")).encode()
         assert Manifest.from_body(body, MANIFEST_KEY).to_body() == body
 
+    def test_withheld_is_written_only_when_set_and_hides_the_files_from_readers(
+        self, any_store, tree
+    ):
+        Sidecar(tree, any_store).start()
+        body, _meta = any_store.get(MANIFEST_KEY)
+        manifest = Manifest.from_body(body, MANIFEST_KEY)
+        assert b"withheld" not in body
+        assert manifest.published_files == manifest.files != {}
+
+        manifest.withheld = True
+        again = Manifest.from_body(manifest.to_body(), MANIFEST_KEY)
+
+        assert again.withheld is True
+        assert again.files == manifest.files
+        assert again.published_files == {}
+
+    def test_withheld_that_is_not_a_boolean_is_refused(self, any_store, tree):
+        Sidecar(tree, any_store).start()
+        body, _meta = any_store.get(MANIFEST_KEY)
+        broken = json.dumps({**json.loads(body), "withheld": "yes"}).encode()
+        with pytest.raises(PublisherError, match="'withheld' must be true or false"):
+            Manifest.from_body(broken, MANIFEST_KEY)
+
     def test_bodies_are_written_before_the_manifest_that_lists_them(self, any_store, tree):
         sidecar = Sidecar(tree, any_store)
         assert sidecar.mirror._start_publisher()

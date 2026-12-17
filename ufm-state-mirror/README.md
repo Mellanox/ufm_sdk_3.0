@@ -67,6 +67,10 @@ The same image runs in two roles inside the UFM pod:
   two backend calls, so a pod that is replaced during a delete can still remove
   one body that its replacement has just published again. That window is one
   backend round trip. Closing it needs a conditional delete in each store.
+  An export whose ownership claim is rejected keeps its file list in the
+  manifest, with `withheld: true`. A reader of the export treats a withheld
+  manifest as one without files. Restore still follows the list, so the owner
+  gets its state back in a new pod, and its stored bodies are kept.
 
 ## Resilience model
 
@@ -127,6 +131,11 @@ State sharing (classifier `schemaVersion: 2`) and classifier reload add:
 
 - `state_mirror_publisher_epoch`, `state_mirror_publisher_fenced`,
   `state_mirror_export_revision{export="..."}` — the publisher of an owner.
+- `state_mirror_claim_conflict{export="..."}` — 1 while another owner holds a
+  shared path of this export, so the export is not published.
+- `state_mirror_claim_rejections_total` — ownership claims that were rejected.
+- `state_mirror_import_unowned{import="..."}` — 1 while no owner has claimed
+  the export of this import.
 - `state_mirror_classifier_reloads_total`,
   `state_mirror_classifier_reload_failures_total` — classifier changes applied
   and refused while running.
@@ -165,8 +174,39 @@ as a directory: a ConfigMap mounted with `subPath` is never updated.
   `state_mirror_classifier_reload_failed` to 1 and stays ready. The pod will not
   start with that file after its next restart, so the
   `StateMirrorClassifierReloadFailed` alert is critical.
-- A change of `schemaVersion`, `deploymentId` or `owner` is refused in the same
-  way.
+- A change of `schemaVersion`, `deploymentId` or `owner`, and a change whose
+  ownership claim is rejected, is refused in the same way.
+
+## File ownership (classifier `schemaVersion: 2`)
+
+Before a sidecar publishes an export it writes a claim for it into the index of
+the deployment, `ufm:<deploymentId>:state-mirror:index`. A claim is made on the
+shared path of each file (its path in the UFM files tree, from `sharedRoot`).
+Two claims conflict when their shared paths are equal or one is inside the
+other's directory.
+
+- Between two plugins the first claim wins. UFM's claim has priority over a
+  plugin's.
+- A rejected export is not published. At startup the sidecar is then not ready
+  and retries; the other exports are published. What the export had stored is
+  kept, files outside the conflict included: its manifest is marked `withheld`
+  and is published again when the claim is accepted.
+- The claim belongs to `STATE_MIRROR_CLAIMANT`, so a pod restart, an upgrade,
+  or disable and enable keeps it. A second install with the same owner name is
+  rejected.
+- A sidecar that runs without `STATE_MIRROR_CLAIMANT` claims as
+  `unset/<owner>`. When the variable is set later, the new pod takes those
+  records over and logs it, so setting the variable needs no manual step. The
+  other changes of the value do not carry the claim over: removing the variable
+  again, or changing it from one name to another, leaves the old claim in the
+  index and the new pod is rejected and not ready. Release the old claim to
+  let it in.
+- A claim is released only on purpose, and releasing it does not delete data:
+
+```bash
+python -m state_mirror.index --deployment-id <id> show
+python -m state_mirror.index --deployment-id <id> release --owner plugin:<name>
+```
 
 ## Configuration (environment)
 
@@ -178,8 +218,10 @@ as a directory: a ConfigMap mounted with `subPath` is never updated.
 | `STATE_MIRROR_MAX_QUEUE` | `100000` | Max observed-delete queue; drop-oldest on overflow (dropped deletes fall back to backend-wins, D2/HLD 8.2). |
 | `STATE_MIRROR_ALLOW_POLL_ONLY` | `false` | Internal unsupported escape hatch: permit readiness without watchdog after a clean reconcile; emits warnings and metrics. |
 | `STATE_MIRROR_RELOAD_CHECK_SECONDS` | `5` | How often the classifier file is read to find a change. |
+| `STATE_MIRROR_CLAIMANT` | `unset/<owner>` | Who holds this sidecar's ownership claims: `<namespace>/<Helm release>/<workload>`. Must be the same after a pod restart and different for a second install. |
 | `STATE_MIRROR_DELETE_GRACE_SECONDS` | `10` | Time between a file leaving its export manifest and the delete of its stored body. |
 | `POD_UID` | `$HOSTNAME` | Written to the publisher record, to tell which pod holds the epoch. |
+| `STATE_MIRROR_DEPLOYMENT_ID` | _(none)_ | Default of `--deployment-id` for `python -m state_mirror.index`. |
 | `STATE_MIRROR_BACKEND` | `configmap` | Install-wide storage backend: `configmap` (default, etcd-backed) or `redis` (BYO). Invalid values fail closed at startup. |
 | `STATE_MIRROR_LOG_LEVEL` | `INFO` | Log level. |
 | `STATE_MIRROR_LOG_TO_FILE` | `false` | Also log to `/opt/ufm/files/log/state_mirror.log` when explicitly enabled. |
