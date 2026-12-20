@@ -38,6 +38,7 @@ import sqlite3
 import tempfile
 import time
 
+from state_mirror import wire
 from state_mirror.handlers.base import BaseHandler, MirrorResult, path_exists
 
 log = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ class SqliteHandler(BaseHandler):
     # -- the periodic full scan calls mirror() on every entry, and a counter-only
     # idle DB must not be re-snapshotted every cycle.
     _last_shipped_sig: tuple | None = None
+    _last_shipped_hash: str | None = None
 
     # ---- change detection --------------------------------------------------
     @staticmethod
@@ -159,6 +161,7 @@ class SqliteHandler(BaseHandler):
     def mirror(self) -> MirrorResult:
         # Each mirror() reports the snapshot cost only if it actually snapshots.
         self.last_snapshot_seconds = None
+        self.check_inside_export_root()
         if not path_exists(self.entry.path):
             log.debug("mirror: sqlite db %s does not exist yet, skipping", self.entry.path)
             return MirrorResult()
@@ -174,9 +177,21 @@ class SqliteHandler(BaseHandler):
         # the DB is unchanged since the last successful ship (HLD 5.3.4).
         sig = self.signature()
         if sig == self._last_shipped_sig:
-            return MirrorResult()
+            if not self.verify_stored:
+                return MirrorResult()
+            # The database did not change, but the stored snapshot may have: a
+            # pod that was being replaced can write its older one over it
+            # before it is fenced. Nothing else would ever repair that.
+            meta = self.store.get_meta(self.entry.redis_key)
+            if meta is not None and meta.content_hash == self._last_shipped_hash:
+                return MirrorResult(reads=1)
+            log.warning(
+                "stored snapshot of %s is not the one this pod shipped; shipping it again",
+                self.entry.path,
+            )
         body = self.snapshot_bytes()
-        sent = self._push_if_changed(self.entry.redis_key, body)
+        sent = self._ship(self.entry.redis_key, body, self.entry.path)
+        self._last_shipped_hash = wire.content_hash(body)
         # The snapshot at this signature is now persisted (or byte-identical to
         # what the backend already holds), so don't snapshot again until it moves.
         self._last_shipped_sig = sig
@@ -201,11 +216,18 @@ class SqliteHandler(BaseHandler):
         Fails closed (raises) on an integrity-check failure so the init
         container never lets UFM start on a corrupt DB.
         """
+        self.check_inside_export_root()
+        if not self.is_listed():
+            log.info("restore: %s is not in its export manifest, skipping", self.entry.path)
+            return False
         result = self.store.get(self.entry.redis_key)
         if result is None:
+            self.require_unlisted(self.entry.redis_key)
             log.debug("restore: no stored object for %s", self.entry.path)
             return False
-        body, _meta = result
+        body, meta = result
+        self._verify_owner(meta, self.entry.redis_key)
+        self.compare_with_manifest(self.entry.redis_key, body)
         self._verify_snapshot(body)
         self._write_file(self.entry.path, body)
         log.info(

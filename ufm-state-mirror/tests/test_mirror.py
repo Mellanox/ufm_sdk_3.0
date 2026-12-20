@@ -15,6 +15,8 @@
 import fnmatch
 import sqlite3
 
+from conftest import redis_match
+
 from state_mirror import mirror as mirror_mod
 from state_mirror import wire
 from state_mirror.classifier import Classifier
@@ -102,7 +104,7 @@ class FlakyRedis:
 
     def scan_iter(self, match=None, count=None):
         pattern = match if match is not None else "*"
-        return iter([k for k in list(self.store) if fnmatch.fnmatch(k, pattern)])
+        return iter([k for k in list(self.store) if redis_match(k, pattern)])
 
     def ping(self):
         self.ping_calls += 1

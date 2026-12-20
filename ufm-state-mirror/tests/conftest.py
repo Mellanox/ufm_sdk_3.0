@@ -13,8 +13,11 @@
 """Shared fixtures for the state_mirror unit tests."""
 
 import fnmatch
+import re
 
 import pytest
+
+from state_mirror.store import ConfigMapStore, RedisStore
 
 
 class _Pipe:
@@ -36,12 +39,35 @@ class _Pipe:
                 self._store.pop(op[1], None)
 
 
+def redis_match(key, pattern):
+    """Glob match as Redis MATCH does it: ``\\x`` is the literal character x."""
+    regex, i = "", 0
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "\\" and i + 1 < len(pattern):
+            i += 1
+            regex += re.escape(pattern[i])
+        elif char == "*":
+            regex += ".*"
+        elif char == "?":
+            regex += "."
+        elif char == "[" and "]" in pattern[i + 1 :]:
+            end = pattern.index("]", i + 1)
+            regex += "[" + pattern[i + 1 : end].replace("\\", "\\\\") + "]"
+            i = end
+        else:
+            regex += re.escape(char)
+        i += 1
+    return re.fullmatch(regex, key, re.DOTALL) is not None
+
+
 class FakeRedis:
     """Minimal in-memory stand-in for the subset of redis-py the sidecar uses."""
 
     def __init__(self):
         self.store = {}
         self.before_eval = None
+        self.published = []
 
     def get(self, key):
         return self.store.get(key)
@@ -60,13 +86,24 @@ class FakeRedis:
 
     def scan_iter(self, match=None, count=None):
         pattern = match if match is not None else "*"
-        return iter([k for k in list(self.store) if fnmatch.fnmatch(k, pattern)])
+        return iter([k for k in list(self.store) if redis_match(k, pattern)])
 
     def ping(self):
         return True
 
     def eval(
-        self, script, numkeys, body_key, meta_key, mode, expected_body, expected_meta, body, meta
+        self,
+        script,
+        numkeys,
+        body_key,
+        meta_key,
+        mode,
+        expected_body,
+        expected_meta,
+        body,
+        meta,
+        channel="",
+        payload=b"",
     ):
         if self.before_eval is not None:
             hook, self.before_eval = self.before_eval, None
@@ -85,9 +122,105 @@ class FakeRedis:
             return 0
         self.store[body_key] = body
         self.store[meta_key] = meta
+        if channel:
+            self.published.append((channel, payload))
         return 1
 
 
 @pytest.fixture
 def fake_redis():
     return FakeRedis()
+
+
+class FakeConfigMapApi:
+    """In-memory CoreV1-ish ConfigMap API for unit tests."""
+
+    def __init__(self):
+        self.objs: dict[str, dict] = {}
+        self.next_resource_version = 1
+        self.before_cas = None
+        self.list_selectors = []
+
+    def read_cm(self, name):
+        obj = self.objs.get(name)
+        if obj is None:
+            return None
+        return {
+            "name": name,
+            "resource_version": obj["resource_version"],
+            "annotations": dict(obj["annotations"]),
+            "data": dict(obj["data"]),
+            "binary_data": dict(obj["binary_data"]),
+        }
+
+    def write_cm(self, name, *, labels, annotations, data, binary_data):
+        self.objs[name] = {
+            "resource_version": str(self.next_resource_version),
+            "labels": dict(labels),
+            "annotations": dict(annotations),
+            "data": dict(data),
+            "binary_data": dict(binary_data),
+        }
+        self.next_resource_version += 1
+
+    def write_cm_cas(
+        self,
+        name,
+        *,
+        expected_resource_version,
+        labels,
+        annotations,
+        data,
+        binary_data,
+    ):
+        if self.before_cas is not None:
+            hook, self.before_cas = self.before_cas, None
+            hook(self)
+        current = self.objs.get(name)
+        current_version = current["resource_version"] if current is not None else None
+        if current_version != expected_resource_version:
+            return False
+        self.write_cm(
+            name,
+            labels=labels,
+            annotations=annotations,
+            data=data,
+            binary_data=binary_data,
+        )
+        return True
+
+    def delete_cm(self, name):
+        self.objs.pop(name, None)
+
+    def list_cms(self, label_selector):
+        wanted = dict(term.split("=", 1) for term in label_selector.split(",") if term)
+        self.list_selectors.append(label_selector)
+        out = []
+        for name, obj in self.objs.items():
+            if all(obj["labels"].get(label) == value for label, value in wanted.items()):
+                out.append(
+                    {
+                        "name": name,
+                        "resource_version": obj["resource_version"],
+                        "annotations": dict(obj["annotations"]),
+                        "data": dict(obj["data"]),
+                        "binary_data": dict(obj["binary_data"]),
+                    }
+                )
+        return out
+
+
+@pytest.fixture
+def cm_api():
+    return FakeConfigMapApi()
+
+
+@pytest.fixture
+def cm_store(cm_api):
+    return ConfigMapStore(cm_api)
+
+
+@pytest.fixture(params=["redis", "configmap"])
+def any_store(request, fake_redis, cm_api):
+    """The same test against both backends."""
+    return RedisStore(fake_redis) if request.param == "redis" else ConfigMapStore(cm_api)

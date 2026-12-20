@@ -1,0 +1,14 @@
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# Schema version 2 classifier for a plugin pod that publishes nothing and only
+# imports one file of the UFM export "opensm". The chart sets
+# STATE_MIRROR_VIEW_ROOTS to the directory mounted for it, /opt/ufm/files/conf/opensm.
+schemaVersion: 2
+deploymentId: cw-fabric-a-ufm-1
+owner: plugin:log-streamer
+imports:
+  - name: opensm-config
+    from: ufm/opensm
+    destination: /opt/ufm/files/conf/opensm
+    include: [opensm.conf]
+    required: true

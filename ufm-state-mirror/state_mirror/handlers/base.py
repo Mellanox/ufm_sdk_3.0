@@ -24,11 +24,12 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import sqlite3
 import stat
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional, Protocol
 
 from state_mirror import wire
 from state_mirror.classifier import Baseline, Entry
@@ -120,12 +121,115 @@ class MirrorResult:
         )
 
 
+@dataclass(frozen=True)
+class PublishedFile:
+    """One file of an export as it is in the backend after a mirror pass."""
+
+    export: str
+    path: str  # relative to the export root
+    key: str  # backend key of the body
+    content_hash: str
+    size: int
+    mode: int
+
+
+class Publication(Protocol):
+    """What a handler needs from the publisher of a version 2 classifier.
+
+    The publisher owns the epoch and the export manifests; a handler asks it
+    for the numbers to stamp on a body and tells it which files are published.
+    """
+
+    identity: wire.Identity
+
+    def stamp(self, export: str) -> tuple[int, int]:
+        """Return the publisher epoch and the revision of the next manifest."""
+
+    def published(self, file: PublishedFile) -> None:
+        """Record that ``file`` is in the backend with this content."""
+
+
 class BaseHandler:
-    def __init__(self, entry: Entry, store: Store, ufm_version: str, written_by: str):
+    def __init__(
+        self,
+        entry: Entry,
+        store: Store,
+        ufm_version: str,
+        written_by: str,
+        *,
+        publication: Optional[Publication] = None,
+        identity: Optional[wire.Identity] = None,
+    ):
         self.entry = entry
         self.store = store
         self.ufm_version = ufm_version
         self.written_by = written_by
+        # Set for an export member of a version 2 classifier. ``publication`` is
+        # given to the runtime sidecar only: the restore init container reads
+        # with ``identity`` and never publishes.
+        self.publication = publication
+        self.identity = publication.identity if publication is not None else identity
+        # Restore only: the export manifest (``publisher.Manifest``), when the
+        # owner has written one. A body it does not list belongs to a deleted
+        # file whose body was not removed yet, and must not come back; a body
+        # it lists must be there.
+        self.manifest: Optional[Any] = None
+        self._manifest_keys: Optional[tuple] = None
+        # Set by a full scan: also compare with what the backend holds, where a
+        # handler would otherwise skip the entry as unchanged.
+        self.verify_stored = False
+        # The entry whose export root is checked. It is this entry, except for the
+        # handler that reads the old key of a member: that one has no export, and
+        # takes the boundary of the member it stands in for.
+        self.boundary: Entry = entry
+        # Restore only: this handler reads the key an ``entries`` classifier
+        # used. Nothing an owner published is ever taken from there.
+        self.reads_old_keys = False
+        # Where the export root led when this handler first used it (see
+        # ``check_inside_export_root``).
+        self._trusted_root: Optional[str] = None
+
+    def check_inside_export_root(self) -> None:
+        """Refuse an export member whose path leads out of its export root.
+
+        The classifier checks the path as it is written. A symlink at the path
+        or at one of its parents, made after the classifier was loaded, would
+        make a mirror pass publish a file from outside the export and make a
+        restore write outside it. The path is resolved here, each time the
+        file is about to be opened. A symlink that stays inside the root is
+        allowed. The members of an ``entries`` classifier have no root and are
+        not checked.
+
+        The root itself is held to where it led at the first check. Resolving
+        it anew each time would follow a root that was replaced by a symlink
+        to another directory, and every path below it would then pass.
+        """
+        entry = self.boundary
+        if entry.export is None or entry.export_path is None:
+            return
+        if entry.export_path == os.curdir:
+            configured = entry.path
+        else:
+            suffix = os.sep + entry.export_path
+            if not entry.path.endswith(suffix):
+                return
+            # A file right under "/" leaves an empty string, and realpath("") is
+            # the working directory, not the root.
+            configured = entry.path[: -len(suffix)] or os.sep
+        root = os.path.realpath(configured)
+        if self._trusted_root is None:
+            self._trusted_root = root
+        elif root != self._trusted_root:
+            raise OSError(
+                f"the root {configured} of export {entry.export} resolves to {root} now; "
+                f"it was {self._trusted_root} when this sidecar started"
+            )
+        resolved = os.path.realpath(entry.path)
+        if os.path.commonpath([root, resolved]) != root:
+            raise OSError(
+                f"{entry.path} resolves to {resolved}, outside the root {root} "
+                f"of export {entry.export}"
+            )
 
     def restore(self) -> bool:
         """Materialize this entry's file(s) from the store.
@@ -133,11 +237,18 @@ class BaseHandler:
         Returns True if a stored object was restored, False if the store has no
         object yet (first install -> caller should bootstrap).
         """
+        self.check_inside_export_root()
+        if not self.is_listed():
+            log.info("restore: %s is not in its export manifest, skipping", self.entry.path)
+            return False
         result = self.store.get(self.entry.redis_key)
         if result is None:
+            self.require_unlisted(self.entry.redis_key)
             log.debug("restore: no stored object for %s", self.entry.path)
             return False
-        body, _meta = result
+        body, meta = result
+        self._verify_owner(meta, self.entry.redis_key)
+        self.compare_with_manifest(self.entry.redis_key, body)
         self._write_file(self.entry.path, body)
         log.info(
             "restore: wrote %s (%d bytes) from %s", self.entry.path, len(body), self.entry.redis_key
@@ -146,6 +257,7 @@ class BaseHandler:
 
     def bootstrap(self) -> None:
         """First-install: seed the file from its baseline and push to Redis."""
+        self.check_inside_export_root()
         if self.entry.baseline is Baseline.SKIP:
             log.debug("bootstrap: %s baseline=skip, nothing to seed", self.entry.path)
             return
@@ -161,7 +273,10 @@ class BaseHandler:
         else:
             raise ValueError(f"unknown baseline {self.entry.baseline}")
         self._write_file(self.entry.path, body)
-        self._push(self.entry.redis_key, body)
+        if self.entry.export is None:
+            self._push(self.entry.redis_key, body)
+        # An export member is published by the runtime sidecar's first scan: the
+        # init container holds no publisher epoch and must not write.
         log.info(
             "bootstrap: seeded %s (%d bytes, baseline=%s)",
             self.entry.path,
@@ -176,11 +291,12 @@ class BaseHandler:
         unchanged file is a cheap backend read; a missing local file is a true
         local no-op and does not imply anything about backend reachability.
         """
+        self.check_inside_export_root()
         if not path_exists(self.entry.path):
             log.debug("mirror: %s does not exist yet, skipping", self.entry.path)
             return MirrorResult()
-        body = self._read_file(self.entry.path)
-        sent = self._push_if_changed(self.entry.redis_key, body)
+        body, mode = self._read_file_and_mode(self.entry.path)
+        sent = self._ship(self.entry.redis_key, body, self.entry.path, mode=mode)
         if sent:
             log.info(
                 "mirror: shipped %s (%d bytes) -> %s",
@@ -228,27 +344,199 @@ class BaseHandler:
             return [], 1
         return [self.entry.redis_key], 1
 
-    def _push_if_changed(self, key: str, body: bytes) -> bool:
+    def _ship(
+        self,
+        key: str,
+        body: bytes,
+        fs_path: str,
+        child: Optional[str] = None,
+        mode: Optional[int] = None,
+    ) -> bool:
+        """Write ``body`` if it changed and report the file to the publisher.
+
+        ``child`` is the path below a directory entry. ``mode`` is the
+        permission bits of the file ``body`` was read from, when the caller
+        took them from the descriptor it read. Returns whether a body was
+        written. The file is reported whether or not it changed, so the export
+        manifest lists every file that is in the backend.
+        """
+        if self.publication is None:
+            return self._push_if_changed(key, body)
+        if mode is None:
+            # No descriptor to ask (a SQLite snapshot is taken by path). A
+            # single file is read through a symlink, so its mode is taken
+            # through the symlink too: the link's own mode says nothing about
+            # the file. A directory child is never a symlink.
+            status = os.stat(fs_path) if child is None else os.lstat(fs_path)
+            mode = stat.S_IMODE(status.st_mode)
+        file = PublishedFile(
+            export=self.entry.export,
+            path=self.export_path_of(child),
+            key=key,
+            content_hash=wire.content_hash(body),
+            size=len(body),
+            mode=mode,
+        )
+        sent = self._push_if_changed(key, body, file)
+        self.publication.published(file)
+        return sent
+
+    def export_path_of(self, child: Optional[str] = None) -> str:
+        """Path relative to the export root, as the manifest names the file."""
+        if child is None:
+            return self.entry.export_path
+        return os.path.normpath(os.path.join(self.entry.export_path, child))
+
+    def is_listed(self, child: Optional[str] = None, key: Optional[str] = None) -> bool:
+        """Whether restore may materialize this file (see ``manifest``).
+
+        The manifest lists it by its path or by its backend ``key`` (the key of
+        the entry when not given). The key counts because a classifier can
+        move a member to another path and keep its ``key``: the manifest then
+        still names the old path, and the body under that key is the state of
+        the file at its new path.
+        """
+        if self.manifest is None or self.export_path_of(child) in self.manifest.files:
+            return True
+        return (self.entry.redis_key if key is None else key) in self._listed_keys()
+
+    def _listed_keys(self) -> frozenset:
+        """Backend keys of the bodies that ``manifest`` lists."""
+        manifest = self.manifest
+        if self._manifest_keys is None or self._manifest_keys[0] is not manifest:
+            listed = frozenset(manifest.key_of(path) for path in manifest.files)
+            self._manifest_keys = (manifest, listed)
+        return self._manifest_keys[1]
+
+    def deleted_by_owner(self) -> bool:
+        """Whether the manifest records that the owner deleted this file.
+
+        Restore then leaves it absent instead of seeding it from its baseline.
+        Only a single-file member is ever recorded.
+        """
+        return self.manifest is not None and self.entry.export_path in self.manifest.deleted
+
+    def require_unlisted(self, key: str, child: Optional[str] = None) -> None:
+        """Fail closed when the manifest lists a file whose body ``key`` is gone.
+
+        The owner committed that file, so its absence is lost state, not a
+        first install: seeding a baseline over it, or skipping it, would start
+        the consumer on less than what was published. A file the manifest
+        records under another key (the classifier changed since) is not judged;
+        one it records under this key at another path (the member moved) is.
+        """
+        if self.manifest is None:
+            return
+        path = self.export_path_of(child)
+        if key in self._listed_keys():
+            raise wire.WireError(
+                f"{key}: export manifest revision {self.manifest.revision} lists {path!r} "
+                "but its body is not in the backend"
+            )
+
+    def compare_with_manifest(self, key: str, body: bytes, child: Optional[str] = None) -> None:
+        """Report a body that is not the one its manifest entry describes.
+
+        Not a failure: the owner writes a body before the manifest that lists
+        it, so after a crash between the two the body is the newer state, and
+        refusing it would keep the pod from ever starting again. The same
+        difference is left by a publisher that wrote while it was being
+        replaced; the two cannot be told apart here, so it is logged.
+        """
+        if self.manifest is None:
+            return
+        path = self.export_path_of(child)
+        listed = self.manifest.files.get(path)
+        if listed is None or self.manifest.key_of(path) != key:
+            return
+        found = (wire.content_hash(body), len(body))
+        if found != (listed.hash, listed.size):
+            log.warning(
+                "restore: body %s (%s, %d bytes) is not what export manifest revision %d lists "
+                "for %r (%s, %d bytes); restoring the body, the owner publishes it again on "
+                "its first scan",
+                key,
+                found[0],
+                found[1],
+                self.manifest.revision,
+                path,
+                listed.hash,
+                listed.size,
+            )
+
+    def _verify_owner(self, meta: wire.Meta, key: str) -> None:
+        """Fail closed on an object of another deployment or owner."""
+        if self.reads_old_keys and meta.identity is not None:
+            # An ``entries`` classifier never wrote an owner. This body was
+            # published by an owner, under a key that only looks like an old one.
+            raise wire.WireError(
+                f"{key}: named as an old key (legacyKey), but its body was published by "
+                f"{meta.identity.owner} of deployment {meta.identity.deployment_id}"
+            )
+        if self.identity is not None:
+            wire.verify_identity(meta, key, self.identity)
+
+    def _push_if_changed(self, key: str, body: bytes, file: Optional[PublishedFile] = None) -> bool:
         meta = self.store.get_meta(key)
-        if meta is not None and meta.content_hash == wire.content_hash(body):
+        if (
+            meta is not None
+            and meta.content_hash == wire.content_hash(body)
+            and (file is None or self._describes(meta, file))
+        ):
             return False
-        self._push(key, body)
+        self._push(key, body, file)
         return True
 
-    def _push(self, key: str, body: bytes) -> None:
-        meta = wire.build_meta(
-            body,
-            handler=self.entry.handler.value,
-            ufm_version=self.ufm_version,
-            written_by=self.written_by,
+    def _describes(self, meta: wire.Meta, file: PublishedFile) -> bool:
+        """Whether stored metadata names ``file`` as the publisher will list it.
+
+        The manifest gets the file's current path and mode. A body whose bytes
+        are unchanged but whose metadata still has the old ones (after a chmod,
+        or after a member was renamed and kept its key) is written again, so
+        the two never disagree.
+        """
+        return (meta.identity, meta.export, meta.path, meta.mode) == (
+            self.identity,
+            file.export,
+            file.path,
+            file.mode,
         )
+
+    def _push(self, key: str, body: bytes, file: Optional[PublishedFile] = None) -> None:
+        if file is None:
+            meta = wire.build_meta(
+                body,
+                handler=self.entry.handler.value,
+                ufm_version=self.ufm_version,
+                written_by=self.written_by,
+            )
+        else:
+            epoch, revision = self.publication.stamp(file.export)
+            meta = wire.build_meta(
+                body,
+                handler=self.entry.handler.value,
+                ufm_version=self.ufm_version,
+                written_by=self.written_by,
+                identity=self.identity,
+                export=file.export,
+                path=file.path,
+                mode=file.mode,
+                epoch=epoch,
+                revision=revision,
+            )
         self.store.put(key, body, meta)
 
     @staticmethod
-    def _read_file(path: str) -> bytes:
+    def _read_file_and_mode(path: str) -> tuple[bytes, int]:
+        """Content and permission bits of ``path``, from one open descriptor.
+
+        Both describe the same file even when ``path`` is a symlink, or is
+        replaced while it is read.
+        """
         try:
             with open(path, "rb") as f:
-                return f.read()
+                mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+                return f.read(), mode
         except OSError as exc:
             log.error("read of %s failed: %s", path, exc)
             raise
@@ -268,16 +556,24 @@ class BaseHandler:
         if directory:
             os.makedirs(directory, exist_ok=True)
         prev = BaseHandler._stat_or_none(path)
-        tmp = path + ".statemirror.tmp"
+        # A fresh name that nobody can have prepared, opened with O_EXCL: that never
+        # follows a symlink and never reuses a file, so a planted
+        # ``<path>.statemirror.tmp`` cannot make the write land outside the export.
+        # The name does not contain the file's name, so a file whose name is
+        # close to the filesystem's limit can still be written.
+        tmp = os.path.join(directory, f".{secrets.token_hex(8)}.statemirror.tmp")
         try:
-            with open(tmp, "wb") as f:
+            fd = os.open(
+                tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o666
+            )
+            with os.fdopen(fd, "wb") as f:
                 f.write(body)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
         except OSError as exc:
             log.error("atomic write of %s failed: %s", path, exc)
-            if os.path.exists(tmp):
+            if os.path.lexists(tmp):
                 os.remove(tmp)
             raise
         if prev is not None:

@@ -12,12 +12,15 @@
 
 """StateMirror per-handler logic (HLD 5.3.2)."""
 
+from typing import Optional
+
 from state_mirror.classifier import Entry, Handler
 from state_mirror.handlers.atomic_blob import AtomicBlobHandler
-from state_mirror.handlers.base import BaseHandler, MirrorResult
+from state_mirror.handlers.base import BaseHandler, MirrorResult, Publication, PublishedFile
 from state_mirror.handlers.blob import BlobHandler
 from state_mirror.handlers.directory import DirectoryHandler
 from state_mirror.handlers.sqlite import SqliteHandler
+from state_mirror.wire import Identity
 
 _REGISTRY = {
     Handler.BLOB: BlobHandler,
@@ -27,22 +30,34 @@ _REGISTRY = {
 }
 
 
-def make_handler(entry: Entry, store, ufm_version: str, written_by: str) -> BaseHandler:
+def make_handler(
+    entry: Entry,
+    store,
+    ufm_version: str,
+    written_by: str,
+    *,
+    publication: Optional[Publication] = None,
+    identity: Optional[Identity] = None,
+) -> BaseHandler:
     """Instantiate the handler class for a classifier entry over ``store``.
 
     A single install-wide :class:`~state_mirror.store.Store` backs every entry;
     the backend is chosen once at install time (HLD 5.2.3), not per file.
+    ``publication`` (runtime sidecar) or ``identity`` (restore) is given for the
+    entries of a version 2 classifier.
     """
     try:
         cls = _REGISTRY[entry.handler]
     except KeyError:  # pragma: no cover - guarded by classifier validation
         raise ValueError(f"no handler registered for {entry.handler}") from None
-    return cls(entry, store, ufm_version, written_by)
+    return cls(entry, store, ufm_version, written_by, publication=publication, identity=identity)
 
 
 __all__ = [
     "BaseHandler",
     "MirrorResult",
+    "Publication",
+    "PublishedFile",
     "BlobHandler",
     "AtomicBlobHandler",
     "DirectoryHandler",
