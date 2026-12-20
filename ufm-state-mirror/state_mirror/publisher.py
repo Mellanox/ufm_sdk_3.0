@@ -1346,6 +1346,12 @@ class Publisher:
         manifest = self._load(state)
         if manifest is not None:
             state.revision = max(state.revision, manifest.revision)
+            if manifest.restored_keys is not None:
+                # What restore read in the pod that replaces this one: writing
+                # the shorter record of this pod over it would make the new
+                # sidecar hold a member that was restored, and never save it.
+                # The record only grows while a pod lives, so the union is safe.
+                state.restored = (state.restored or set()) | set(manifest.restored_keys)
 
     def _check_fence(self) -> bool:
         """Read the publisher record; fence this publisher if a newer one holds it."""

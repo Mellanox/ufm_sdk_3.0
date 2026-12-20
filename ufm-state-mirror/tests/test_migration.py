@@ -33,7 +33,7 @@ from state_mirror.classifier import Classifier, ClassifierError
 from state_mirror.handlers import make_handler
 from state_mirror.health import HealthState, render_metrics
 from state_mirror.mirror import Mirror
-from state_mirror.publisher import Manifest, Publisher, read_manifest
+from state_mirror.publisher import Manifest, Publisher, read_manifest, record_restored
 
 OLD_VERSION = "6.9.0"
 NEW_VERSION = "7.0.1"
@@ -505,6 +505,29 @@ class TestInterruptedMigration:
         assert store.get(NEW + "conf:b.conf") is None
         assert "b.conf" not in again.manifest("conf").files
         assert again.pending() == 1
+
+    def test_replaced_pod_does_not_shorten_the_record_of_what_the_new_pod_restored(self, installed):
+        """The new pod's restore wrote the record; the old publisher is not fenced yet."""
+        store, root, _before = installed
+        full = new_doc(root)
+        conf = full["exports"][0]
+        started_with = dict(full, exports=[dict(conf, members=[conf["members"][0]])])
+        old = Pod(store, root, started_with).run()
+        assert old.manifest("conf").restored_keys == ("ufm:cfg:a.conf",)
+
+        assert record_restored(
+            store, UFM, "conf", {"ufm:cfg:a.conf", "ufm:cfg:b.conf"}, NEW_VERSION, WRITTEN_BY
+        )
+        (root / "conf" / "a.conf").write_bytes(b"changed")
+        old.scan()  # refused: the manifest changed under it
+        old.scan()  # the next cycle writes its file list
+
+        assert old.manifest("conf").restored_keys == ("ufm:cfg:a.conf", "ufm:cfg:b.conf")
+        new = Pod(store, root, full).start_sidecar()
+        assert new.scan().succeeded
+        (root / "conf" / "b.conf").write_bytes(b"edited after the restore")
+        assert new.scan().succeeded
+        assert store.get(NEW + "conf:b.conf")[0] == b"edited after the restore"
 
     def test_export_added_by_a_reload_is_not_taken_for_restored_after_a_sidecar_restart(
         self, installed
