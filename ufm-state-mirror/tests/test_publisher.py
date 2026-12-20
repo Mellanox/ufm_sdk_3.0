@@ -16,9 +16,11 @@ Every test that takes ``any_store`` runs against the Redis store (with the fake
 Redis) and against the ConfigMap store (with the fake API).
 """
 
+import contextlib
 import json
 import os
 import shutil
+import sqlite3
 
 import pytest
 
@@ -371,10 +373,10 @@ class TestEpoch:
         second = Sidecar(tree, any_store, pod_uid="pod-2")
         stamp = first.publisher._stamp_manifest
 
-        def stamp_after_the_other_started(state, manifest, epoch):
+        def stamp_after_the_other_started(state, manifest, epoch, **kwargs):
             if not second.publisher.started:
                 second.publisher.start()
-            return stamp(state, manifest, epoch)
+            return stamp(state, manifest, epoch, **kwargs)
 
         first.publisher._stamp_manifest = stamp_after_the_other_started
 
@@ -791,6 +793,45 @@ def _moved(root, members):
             ],
         }
     )
+
+
+class TestSqliteSnapshotOfAReplacedPod:
+    def _db(self, path, value):
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS t (v TEXT)")
+            db.execute("DELETE FROM t")
+            db.execute("INSERT INTO t VALUES (?)", (value,))
+            db.commit()
+
+    def _value(self, body, tmp_path):
+        copy = tmp_path / "copy.db"
+        copy.write_bytes(body)
+        with contextlib.closing(sqlite3.connect(copy)) as db:
+            return db.execute("SELECT v FROM t").fetchone()[0]
+
+    def test_older_snapshot_written_over_the_stored_one_is_repaired_by_a_full_scan(
+        self, any_store, tmp_path
+    ):
+        """An old pod writes its snapshot before it is fenced; the database here is unchanged."""
+        root = tmp_path / "state"
+        root.mkdir()
+        self._db(root / "app.db", "old")
+        classifier = _moved(root, [{"path": "app.db", "handler": "sqlite"}])
+        key = PREFIX + "conf:app.db"
+        publisher = Publisher(classifier, any_store, ufm_version=UFM_VERSION, written_by="t")
+        mirror = Mirror(classifier, any_store, UFM_VERSION, "t", publisher=publisher)
+        assert mirror._start_publisher()
+        assert mirror.full_scan().succeeded
+        older = any_store.get(key)
+        self._db(root / "app.db", "new")
+        assert mirror.full_scan().succeeded
+        assert self._value(any_store.get(key)[0], tmp_path) == "new"
+
+        any_store.put(key, *older)
+        assert mirror.poll_sqlite(now=100.0) == 0
+        assert mirror.full_scan().succeeded
+
+        assert self._value(any_store.get(key)[0], tmp_path) == "new"
 
 
 class TestRestoreOfAMemberThatMovedAndKeptItsKey:

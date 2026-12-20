@@ -29,7 +29,7 @@ from typing import Optional
 
 from state_mirror.classifier import Classifier, Entry
 from state_mirror.handlers import make_handler
-from state_mirror.publisher import clear_unrestored, read_manifest
+from state_mirror.publisher import read_manifest, record_restored
 from state_mirror.store import Store
 
 log = logging.getLogger("state_mirror.restore")
@@ -83,12 +83,13 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
             log.exception("restore failed for entry %s; failing closed", entry.path)
             return 1
     try:
-        for name, manifest in manifests.items():
-            if manifest is not None and manifest.unrestored_keys:
-                # A reload had added these old keys in a pod that did not
-                # restore them. They were read now, so the sidecar may publish.
-                clear_unrestored(store, classifier.identity, name, ufm_version, written_by)
-                log.info("old key(s) of export %s were restored in this pod", name)
+        for export in classifier.exports:
+            # What this restore read is what the sidecar may take for restored.
+            old_keys = {member.legacy_key for member in export.members if member.legacy_key}
+            if old_keys and record_restored(
+                store, classifier.identity, export.name, old_keys, ufm_version, written_by
+            ):
+                log.info("recorded the old key(s) of export %s as restored", export.name)
     except Exception:
         log.exception("cannot record the restore of old keys; failing closed")
         return 1

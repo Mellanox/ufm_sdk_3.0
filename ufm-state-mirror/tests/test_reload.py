@@ -24,6 +24,7 @@ import yaml
 from state_mirror import keys, restore, wire
 from state_mirror import mirror as mirror_mod
 from state_mirror.classifier import VIEW_ROOTS_ENV, Classifier, ClassifierError
+from state_mirror.handlers.base import MirrorResult
 from state_mirror.health import HealthState, handle_request, render_metrics
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import Publisher, read_manifest
@@ -361,6 +362,36 @@ class TestRemovedTogetherWithAPodRestart:
         assert not first.publisher.fenced
         assert not second.publisher.fenced
 
+    def test_pod_being_replaced_cannot_fill_an_empty_manifest_of_a_removed_export(
+        self, any_store, tree
+    ):
+        """Its manifest lists nothing yet, so there is nothing to take out of it."""
+        both = _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [CERT])])
+        old = Sidecar(tree, any_store, both)
+        assert old.mirror._start_publisher()
+        assert read_manifest(any_store, UFM, "certs").files == {}
+
+        Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        old.mirror.full_scan()
+
+        assert old.publisher.fenced
+        assert read_manifest(any_store, UFM, "certs").files == {}
+        assert _epoch(any_store, "certs") == _epoch(any_store, "conf")
+
+    def test_pod_being_replaced_cannot_fill_an_empty_manifest_after_the_last_export_went(
+        self, any_store, tree
+    ):
+        old = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])]))
+        assert old.mirror._start_publisher()
+        assert read_manifest(any_store, UFM, "conf").files == {}
+
+        new = Sidecar(tree, any_store, _doc(tree, [], imports=[IMPORT])).start()
+        old.mirror.full_scan()
+
+        assert old.publisher.fenced
+        assert read_manifest(any_store, UFM, "conf").files == {}
+        assert new.ready() == 200
+
     def test_sidecar_that_only_imports_still_needs_a_restart_to_publish(self, any_store, tree):
         sidecar = Sidecar(tree, any_store, _doc(tree, [], imports=[IMPORT])).start()
 
@@ -397,6 +428,78 @@ class TestExportAddedWhileThePodIsReplaced:
 
         assert old.publisher.fenced
         assert read_manifest(any_store, UFM, "certs").files == {}
+
+
+class TestChangedMember:
+    """A reload changes a member that stays in the export."""
+
+    def test_listing_stays_while_the_member_cannot_be_published_again(
+        self, any_store, tree, monkeypatch
+    ):
+        """Only ``rateLimitMs`` changes, and the scan after the reload fails."""
+        sidecar = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A, TREE])]))
+        sidecar.start()
+        slower = dict(BLOB_A, rateLimitMs=500)
+        write = sidecar.mirror._mirror_handler
+
+        def fail_blob(handler):
+            if not handler.entry.is_directory:
+                return MirrorResult(failures=(ConnectionError("backend down"),))
+            return write(handler)
+
+        monkeypatch.setattr(sidecar.mirror, "_mirror_handler", fail_blob)
+        sidecar.reload(_doc(tree, [_export(tree, "conf", [slower, TREE])]))
+        assert not sidecar.mirror.full_scan().succeeded
+
+        assert sidecar.files("conf") == ["a.conf", "tree/x"]
+        # A pod that restarts now still gets the saved file.
+        (tree / "conf" / "a.conf").unlink()
+        classifier = Classifier.from_dict(_doc(tree, [_export(tree, "conf", [slower, TREE])]))
+        assert restore.run(classifier, any_store, UFM_VERSION) == 0
+        assert (tree / "conf" / "a.conf").read_bytes() == b"one"
+
+        monkeypatch.setattr(sidecar.mirror, "_mirror_handler", write)
+        assert sidecar.mirror.full_scan().succeeded
+        assert sidecar.files("conf") == ["a.conf", "tree/x"]
+
+    def test_files_a_changed_member_no_longer_has_leave_after_it_is_published(
+        self, any_store, tree
+    ):
+        """The tree stops being recursive: its children in subdirectories go."""
+        (tree / "conf" / "tree" / "sub").mkdir()
+        (tree / "conf" / "tree" / "sub" / "y").write_bytes(b"yy")
+        sidecar = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [TREE])])).start()
+        assert sidecar.files("conf") == ["tree/sub/y", "tree/x"]
+
+        flat = {"path": "tree", "handler": "directory"}
+        assert sidecar.reload(_doc(tree, [_export(tree, "conf", [flat])]))
+
+        assert sidecar.files("conf") == ["tree/x"]
+        assert any_store.get(PREFIX + "conf:tree/sub/y")[0] == b"yy"
+
+    def test_member_that_moves_and_keeps_its_key_needs_a_pod_restart(self, any_store, tree):
+        """The new path already holds an image default."""
+        keyed = {"path": "a.conf", "handler": "blob", "key": "a.conf"}
+        moved = {"path": "b.conf", "handler": "blob", "key": "a.conf"}
+        sidecar = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [keyed])])).start()
+        (tree / "conf" / "b.conf").write_bytes(b"image default")
+
+        assert not sidecar.reload(_doc(tree, [_export(tree, "conf", [moved])]))
+        sidecar.mirror.full_scan()
+
+        assert any_store.get(PREFIX + "conf:a.conf")[0] == b"one"
+        assert sidecar.files("conf") == ["a.conf"]
+        assert sidecar.metric("state_mirror_classifier_reload_failed") == 1
+
+    def test_directory_that_moves_and_keeps_its_key_needs_a_pod_restart(self, any_store, tree):
+        keyed = {"path": "tree", "handler": "directory", "key": "tree/"}
+        moved = {"path": "other", "handler": "directory", "key": "tree/"}
+        sidecar = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [keyed])])).start()
+        (tree / "conf" / "other").mkdir()
+
+        assert not sidecar.reload(_doc(tree, [_export(tree, "conf", [moved])]))
+
+        assert sidecar.files("conf") == ["tree/x"]
 
 
 class TestRemove:

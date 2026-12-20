@@ -262,6 +262,7 @@ class Mirror:
                 requeue.add(path)
             else:
                 self._last_ship[path] = now
+                self._settled(handler)
         if requeue:
             with self._lock:
                 self._dirty |= requeue
@@ -394,11 +395,19 @@ class Mirror:
         failed: set[str] = set()
         for handler in self._handlers:
             self.state.heartbeat()
-            result = self._mirror_handler(handler)
+            # A full scan also checks that the stored snapshot is still this
+            # pod's: the change fingerprint alone does not see another writer.
+            handler.verify_stored = self._publisher is not None
+            try:
+                result = self._mirror_handler(handler)
+            finally:
+                handler.verify_stored = False
             self._record_result(result)
             aggregate = aggregate.plus(result)
             if result.failures:
                 failed.add(handler.entry.path)
+            else:
+                self._settled(handler)
         flushed = self.flush_pending_deletes(self._waiting_groups(failed))
         aggregate = aggregate.plus(flushed)
         self._complete_migration(aggregate)
@@ -578,6 +587,11 @@ class Mirror:
             reason = _reason(exc)
             log.exception("mirror failed for %s [%s]", handler.entry.path, reason)
             return MirrorResult(failures=(exc,))
+
+    def _settled(self, handler) -> None:
+        """Tell the publisher that ``handler`` published everything it has."""
+        if self._publisher is not None:
+            self._publisher.settled(handler.entry)
 
     def _record_result(self, result: MirrorResult) -> None:
         """Apply activity first, then record failures by their health domain."""
@@ -956,6 +970,8 @@ class Mirror:
             raise ReloadRejected(
                 "this sidecar started without exports; restart the pod to publish exports"
             )
+        if classifier.identity is not None:
+            self._refuse_moved_members(current, classifier)
         resolver = PathResolver(classifier.entries)
         event_handler = MirrorEventHandler(resolver, self._mark_dirty, self._mark_delete)
         # The new observer runs before the old one stops, so no event is lost.
@@ -1028,6 +1044,28 @@ class Mirror:
             self.state.forget_export(name)
         # Every entry of ``classifier`` has a handler again.
         self._stopped_exports = set()
+
+    @staticmethod
+    def _refuse_moved_members(current: Classifier, classifier: Classifier) -> None:
+        """Refuse a reload that moves a member to another path and keeps its key.
+
+        The body under that key is the saved state of the old path. A scan
+        after the reload would write whatever is at the new path over it (an
+        image default, for one). After a pod restart, restore puts the saved
+        body at the new path first, and the move is safe.
+        """
+
+        def key_of(entry: Entry) -> str | None:
+            return entry.redis_key_prefix if entry.is_directory else entry.redis_key
+
+        used = {key_of(entry): entry.path for entry in current.entries}
+        for entry in classifier.entries:
+            before = used.get(key_of(entry))
+            if before is not None and before != entry.path:
+                raise ReloadRejected(
+                    f"{entry.path} takes over the key of {before} ({key_of(entry)}); restart "
+                    "the pod, so that restore puts the saved state at the new path"
+                )
 
     def _waits_for_restore(self, entry: Entry, old_key_holds_state: bool) -> bool:
         """Whether a reload must leave ``entry`` unpublished until the next pod start."""
@@ -1141,15 +1179,15 @@ class Mirror:
     def _hold_unrestored(self) -> None:
         """Leave unpublished the members whose old key this pod did not restore.
 
-        A reload in an earlier run of this sidecar added them and recorded it in
-        the manifest. Restore takes the record out when it has read the old
-        keys; while it is there, this is the same pod without a restore since
-        (only the sidecar started again), and the file on disk is not that state.
+        A reload in an earlier run of this sidecar added them. The manifest
+        records the old keys that restore read at the pod start, and theirs is
+        not among them: this is the same pod without a restore since (only the
+        sidecar started again), and the file on disk is not that state.
         """
         held = []
         for handler in self._handlers:
             entry = handler.entry
-            if entry.legacy_key is None or not self._publisher.awaits_restore(entry):
+            if entry.legacy_key is None or self._publisher.was_restored(entry):
                 continue
             try:
                 holds = self._publisher.old_key_holds_state(entry)

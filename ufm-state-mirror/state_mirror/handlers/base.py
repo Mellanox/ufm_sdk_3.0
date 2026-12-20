@@ -175,6 +175,9 @@ class BaseHandler:
         # it lists must be there.
         self.manifest: Optional[Any] = None
         self._manifest_keys: Optional[tuple] = None
+        # Set by a full scan: also compare with what the backend holds, where a
+        # handler would otherwise skip the entry as unchanged.
+        self.verify_stored = False
         # The entry whose export root is checked. It is this entry, except for the
         # handler that reads the old key of a member: that one has no export, and
         # takes the boundary of the member it stands in for.

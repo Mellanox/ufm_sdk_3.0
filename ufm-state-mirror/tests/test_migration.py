@@ -459,7 +459,7 @@ class TestInterruptedMigration:
         (root / "conf" / "b.conf").write_bytes(b"image default")
         pod.mirror.reload(Classifier.from_dict(with_old_key))
         assert pod.scan().succeeded
-        assert pod.manifest("conf").unrestored_keys == ("ufm:cfg:b.conf",)
+        assert pod.manifest("conf").restored_keys == ("ufm:cfg:a.conf",)
 
         again = Pod(store, root, with_old_key).start_sidecar()
         assert again.scan().succeeded
@@ -473,9 +473,60 @@ class TestInterruptedMigration:
 
         # A pod start restores the old key, and the member is published.
         pod = Pod(store, root, with_old_key).run()
-        assert pod.manifest("conf").unrestored_keys == ()
+        assert pod.manifest("conf").restored_keys == ("ufm:cfg:a.conf", "ufm:cfg:b.conf")
         assert (root / "conf" / "b.conf").read_bytes() == STATE["conf/b.conf"]
         assert store.get(NEW + "conf:b.conf")[0] == STATE["conf/b.conf"]
+        assert pod.pending() == 0
+
+    def test_sidecar_restart_after_a_reload_whose_manifest_write_failed(
+        self, installed, monkeypatch
+    ):
+        """No manifest write succeeds between the reload and the sidecar restart."""
+        store, root, _before = installed
+        full = new_doc(root)
+        conf = full["exports"][0]
+        started_with = dict(full, exports=[dict(conf, members=[conf["members"][0]])])
+        with_old_key = dict(full, exports=[conf])
+        pod = Pod(store, root, started_with).run()
+        (root / "conf" / "b.conf").write_bytes(b"image default")
+        write = store.put_if_unchanged
+
+        def refuse(*_args, **_kwargs):
+            raise ConnectionError("backend down")
+
+        monkeypatch.setattr(store, "put_if_unchanged", refuse)
+        pod.mirror.reload(Classifier.from_dict(with_old_key))
+        assert not pod.scan().succeeded
+        monkeypatch.setattr(store, "put_if_unchanged", write)
+
+        again = Pod(store, root, with_old_key).start_sidecar()
+        assert again.scan().succeeded
+
+        assert store.get(NEW + "conf:b.conf") is None
+        assert "b.conf" not in again.manifest("conf").files
+        assert again.pending() == 1
+
+    def test_export_added_by_a_reload_is_not_taken_for_restored_after_a_sidecar_restart(
+        self, installed
+    ):
+        store, root, _before = installed
+        full = new_doc(root)
+        started_with = dict(full, exports=[full["exports"][0]])
+        pod = Pod(store, root, started_with).run()
+        (root / "tree").mkdir()
+        (root / "tree" / "x").write_bytes(b"image default")
+
+        pod.mirror.reload(Classifier.from_dict(full))
+        assert pod.scan().succeeded
+        again = Pod(store, root, full).start_sidecar()
+        assert again.scan().succeeded
+
+        assert store.get(NEW + "tree:x") is None
+        assert again.manifest("tree").files == {}
+        lose_pod(root)
+
+        pod = Pod(store, root, full).run()
+        assert (root / "tree" / "x").read_bytes() == STATE["tree/x"]
         assert pod.pending() == 0
 
     def test_old_children_that_a_directory_without_recursive_cannot_publish_are_named(
