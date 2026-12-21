@@ -118,6 +118,8 @@ class HealthState:
         self.imports: dict[str, dict] = {}
         self.imports_synced_latched = False
         self.imports_ready = True
+        self._imports_waiting = False
+        self._imports_reported = False
         # When the import loop last went through its imports (0 if never), and
         # the listener that hears of a new manifest before the poll.
         self.import_loop_last_run = 0.0
@@ -145,10 +147,21 @@ class HealthState:
         """
         with self._lock:
             self.imports = {status.name: dict(vars(status)) for status in statuses}
-            waiting = [s.name for s in statuses if s.required and not s.synced]
-            if not waiting:
-                self.imports_synced_latched = True
-            self.imports_ready = self.imports_synced_latched or not waiting
+            self._imports_waiting = any(s.required and not s.synced for s in statuses)
+            self._imports_reported = True
+            self._update_imports_gate()
+
+    def _update_imports_gate(self) -> None:
+        """Latch the import part of readiness, once the sidecar itself has been ready.
+
+        Until then the gate follows the imports as they are, so a required
+        import that a reload adds during the startup retries still holds
+        ``/ready``; it is latched only when nothing waits and the rest of the
+        startup gate has latched too.
+        """
+        if self._imports_reported and self.readiness_latched and not self._imports_waiting:
+            self.imports_synced_latched = True
+        self.imports_ready = self.imports_synced_latched or not self._imports_waiting
 
     def set_publisher_epoch(self, epoch: int) -> None:
         with self._lock:
@@ -232,6 +245,7 @@ class HealthState:
         watcher_gate = self.required_watchers_armed or self.allow_poll_only
         if self.initial_reconcile_ok and watcher_gate:
             self.readiness_latched = True
+            self._update_imports_gate()
 
     def tick(self, dirty_depth: int, pending_deletes: int) -> None:
         with self._lock:
