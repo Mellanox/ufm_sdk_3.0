@@ -107,12 +107,79 @@ class DirectoryHandler(BaseHandler):
         for relpath in children:
             self._validate_relpath(relpath)
         self._require_listed_children(children)
+        allowed = restore_owner.allowed_owners()
+        # A directory restore creates is kept writable by its owner while its
+        # children are restored; its recorded mode is applied after them,
+        # deepest first, so a read-only directory (0500) can still be filled.
+        self._final_dir_modes: list[tuple[str, int]] = []
+        root_recorded = self._member_root_recorded(children, allowed)
+        created = not os.path.lexists(self.entry.path)
         os.makedirs(self.entry.path, exist_ok=True)
-        for relpath in children:
-            if self._restore_child_secure(relpath):
-                count += 1
+        try:
+            if created:
+                self._apply_new_dir(self.entry.path, ".", root_recorded)
+            for relpath in children:
+                if self._restore_child_secure(relpath):
+                    count += 1
+        finally:
+            self._apply_final_dir_modes()
         log.info("restore: %s restored %d child file(s)", self.entry.path, count)
         return count > 0
+
+    def _member_root_recorded(self, children: list[str], allowed) -> restore_owner.Recorded:
+        """What the metadata of the children records for the member directory."""
+        for relpath in children:
+            result = self.store.get_meta(self._key_for_rel(relpath))
+            if result is not None and "." in (result.dirs or {}):
+                return restore_owner.for_dir(result, ".", self.entry.path, allowed)
+        return restore_owner.NOTHING
+
+    def _apply_new_dir(self, where: str, rel: str, recorded: restore_owner.Recorded) -> None:
+        """Give a directory restore created its owner, and a mode it can be filled with."""
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(where, flags)
+        try:
+            self._apply_new_dir_fd(fd, where, rel, recorded)
+        finally:
+            os.close(fd)
+
+    def _apply_new_dir_fd(
+        self, fd: int, where: str, rel: str, recorded: restore_owner.Recorded
+    ) -> None:
+        if recorded.mode is not None and recorded.mode & 0o700 != 0o700:
+            self._final_dir_modes.append((rel, recorded.mode))
+            recorded = restore_owner.Recorded(recorded.mode | 0o700, recorded.uid, recorded.gid)
+        restore_owner.apply(fd, recorded, where, default_mode=DEFAULT_RESTORED_DIR_MODE)
+
+    def _apply_final_dir_modes(self) -> None:
+        """Apply the recorded modes that were held back while children were restored."""
+        pending = sorted(
+            self._final_dir_modes,
+            key=lambda item: -1 if item[0] == "." else item[0].count(os.sep),
+            reverse=True,
+        )
+        self._final_dir_modes = []
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        for rel, mode in pending:
+            parts = [] if rel == "." else rel.split(os.sep)
+            fd = -1
+            try:
+                fd = os.open(self.entry.path, flags)
+                for part in parts:
+                    next_fd = os.open(part, flags, dir_fd=fd)
+                    os.close(fd)
+                    fd = next_fd
+                os.fchmod(fd, mode)
+            except OSError as exc:
+                log.warning(
+                    "restore: mode %o of %s could not be applied: %s",
+                    mode,
+                    os.path.join(self.entry.path, rel),
+                    exc,
+                )
+            finally:
+                if fd >= 0:
+                    os.close(fd)
 
     def stored_children(self) -> list[str]:
         """The children restore takes from the backend, as paths below the entry."""
@@ -195,11 +262,11 @@ class DirectoryHandler(BaseHandler):
                 next_fd = os.open(part, flags, dir_fd=parent_fd)
                 try:
                     if created:
-                        restore_owner.apply(
+                        self._apply_new_dir_fd(
                             next_fd,
-                            recorded,
                             os.path.join(self.entry.path, *parts[: i + 1]),
-                            default_mode=DEFAULT_RESTORED_DIR_MODE,
+                            os.sep.join(parts[: i + 1]),
+                            recorded,
                         )
                 except Exception:
                     os.close(next_fd)

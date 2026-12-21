@@ -14,6 +14,7 @@
 
 import json
 import os
+import shutil
 import stat
 
 import pytest
@@ -108,7 +109,9 @@ class TestPublish:
         meta = _meta(fake_redis, "plugins/secret/cv_credentials")
         assert meta["mode"] == 0o600
         assert (meta["uid"], meta["gid"]) == (os.getuid(), os.getgid())
+        plugins = os.stat(tmp_path / "plugins")
         assert meta["dirs"] == {
+            ".": {"mode": stat.S_IMODE(plugins.st_mode), "uid": os.getuid(), "gid": os.getgid()},
             "secret": {"mode": 0o700, "uid": os.getuid(), "gid": os.getgid()},
         }
 
@@ -280,6 +283,66 @@ class TestPrivateBeforeTheRename:
         db.unlink()
         assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 1
         assert not db.exists()
+
+
+class TestDirectoriesOfTheMember:
+    def test_the_member_directory_comes_back_private(self, fake_redis, tmp_path):
+        """``plugins`` is 0700 and its files 0644: an empty volume gets it back 0700."""
+        (tmp_path / "plugins").mkdir()
+        (tmp_path / "plugins" / "open").write_bytes(b"x")
+        os.chmod(tmp_path / "plugins" / "open", 0o644)
+        os.chmod(tmp_path / "plugins", 0o700)
+        classifier = _classifier(tmp_path, [{"path": "plugins", "handler": "directory"}])
+        (handler,) = _handlers(classifier, fake_redis, FakePublication())
+        assert handler.mirror().succeeded
+        os.unlink(tmp_path / "plugins" / "open")
+        os.rmdir(tmp_path / "plugins")
+
+        old_umask = os.umask(0o000)
+        try:
+            assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        finally:
+            os.umask(old_umask)
+        assert _mode(tmp_path / "plugins") == 0o700
+        assert (tmp_path / "plugins" / "open").read_bytes() == b"x"
+
+    def test_a_read_only_directory_is_filled_then_made_read_only(self, fake_redis, tmp_path):
+        (tmp_path / "plugins" / "ro").mkdir(parents=True)
+        (tmp_path / "plugins" / "ro" / "a").write_bytes(b"a")
+        (tmp_path / "plugins" / "ro" / "b").write_bytes(b"b")
+        os.chmod(tmp_path / "plugins" / "ro", 0o500)
+        classifier = _classifier(
+            tmp_path, [{"path": "plugins", "handler": "directory", "recursive": True}]
+        )
+        (handler,) = _handlers(classifier, fake_redis, FakePublication())
+        assert handler.mirror().succeeded
+        os.chmod(tmp_path / "plugins" / "ro", 0o700)
+        shutil.rmtree(tmp_path / "plugins")
+
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        assert _mode(tmp_path / "plugins" / "ro") == 0o500
+        assert (tmp_path / "plugins" / "ro" / "a").read_bytes() == b"a"
+        assert (tmp_path / "plugins" / "ro" / "b").read_bytes() == b"b"
+        os.chmod(tmp_path / "plugins" / "ro", 0o700)
+
+    def test_a_directory_that_cannot_be_read_keeps_what_is_stored(
+        self, fake_redis, tmp_path, monkeypatch
+    ):
+        classifier, handler = _publish_tree(fake_redis, tmp_path)
+        before = _meta(fake_redis, "plugins/secret/cv_credentials")
+        os.chmod(tmp_path / "plugins" / "secret" / "cv_credentials", 0o640)
+        real_lstat = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if os.fspath(path).endswith(os.sep + "secret"):
+                raise PermissionError(13, "denied", os.fspath(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", lstat)
+        result = handler.mirror()
+
+        assert not result.succeeded
+        assert _meta(fake_redis, "plugins/secret/cv_credentials") == before
 
 
 class TestFsGroupDirectories:

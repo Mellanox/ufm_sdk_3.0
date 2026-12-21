@@ -401,15 +401,13 @@ class BaseHandler:
         if not child:
             return ()
         parts = os.path.dirname(child).split(os.sep)
+        # "." is the member directory itself: restore creates it too.
+        rels = ["."] + [os.sep.join(parts[:i]) for i in range(1, len(parts) + 1) if parts[i - 1]]
         found = []
-        for i in range(1, len(parts) + 1):
-            rel = os.sep.join(parts[:i])
-            if not rel:
-                continue
-            try:
-                info = os.lstat(os.path.join(self.entry.path, rel))
-            except OSError:
-                return ()
+        for rel in rels:
+            # An error fails the publication of the child, so the modes and
+            # owners already stored are not replaced by none.
+            info = os.lstat(os.path.join(self.entry.path, rel))
             # Only the permission bits: a volume with fsGroup has setgid
             # directories, and restore refuses any bit above 0o777.
             found.append((rel, stat.S_IMODE(info.st_mode) & 0o777, info.st_uid, info.st_gid))
