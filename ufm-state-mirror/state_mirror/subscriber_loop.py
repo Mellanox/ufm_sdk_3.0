@@ -56,7 +56,7 @@ import logging
 import os
 import threading
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -69,6 +69,7 @@ from state_mirror.subscriber import (
     REASON_PUBLISH_IN_FLIGHT,
     ImportFailed,
     ImportResult,
+    ImportRetired,
     import_layout,
     import_once,
     open_private_dir,
@@ -136,6 +137,10 @@ class _State:
     # A full check was asked for (see wake); cleared when one starts.
     force_full: bool = False
     warned_in_flight: bool = False
+    # The import was removed or changed by a reload: its pass must not change
+    # the view any more. ``changing`` is held while a pass changes the view.
+    retired: bool = False
+    changing: threading.Lock = field(default_factory=threading.Lock)
 
 
 class Subscriber:
@@ -186,11 +191,29 @@ class Subscriber:
                 else:
                     states[imported.name] = _State(imported, ImportStatus(imported.name))
             removed = sorted(set(self._states) - set(states))
+            replaced = [old for name, old in self._states.items() if states.get(name) is not old]
+            for old in replaced:
+                old.retired = True
             self._classifier = classifier
             self._states = states
         for name in removed:
             log.info("import %s was removed from the classifier; its view is left as it is", name)
+        # A pass that waits for the backend stops before it changes the view. A
+        # pass that is changing it is waited for, so that when this returns
+        # nothing writes to the view of an import that is gone. The wait is for
+        # local file operations only: the backend is not read under this lock.
+        for old in replaced:
+            with old.changing:
+                pass
         self._wakeup.set()
+
+    @contextmanager
+    def _changes(self, state: _State):
+        """Held by a pass while it changes the view of ``state``."""
+        with state.changing:
+            if state.retired:
+                raise ImportRetired(state.imported.name)
+            yield
 
     # --- the loop --------------------------------------------------------
 
@@ -314,6 +337,9 @@ class Subscriber:
             return False, None
         try:
             result = self._check(state, classifier, full)
+        except ImportRetired:
+            log.info("import %s was removed or changed during a check; nothing was applied", name)
+            return False, None
         except ImportFailed as failure:
             self._failed(state, failure.reason, str(failure))
             return False, None
@@ -345,7 +371,12 @@ class Subscriber:
                 return None
             try:
                 result = import_once(
-                    self._store, classifier, imported, manifest=manifest, quiet=True
+                    self._store,
+                    classifier,
+                    imported,
+                    manifest=manifest,
+                    quiet=True,
+                    guard=lambda: self._changes(state),
                 )
             except ImportFailed as failure:
                 if failure.reason != REASON_PUBLISH_IN_FLIGHT or attempt == IN_FLIGHT_RETRIES:
@@ -355,7 +386,8 @@ class Subscriber:
                 continue
             if found != applied:
                 try:
-                    _write_checkpoint(classifier, imported, found)
+                    with self._changes(state):
+                        _write_checkpoint(classifier, imported, found)
                 except OSError as exc:
                     raise ImportFailed(
                         imported.name, REASON_LOCAL, f"cannot write the checkpoint: {exc}"

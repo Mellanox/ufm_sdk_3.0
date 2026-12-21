@@ -17,9 +17,11 @@ driven by ``run_once`` with a time the test sets; two tests run the real thread.
 Every test that takes ``any_store`` runs on both backends.
 """
 
+import dataclasses
 import json
 import logging
 import os
+import threading
 import time
 
 import pytest
@@ -109,6 +111,104 @@ class _DownStore:
         if self.down:
             raise wire.WireError(f"{key}: read failed", reason="connection")
         return self._store.get(key)
+
+
+class _BlockingStore:
+    """A store whose reads of a body wait until the test lets them go."""
+
+    def __init__(self, store):
+        self._store = store
+        self.waiting = threading.Event()
+        self.release = threading.Event()
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    def get(self, key):
+        if key.startswith(PREFIX) and not self.release.is_set():
+            self.waiting.set()
+            assert self.release.wait(10), "the test did not let the read go"
+        return self._store.get(key)
+
+
+def _without_imports(views, **fields):
+    classifier, _imported = _plugin(views, **fields)
+    return dataclasses.replace(classifier, imports=())
+
+
+class TestRetiredImport:
+    """A reload that removes or changes an import ends what its pass was going to do."""
+
+    def _run_in_thread(self, sub):
+        thread = threading.Thread(target=sub.run_once, kwargs={"now": 0.0})
+        thread.start()
+        return thread
+
+    def test_removed_while_its_check_waits_for_the_backend_nothing_is_changed(self, owner, views):
+        store = _BlockingStore(owner.store)
+        sub = _subscriber(store, views)
+        thread = self._run_in_thread(sub)
+        assert store.waiting.wait(5)
+
+        started = time.monotonic()
+        sub.reconfigure(_without_imports(views))
+        # The backend is not waited for.
+        assert time.monotonic() - started < 2.0
+        assert thread.is_alive()
+
+        store.release.set()
+        thread.join(5)
+
+        assert not thread.is_alive()
+        assert _snapshot(views / "conf") == {}
+        assert sub.status() == {}
+
+    def test_changed_while_its_check_waits_for_the_backend_nothing_is_changed(self, owner, views):
+        store = _BlockingStore(owner.store)
+        sub = _subscriber(store, views)
+        thread = self._run_in_thread(sub)
+        assert store.waiting.wait(5)
+
+        changed, _imported = _plugin(views, destination=str(views / "other"))
+        sub.reconfigure(changed)
+        store.release.set()
+        thread.join(5)
+
+        # The pass of the old import did not write into the old destination.
+        assert _snapshot(views / "conf") == {}
+
+    def test_reload_waits_for_a_pass_that_is_changing_the_view(self, owner, views, monkeypatch):
+        sub = _subscriber(owner.store, views)
+        placing = threading.Event()
+        go = threading.Event()
+        real_place = subscriber._place
+
+        def place(*args, **kwargs):
+            placing.set()
+            assert go.wait(10), "the test did not let the pass go on"
+            return real_place(*args, **kwargs)
+
+        monkeypatch.setattr(subscriber, "_place", place)
+        thread = self._run_in_thread(sub)
+        assert placing.wait(5)
+
+        reloaded = threading.Event()
+
+        def reload():
+            sub.reconfigure(_without_imports(views))
+            reloaded.set()
+
+        reloader = threading.Thread(target=reload)
+        reloader.start()
+        assert not reloaded.wait(0.3)  # the pass is changing the view: wait for it
+
+        go.set()
+        thread.join(5)
+        reloader.join(5)
+
+        # The pass that was changing the view ended before the reload returned.
+        assert reloaded.is_set()
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
 
 
 class TestPolling:

@@ -74,9 +74,9 @@ import hashlib
 import logging
 import os
 import stat
-from contextlib import suppress
+from contextlib import AbstractContextManager, ExitStack, suppress
 from dataclasses import dataclass
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 from state_mirror import keys, wire
 from state_mirror.classifier import VIEW_PRIVATE_DIR, Classifier, Import, view_layout_problem
@@ -112,6 +112,13 @@ _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 # A pipe or a device that someone put in the view must not block the pass.
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _READ_CHUNK = 1024 * 1024
+
+
+class ImportRetired(Exception):
+    """The import was removed or changed while its pass waited for the backend.
+
+    Raised before the pass changed anything: the view is as it was.
+    """
 
 
 class ImportFailed(Exception):
@@ -161,8 +168,13 @@ def import_once(
     *,
     manifest: Optional[Manifest] = None,
     quiet: bool = False,
+    guard: Optional[Callable[[], AbstractContextManager]] = None,
 ) -> ImportResult:
     """Run one pass of ``imported`` and return what changed in its view.
+
+    ``guard`` is entered once every body is fetched and checked, just before the
+    view is changed, and left when the pass ends. It may raise
+    :class:`ImportRetired` to stop the pass before it changes anything.
 
     ``manifest`` is the manifest to apply, as :func:`read_import_manifest`
     returned it; without it the pass reads the manifest itself. With ``quiet``
@@ -171,7 +183,7 @@ def import_once(
 
     Raises :class:`ImportFailed` when the pass could not be applied.
     """
-    return _Pass(store, classifier, imported, quiet=quiet).run(manifest)
+    return _Pass(store, classifier, imported, quiet=quiet, guard=guard).run(manifest)
 
 
 def read_import_manifest(
@@ -237,10 +249,17 @@ def _selected(path: str, patterns: tuple[str, ...]) -> bool:
 
 class _Pass:
     def __init__(
-        self, store: Optional[Store], classifier: Classifier, imported: Import, quiet: bool = False
+        self,
+        store: Optional[Store],
+        classifier: Classifier,
+        imported: Import,
+        quiet: bool = False,
+        guard: Optional[Callable[[], AbstractContextManager]] = None,
     ):
         self.store = store
         self.quiet = quiet
+        self._guard = guard
+        self._changing = ExitStack()  # holds the guard from the first change on
         self.imported = imported
         self.name = imported.name
         self.deployment_id = classifier.deployment_id
@@ -287,6 +306,7 @@ class _Pass:
                 with suppress(OSError):
                     _empty_dir(staging_fd)
         finally:
+            self._changing.close()
             for fd in (staging_fd, dest_fd, root_fd):
                 if fd >= 0:
                     os.close(fd)
@@ -318,6 +338,8 @@ class _Pass:
 
         # Every file is verified. Put the new and changed files in place, then
         # remove what the manifest no longer lists.
+        if self._guard is not None:
+            self._changing.enter_context(self._guard())
         try:
             for path in created + updated:
                 _place(staging_fd, self._staged[path], dest_fd, path)
