@@ -875,6 +875,42 @@ class TestReadiness:
 
         assert _ready(state) == 200
 
+    def test_report_taken_before_a_reload_cannot_arrive_after_it(self, owner, views):
+        """The first sync is reported while a reload adds a required import, before startup ends."""
+        state = HealthState()
+        state.mark_watching(True)
+        reloaded = threading.Event()
+        reloads = []
+
+        def on_status(statuses):
+            if not reloads and any(s.synced for s in statuses):
+                classifier, _imported = _plugin(views, **{"from": "ufm/missing"}, required=True)
+                thread = threading.Thread(target=sub.reconfigure, args=(classifier,))
+                reloads.append(thread)
+                thread.start()
+                # The reload reports its import while this older copy is held back.
+                reloaded.wait(0.5)
+            state.set_imports(statuses)
+            if reloads and statuses and not statuses[0].synced:
+                reloaded.set()
+
+        classifier, _imported = _plugin(views, required=True)
+        sub = Subscriber(
+            classifier,
+            owner.store,
+            poll_interval_s=POLL,
+            reconcile_interval_s=FULL,
+            sleep=lambda _seconds: None,
+            on_status=on_status,
+        )
+        sub.run_once(now=0.0)
+        reloads[0].join(5)
+
+        state.mark_initial_reconcile(True)
+
+        assert _status(sub).synced is False
+        assert _ready(state) == 503
+
     def test_ready_metric_follows_the_gate(self, owner, views):
         state = _ready_state()
         sub = _gated(owner.store, views, state, required=True)
