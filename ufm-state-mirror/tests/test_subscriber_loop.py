@@ -18,6 +18,7 @@ Every test that takes ``any_store`` runs on both backends.
 """
 
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -561,6 +562,47 @@ class TestCheckpoint:
         assert status.failure == subscriber_loop.REASON_STALE_MANIFEST
         assert status.applied == applied
         assert _snapshot(views / "conf") == before
+        assert (_checkpoint(views)["epoch"], _checkpoint(views)["revision"]) == applied
+
+    def test_failed_checkpoint_write_does_not_let_an_older_manifest_in(
+        self, owner, views, monkeypatch
+    ):
+        """The view holds revision 3; the checkpoint still says 1, and the backend goes back."""
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        (owner.root / "a.conf").write_bytes(b"three")
+        owner.publish()
+        applied = _applied(owner)
+        real = subscriber_loop._write_checkpoint
+        monkeypatch.setattr(
+            subscriber_loop,
+            "_write_checkpoint",
+            lambda *args: (_ for _ in ()).throw(OSError(errno.ENOSPC, "no space")),
+        )
+
+        sub.run_once(now=POLL)
+        assert _status(sub).failure == subscriber_loop.REASON_LOCAL
+        assert (views / "conf" / "a.conf").read_bytes() == b"three"
+
+        def go_back(manifest):
+            manifest.revision -= 1
+            del manifest.files["tree/x"]
+
+        _rewrite_manifest(owner.store, go_back)
+        sub.run_once(now=2 * POLL)
+        sub.run_once(now=FULL)
+        assert _status(sub).failure == subscriber_loop.REASON_STALE_MANIFEST
+        assert (views / "conf" / "a.conf").read_bytes() == b"three"
+        assert (views / "conf" / "tree" / "x").exists()
+
+        # The disk recovers: the checkpoint that is owed is written.
+        monkeypatch.setattr(subscriber_loop, "_write_checkpoint", real)
+        _rewrite_manifest(owner.store, lambda manifest: setattr(manifest, "revision", applied[1]))
+        sub.run_once(now=FULL + POLL)
+
+        assert _status(sub).failure is None
         assert (_checkpoint(views)["epoch"], _checkpoint(views)["revision"]) == applied
 
     def test_restarted_sidecar_keeps_refusing_an_older_manifest(self, owner, views):

@@ -133,6 +133,9 @@ class _State:
     imported: Import
     status: ImportStatus
     checkpoint_loaded: bool = False
+    # The revision in ``status.applied`` is in the view but its checkpoint is
+    # not written yet (the write failed): written again before anything else.
+    checkpoint_owed: bool = False
     next_full: float = 0.0  # monotonic; 0 makes the first check a full one
     # A full check was asked for (see wake); cleared when one starts.
     force_full: bool = False
@@ -368,6 +371,8 @@ class Subscriber:
                     f"it is not applied",
                 )
             if found == applied and not full:
+                if state.checkpoint_owed:
+                    self._persist_checkpoint(state, classifier, imported)
                 return None
             try:
                 result = import_once(
@@ -385,16 +390,30 @@ class Subscriber:
                 self._sleep(IN_FLIGHT_RETRY_PAUSE_S)
                 continue
             if found != applied:
-                try:
-                    with self._changes(state):
-                        _write_checkpoint(classifier, imported, found)
-                except OSError as exc:
-                    raise ImportFailed(
-                        imported.name, REASON_LOCAL, f"cannot write the checkpoint: {exc}"
-                    ) from exc
-                state.status.applied = found
+                # The view holds this revision now: remember it before the
+                # checkpoint is written, so a failed write cannot let an older
+                # manifest overwrite the view (the write is retried).
+                with self._lock:
+                    state.status.applied = found
+                    state.checkpoint_owed = True
+            if state.checkpoint_owed:
+                self._persist_checkpoint(state, classifier, imported)
             return result
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def _persist_checkpoint(self, state: _State, classifier: Classifier, imported: Import) -> None:
+        """Write the checkpoint of what was applied; a failure is reported and retried."""
+        applied = state.status.applied
+        if applied is None:  # pragma: no cover - checkpoint_owed implies an applied revision
+            return
+        try:
+            with self._changes(state):
+                _write_checkpoint(classifier, imported, applied)
+        except OSError as exc:
+            raise ImportFailed(
+                imported.name, REASON_LOCAL, f"cannot write the checkpoint: {exc}"
+            ) from exc
+        state.checkpoint_owed = False
 
     def _succeeded(self, state: _State, result: Optional[ImportResult]) -> None:
         status = state.status
