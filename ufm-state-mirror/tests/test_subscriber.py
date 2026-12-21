@@ -1041,6 +1041,37 @@ class TestIncompleteManifest:
         manifest = read_manifest(owner.store, UFM, "conf")
         assert sorted(manifest.files) == ["a.conf", "tree/x"]
 
+    def test_path_of_another_member_stays_listed_when_the_directory_member_settles(
+        self, owner, views
+    ):
+        """``tree`` is not recursive any more; ``tree/sub/y`` is a member of its own."""
+        _run(owner.store, views)
+        changed = Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [
+                    {
+                        "name": "conf",
+                        "root": str(owner.root),
+                        "sharedRoot": "/opt/ufm/files/conf",
+                        "members": [
+                            {"path": "a.conf", "handler": "blob"},
+                            {"path": "tree", "handler": "directory", "recursive": False},
+                            {"path": "tree/sub/y", "handler": "blob", "key": "own-y"},
+                        ],
+                    }
+                ],
+            }
+        )
+        owner.mirror.reload(changed)
+        (owner.root / "tree" / "sub" / "y").unlink()  # no watcher event
+        owner.mirror.full_scan()
+
+        manifest = read_manifest(owner.store, UFM, "conf")
+        assert "tree/sub/y" in manifest.files
+
     def test_member_removed_by_a_reload_leaves_the_manifest_at_once(self, owner, views):
         _run(owner.store, views)
         changed = Classifier.from_dict(

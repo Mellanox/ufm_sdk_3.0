@@ -1096,8 +1096,13 @@ class Publisher:
         path = entry.export_path
         below = "" if path == "." else path.rstrip("/") + "/"
         gone = []
+        # A path that another member of the export covers (a database below a
+        # directory that is not recursive) is that member's to settle.
+        others = [member for member in state.export.members if member.path != path]
         for p in state.stale:
             if not (p.startswith(below) if entry.is_directory else p == path):
+                continue
+            if _covered(p, others):
                 continue
             rest = p[len(below) :]
             if entry.is_directory and not entry.recursive and "/" in rest:
