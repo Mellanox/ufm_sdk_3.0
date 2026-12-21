@@ -1,0 +1,76 @@
+#
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# This software product is a proprietary product of Nvidia Corporation and its affiliates
+# (the "Company") and all right, title, and interest in and to the software
+# product, including all associated intellectual property rights, are and
+# shall remain exclusively with the Company.
+#
+# This software product is governed by the End User License Agreement
+# provided with the software product.
+#
+
+"""Wait until the sidecar in the same pod is ready; then exit 0.
+
+Run as an init container after the sidecar, in a pod whose plugin has a
+required import: the plugin starts only after every required import is in
+sync. The wait has no time limit, because the owner may not have published
+yet (UFM not up). The sidecar is guarded meanwhile by its own liveness probe,
+so a stuck sidecar is restarted and does not hold the pod for long.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import Callable
+
+log = logging.getLogger("state_mirror.wait_ready")
+
+POLL_S = 2.0
+LOG_EVERY_S = 60.0
+
+
+def ready(url: str, timeout_s: float = 2.0) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_s) as response:  # noqa: S310
+            return response.status == 200
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def wait(
+    url: str,
+    *,
+    check: Callable[[str], bool] = ready,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> None:
+    started = monotonic()
+    last_log = started
+    while not check(url):
+        now = monotonic()
+        if now - last_log >= LOG_EVERY_S:
+            log.info(
+                "waiting for the required imports: %s is not ready after %.0f s",
+                url,
+                now - started,
+            )
+            last_log = now
+        sleep(POLL_S)
+    log.info("the sidecar is ready after %.0f s; the plugin can start", monotonic() - started)
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    port = os.environ.get("STATE_MIRROR_METRICS_PORT", "9180")
+    wait(f"http://127.0.0.1:{port}/ready")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

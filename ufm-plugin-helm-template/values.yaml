@@ -72,10 +72,6 @@ stateMirror:
     requests: {cpu: 50m, memory: 128Mi}
     limits: {memory: 256Mi}
   startupProbe: {periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 60}
-  # Startup probe of a plugin with a required import: the sidecar is not ready
-  # until the owner has published it, which can take long (UFM not up yet).
-  # The default waits 24 hours before kubelet restarts the sidecar.
-  requiredImportStartupProbe: {periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 8640}
   livenessProbe: {periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 6}
   # Size of the emptyDir that holds the imported files of one plugin.
   viewSizeLimit: 1Gi

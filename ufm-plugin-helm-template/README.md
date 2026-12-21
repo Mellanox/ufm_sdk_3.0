@@ -178,10 +178,10 @@ plugins:
 ```
 
 A `required` import holds the start of the plugin container until the import is
-in sync. While it waits, the sidecar's startup probe is
-`stateMirror.requiredImportStartupProbe` (default: 24 hours) and not
-`stateMirror.startupProbe`, so the sidecar is not restarted while the owner has
-not published yet.
+in sync, with no time limit: the owner may not have published yet. The wait is
+an init container, `state-mirror-wait`, that runs after the sidecar. The
+sidecar's startup probe then checks only that it runs (`/healthz`), so its
+liveness probe restarts a sidecar that gets stuck while the plugin waits.
 
 **Publisher.** `path` must be `/config`, `/data` or inside one: they are the
 only volumes the plugin and the StateMirror containers share. Its place in UFM's

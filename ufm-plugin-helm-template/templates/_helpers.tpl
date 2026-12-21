@@ -399,19 +399,20 @@ name, k8sName, plugin.
   ports:
     - name: state-mirror
       containerPort: {{ $sm.metricsPort }}
-  {{- /* /ready waits for every required import, and the plugin container
-         starts after it: the owner may not have published yet. That wait gets
-         its own probe, so that kubelet does not restart the sidecar into
-         CrashLoopBackOff while it is spent. */}}
+  {{- /* /ready waits for every required import, and the owner may not have
+         published yet. With a required import the startup probe checks only
+         that the sidecar runs, so its liveness probe guards it from then on,
+         and the wait for /ready is the state-mirror-wait init container's,
+         which has no time limit. */}}
   {{- $requiredImport := false -}}
   {{- range .plugin.subscribers -}}
   {{- if .required -}}{{- $requiredImport = true -}}{{- end -}}
   {{- end }}
   startupProbe:
     httpGet:
-      path: /ready
+      path: {{ ternary "/healthz" "/ready" $requiredImport }}
       port: {{ $sm.metricsPort }}
-    {{- toYaml (ternary $sm.requiredImportStartupProbe $sm.startupProbe $requiredImport) | nindent 4 }}
+    {{- toYaml $sm.startupProbe | nindent 4 }}
   livenessProbe:
     httpGet:
       path: /healthz
@@ -441,4 +442,20 @@ name, k8sName, plugin.
     {{- end }}
   resources:
     {{- toYaml $sm.resources | nindent 4 }}
+{{- if $requiredImport }}
+- name: state-mirror-wait
+  image: {{ $image | quote }}
+  imagePullPolicy: {{ $sm.image.pullPolicy }}
+  command: ["python", "-m", "state_mirror.wait_ready"]
+  env:
+    - name: STATE_MIRROR_METRICS_PORT
+      value: {{ $sm.metricsPort | quote }}
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    runAsUser: 65534
+    runAsNonRoot: true
+  resources:
+    {{- toYaml $sm.resources | nindent 4 }}
+{{- end }}
 {{- end }}

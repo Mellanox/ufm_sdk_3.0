@@ -191,6 +191,11 @@ renders "an own classifier may import: its Role can watch" \
   --set plugins.entries.plugin_subs.stateMirror.classifierConfigMap=mine \
   --set-json "${SUBS}=[]" --set-json 'plugins.entries.plugin_both.enabled=false'
 
+echo "--- a required import"
+renders "the plugin waits in an init container" "name: state-mirror-wait$"
+renders "the sidecar's startup probe checks only that it runs" "path: /healthz$" \
+  -s templates/plugin-deployment.yaml --set-json 'plugins.entries.plugin_subs.enabled=false'
+
 echo ""
 echo "Validation rules: ${PASS} passed, ${FAIL} failed"
 [ "${FAIL}" -eq 0 ]

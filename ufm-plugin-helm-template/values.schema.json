@@ -282,9 +282,6 @@
         "startupProbe": {
           "type": "object"
         },
-        "requiredImportStartupProbe": {
-          "type": "object"
-        },
         "livenessProbe": {
           "type": "object"
         },
