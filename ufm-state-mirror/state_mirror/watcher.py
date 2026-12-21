@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -143,6 +144,39 @@ class MirrorEventHandler:
         if entry is not None:
             log.debug("watchdog change %s -> entry %s", path, entry.path)
             self._mark_dirty(entry)
+
+
+def prepare_watch_dirs(entries: list[Entry]) -> None:
+    """Create the missing directories the sidecar will watch.
+
+    Run by restore, which has the volumes writable: the sidecar mounts them
+    read-only and could not create one, and the plugin that would create it
+    does not start before the sidecar is ready. A new directory gets the mode
+    and owner of the directory it is created in, so the application can use
+    it as if it had made it. A failure is logged; the sidecar reports it.
+    """
+    for directory, _recursive in PathResolver(entries).watch_dirs():
+        missing = []
+        path = os.path.normpath(directory)
+        while not os.path.isdir(path):
+            missing.append(path)
+            parent = os.path.dirname(path)
+            if parent == path:
+                break
+            path = parent
+        for new in reversed(missing):
+            try:
+                parent = os.stat(os.path.dirname(new))
+                os.mkdir(new, 0o700)
+                os.chmod(new, stat.S_IMODE(parent.st_mode) & 0o3777)
+                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    os.chown(new, parent.st_uid, parent.st_gid)
+                log.info("created the watch directory %s", new)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                log.error("cannot create the watch directory %s: %s", new, exc)
+                break
 
 
 def build_observer(resolver: PathResolver, handler: MirrorEventHandler) -> ObserverSetup:

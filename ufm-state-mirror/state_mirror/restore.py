@@ -209,6 +209,10 @@ def main() -> int:
         if not _sharing_checks(classifier, store):
             return 1
         rc = run(classifier, store, ufm_version)
+        if rc == 0:
+            from state_mirror.watcher import prepare_watch_dirs
+
+            prepare_watch_dirs(classifier.entries)
     except Exception:
         log.exception("restore failed; refusing to start UFM on incomplete state")
         return 1
