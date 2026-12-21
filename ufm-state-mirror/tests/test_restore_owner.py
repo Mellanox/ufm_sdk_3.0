@@ -216,6 +216,72 @@ class TestRestore:
         assert _mode(target) == 0o600
 
 
+class TestPrivateBeforeTheRename:
+    def test_a_private_file_is_never_readable_under_its_name(
+        self, fake_redis, tmp_path, monkeypatch
+    ):
+        """An interrupted restore must not leave the body with the default mode."""
+        target = tmp_path / "token.json"
+        target.write_bytes(b"t")
+        os.chmod(target, 0o600)
+        classifier = _classifier(tmp_path, [{"path": "token.json", "handler": "blob"}])
+        (handler,) = _handlers(classifier, fake_redis, FakePublication())
+        assert handler.mirror().succeeded
+        target.unlink()
+        modes = []
+        real_replace = os.replace
+
+        def replace(src, dst, *args, **kwargs):
+            modes.append(_mode(src))
+            return real_replace(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "replace", replace)
+        old_umask = os.umask(0o000)
+        try:
+            assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        finally:
+            os.umask(old_umask)
+        assert modes == [0o600]
+        assert _mode(target) == 0o600
+
+    def test_a_private_sqlite_database_is_restored_private(self, fake_redis, tmp_path):
+        import sqlite3
+
+        db = tmp_path / "state.db"
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE t (v TEXT)")
+        conn.close()
+        os.chmod(db, 0o600)
+        classifier = _classifier(tmp_path, [{"path": "state.db", "handler": "sqlite"}])
+        (handler,) = _handlers(classifier, fake_redis, FakePublication())
+        assert handler.mirror().succeeded
+        db.unlink()
+        old_umask = os.umask(0o000)
+        try:
+            assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        finally:
+            os.umask(old_umask)
+        assert _mode(db) == 0o600
+
+    def test_a_bad_recorded_mode_of_a_sqlite_database_fails_restore(self, fake_redis, tmp_path):
+        import sqlite3
+
+        db = tmp_path / "state.db"
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE t (v TEXT)")
+        conn.close()
+        classifier = _classifier(tmp_path, [{"path": "state.db", "handler": "sqlite"}])
+        (handler,) = _handlers(classifier, fake_redis, FakePublication())
+        assert handler.mirror().succeeded
+        key = PREFIX + "config:state.db" + wire.META_SUFFIX
+        meta = json.loads(fake_redis.store[key])
+        meta["mode"] = 0o4755
+        fake_redis.store[key] = json.dumps(meta).encode()
+        db.unlink()
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 1
+        assert not db.exists()
+
+
 class TestFsGroupDirectories:
     """kubelet makes every directory of a volume with fsGroup setgid (0o2775)."""
 

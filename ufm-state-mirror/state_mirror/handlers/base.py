@@ -608,29 +608,32 @@ class BaseHandler:
         # The name does not contain the file's name, so a file whose name is
         # close to the filesystem's limit can still be written.
         tmp = os.path.join(directory, f".{secrets.token_hex(8)}.statemirror.tmp")
+        # The body is private until its mode and owner are set, and they are set
+        # on the temporary file, before the rename: an interrupted write never
+        # leaves a private body readable under ``path``. Without anything to
+        # apply, the file gets the default mode of the process, as before.
+        private = prev is not None or recorded is not restore_owner.NOTHING
         try:
             fd = os.open(
-                tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o666
+                tmp,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600 if private else 0o666,
             )
             with os.fdopen(fd, "wb") as f:
                 f.write(body)
                 f.flush()
                 os.fsync(f.fileno())
+                if prev is not None:
+                    # One that exists keeps the mode and owner on disk.
+                    BaseHandler._reapply_identity(f.fileno(), path, prev)
+                elif private:
+                    restore_owner.apply(f.fileno(), recorded, path, default_mode=0o644)
             os.replace(tmp, path)
         except OSError as exc:
             log.error("atomic write of %s failed: %s", path, exc)
             if os.path.lexists(tmp):
                 os.remove(tmp)
             raise
-        if prev is not None:
-            BaseHandler._reapply_identity(path, prev)
-        elif recorded is not restore_owner.NOTHING:
-            # A new file only; one that exists keeps the mode and owner on disk.
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            try:
-                restore_owner.apply(fd, recorded, path, default_mode=0o644)
-            finally:
-                os.close(fd)
 
     @staticmethod
     def _stat_or_none(path: str) -> Optional[os.stat_result]:
@@ -643,7 +646,7 @@ class BaseHandler:
             return None
 
     @staticmethod
-    def _reapply_identity(path: str, prev: os.stat_result) -> None:
+    def _reapply_identity(fd: int, path: str, prev: os.stat_result) -> None:
         """Restore the pre-existing owner/group/mode onto the freshly written file.
 
         Best-effort and guarded: ``chown`` needs root, so when not effectively
@@ -654,7 +657,7 @@ class BaseHandler:
         """
         mode = stat.S_IMODE(prev.st_mode)
         try:
-            os.chmod(path, mode)
+            os.fchmod(fd, mode)
         except OSError as exc:
             log.debug("chmod of %s to %o failed: %s", path, mode, exc)
         euid = os.geteuid() if hasattr(os, "geteuid") else -1
@@ -668,7 +671,7 @@ class BaseHandler:
             )
             return
         try:
-            os.chown(path, prev.st_uid, prev.st_gid)
+            os.fchown(fd, prev.st_uid, prev.st_gid)
         except OSError as exc:
             log.warning("chown of %s to %d:%d failed: %s", path, prev.st_uid, prev.st_gid, exc)
 

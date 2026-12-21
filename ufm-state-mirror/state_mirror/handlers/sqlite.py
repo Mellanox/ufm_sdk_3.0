@@ -229,7 +229,7 @@ class SqliteHandler(BaseHandler):
         self._verify_owner(meta, self.entry.redis_key)
         self.compare_with_manifest(self.entry.redis_key, body)
         self._verify_snapshot(body)
-        self._write_file(self.entry.path, body)
+        self._write_file(self.entry.path, body, meta)
         log.info(
             "restore: wrote %s (%d bytes) from %s",
             self.entry.path,
