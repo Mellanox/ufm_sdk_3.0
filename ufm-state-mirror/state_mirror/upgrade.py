@@ -670,6 +670,11 @@ def preflight(
     target_version = _validated_version(target_version, "target")
     if handoff_configmap == source_gv_configmap:
         raise UpgradeError("handoff and source gv.cfg ConfigMaps must be different")
+    if report_configmap and report_configmap in (handoff_configmap, source_gv_configmap):
+        raise UpgradeError(
+            f"the migration report ConfigMap {report_configmap} must differ from the "
+            "handoff and the source gv.cfg ConfigMaps"
+        )
     store.probe()
     validate_path_ownership(classifier)
     paths = preserve_paths(classifier)

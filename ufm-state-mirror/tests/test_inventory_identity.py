@@ -69,9 +69,14 @@ def _items(inv):
 
 
 class FakeConfigMaps:
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, existing=None):
         self.written = {}
         self.fail = fail
+        self.existing = existing or {}
+
+    def read_cm(self, name):
+        data = self.existing.get(name)
+        return None if data is None else {"name": name, "data": data, "binary_data": {}}
 
     def write_cm(self, name, *, labels, annotations, data, binary_data):
         if self.fail:
@@ -147,12 +152,61 @@ class TestInventory:
         assert report["taken_over_objects"] == 1
         assert report["not_covered_objects"] == 1
 
+    def test_a_configmap_that_is_not_a_report_is_not_replaced(self, store, fake_redis, caplog):
+        _old(fake_redis, "ufm:cfg:a.conf")
+        api = FakeConfigMaps(existing={"ufm-handoff": {"gv.cfg": "[Server]"}})
+        inv = inventory.run(_classifier(), store, report_configmap="ufm-handoff", configmaps=api)
+        assert inv is not None
+        assert api.written == {}
+        assert "not a migration report" in caplog.text
+
+    def test_an_earlier_report_is_replaced(self, store, fake_redis):
+        _old(fake_redis, "ufm:cfg:a.conf")
+        api = FakeConfigMaps(existing={"report": {inventory.REPORT_KEY: "{}"}})
+        inventory.run(_classifier(), store, report_configmap="report", configmaps=api)
+        assert "report" in api.written
+
+    def test_a_file_named_meta_is_old_state(self, store, fake_redis):
+        """The file ``meta`` of the directory ``ufm:tree:`` has the body key ``ufm:tree:meta``."""
+        _old(fake_redis, "ufm:tree:meta", "ufm:tree:meta" + wire.META_SUFFIX)
+        assert _items(inventory.compute(_classifier(), store)) == {
+            ("ufm:tree:", "taken over", "tree"): 1,
+        }
+
+    def test_only_ufm_keys_are_listed(self, store, monkeypatch):
+        prefixes = []
+        real = store.list_keys
+
+        def list_keys(prefix):
+            prefixes.append(prefix)
+            return real(prefix)
+
+        monkeypatch.setattr(store, "list_keys", list_keys)
+        inventory.compute(_classifier(), store)
+        assert prefixes == ["ufm:"]
+
     def test_a_report_that_cannot_be_written_does_not_stop_the_start(self, store, fake_redis):
         _old(fake_redis, "ufm:cfg:a.conf")
         inv = inventory.run(
             _classifier(), store, report_configmap="report", configmaps=FakeConfigMaps(fail=True)
         )
         assert inv is not None
+
+    def test_restore_goes_on_when_the_report_client_cannot_be_built(
+        self, store, fake_redis, monkeypatch, caplog
+    ):
+        from kubernetes import config
+
+        from state_mirror import restore
+
+        def no_credentials():
+            raise config.ConfigException("not in a cluster")
+
+        monkeypatch.setattr(config, "load_incluster_config", no_credentials)
+        monkeypatch.setenv(inventory.REPORT_CONFIGMAP_ENV, "report")
+        _old(fake_redis, "ufm:cfg:a.conf")
+        assert restore._sharing_checks(_classifier(), store) is True
+        assert "the inventory is only logged" in caplog.text
 
     def test_fail_on_uncovered_raises_only_when_something_is_uncovered(self, store, fake_redis):
         _old(fake_redis, "ufm:cfg:a.conf")

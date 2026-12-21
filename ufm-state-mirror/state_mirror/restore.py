@@ -183,12 +183,21 @@ def _sharing_checks(classifier: Classifier, store: Store) -> bool:
         report = os.environ.get(inventory.REPORT_CONFIGMAP_ENV)
         configmaps = None
         if report and inventory.applies(classifier):
-            from kubernetes import client, config
+            # The report is optional: a client that cannot be built (no
+            # Kubernetes credentials) is logged and restore goes on without it.
+            try:
+                from kubernetes import client, config
 
-            from state_mirror.k8s_client import K8sConfigMapApi, detect_namespace
+                from state_mirror.k8s_client import K8sConfigMapApi, detect_namespace
 
-            config.load_incluster_config()
-            configmaps = K8sConfigMapApi(client.CoreV1Api(), detect_namespace())
+                config.load_incluster_config()
+                configmaps = K8sConfigMapApi(client.CoreV1Api(), detect_namespace())
+            except Exception:
+                log.exception(
+                    "cannot reach Kubernetes to write the inventory to the ConfigMap %s; "
+                    "the inventory is only logged",
+                    report,
+                )
         inventory.run(
             classifier,
             store,

@@ -108,8 +108,10 @@ def applies(classifier: Classifier) -> bool:
     )
 
 
-def _is_old_body_key(key: str) -> bool:
-    if key.endswith(wire.META_SUFFIX):
+def _is_old_body_key(key: str, stored: frozenset = frozenset()) -> bool:
+    # A key that ends like a metadata key is a body when it has metadata of its
+    # own: a file named ``meta`` in a directory (``ufm:tree:meta``).
+    if key.endswith(wire.META_SUFFIX) and key + wire.META_SUFFIX not in stored:
         return False
     if key == _UPGRADE_MANIFEST_KEY or key.startswith(_IDENTITY_PREFIX):
         return False
@@ -126,7 +128,10 @@ def _group(key: str) -> str:
 
 def compute(classifier: Classifier, store: Store) -> Inventory:
     """List the old keys and the fate of each. Read only."""
-    old = sorted(key for key in store.list_keys("") if _is_old_body_key(key))
+    # Only UFM's keys: a shared Redis can hold keys of other applications,
+    # some of them not even text.
+    stored = frozenset(store.list_keys("ufm:"))
+    old = sorted(key for key in stored if _is_old_body_key(key, stored))
     counts: dict[tuple[str, str, Optional[str]], int] = {}
     for key in old:
         fate_key = _taken_over_by(classifier, key)
@@ -212,6 +217,19 @@ def _write_report(configmaps, name: str, inventory: Inventory, now) -> None:
 
     stamp = (now or _utcnow_iso)()
     try:
+        existing = configmaps.read_cm(name)
+        if existing is not None and (
+            set(existing.get("data") or {}) - {REPORT_KEY} or existing.get("binary_data")
+        ):
+            # It holds something other than a report: a mistaken name must not
+            # replace configuration.
+            log.error(
+                "not writing the inventory to the ConfigMap %s: it exists and holds data "
+                "other than %s, so it is not a migration report",
+                name,
+                REPORT_KEY,
+            )
+            return
         configmaps.write_cm(
             name,
             labels={REPORT_LABEL: "true"},

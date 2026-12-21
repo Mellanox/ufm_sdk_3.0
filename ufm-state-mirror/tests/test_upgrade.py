@@ -182,6 +182,23 @@ class TestPreflight:
                 configmaps=api,
             )
 
+    @pytest.mark.parametrize("report", ["ufm-upgrade", "ufm-gv-cfg"])
+    def test_report_cannot_overwrite_the_handoff_or_the_source(self, backend, classifier, report):
+        store, api = backend
+        api.source_gv()
+        with pytest.raises(UpgradeError, match="migration report ConfigMap"):
+            preflight(
+                classifier=classifier,
+                target_version="7.1.0",
+                handoff_configmap="ufm-upgrade",
+                source_gv_configmap="ufm-gv-cfg",
+                source_gv_key="gv.cfg",
+                store=store,
+                configmaps=api,
+                report_configmap=report,
+            )
+        assert "ufm-upgrade" not in api.objs
+
     def test_fresh_state_produces_no_upgrade_transaction(self, backend, classifier):
         store, api = backend
         transaction = _preflight(store, api, classifier)
