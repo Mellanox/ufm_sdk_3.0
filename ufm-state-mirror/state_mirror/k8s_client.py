@@ -30,8 +30,8 @@ import os
 
 log = logging.getLogger(__name__)
 
-# Timeout of the list and of the connect of a watch.
-WATCH_REQUEST_TIMEOUT_S = 10.0
+# Connection timeout for the streaming watch.
+WATCH_CONNECT_TIMEOUT_S = 10.0
 # How much longer than the watch itself its connection may stay silent.
 WATCH_READ_GRACE_S = 15.0
 
@@ -189,7 +189,7 @@ class K8sConfigMapApi:
             self._ns,
             label_selector=label_selector,
             limit=1,
-            _request_timeout=WATCH_REQUEST_TIMEOUT_S,
+            _request_timeout=CONFIGMAP_REQUEST_TIMEOUT_S,
         )
         # Returns when the answer has started; a refusal is raised here.
         response = self._api.list_namespaced_config_map(
@@ -199,7 +199,7 @@ class K8sConfigMapApi:
             timeout_seconds=int(timeout_s),
             watch=True,
             _preload_content=False,
-            _request_timeout=(WATCH_REQUEST_TIMEOUT_S, timeout_s + WATCH_READ_GRACE_S),
+            _request_timeout=(WATCH_CONNECT_TIMEOUT_S, timeout_s + WATCH_READ_GRACE_S),
         )
         try:
             yield None

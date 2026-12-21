@@ -20,6 +20,7 @@ kubernetes client is not installed.
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -156,6 +157,19 @@ def test_watch_starts_at_the_version_of_a_list(server, api):
         "timeoutSeconds": "30",
         "watch": "True",  # as the client writes it; the API server reads it as true
     }
+
+
+def test_initial_list_and_watch_have_transport_timeouts(api):
+    # A scalar float can reach the Kubernetes client but leave urllib3
+    # without a timeout. Check what the transport actually receives.
+    pool = api._api.api_client.rest_client.pool_manager
+    with patch.object(pool, "request", wraps=pool.request) as request:
+        list(api.watch_cms(SELECTOR, timeout_s=30))
+
+    listing, watch = (call.kwargs["timeout"] for call in request.call_args_list)
+    assert listing is not None
+    assert (listing.connect_timeout, listing.read_timeout) == (5, 30)
+    assert (watch.connect_timeout, watch.read_timeout) == (10, 45)
 
 
 def test_position_is_taken_before_the_watch_request_is_sent(server, api):
