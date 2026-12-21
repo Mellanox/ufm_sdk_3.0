@@ -209,10 +209,12 @@ files win over what the new image's init wrote. `/log` is not kept.
 
 **Reload and restart.** A changed classifier is read by the running sidecar and
 does not replace the pod. The annotation `state-mirror/restart-key` is a hash of
-the schema version, the deployment ID, the owner and whether the plugin has any
-publisher, so the pod is replaced for exactly the changes a reload refuses: the
-first publisher of a plugin that only had subscribers, and a changed identity.
-Adding or removing a subscriber changes the mounts and so replaces the pod too.
+the schema version, the deployment ID, the owner and the name and path of every
+publisher, so the pod is replaced when the identity changes and when a publisher
+is added, removed or moved. A moved publisher must replace the pod: its stored
+state is kept under its name, and only restore, at the next start, puts that
+state at the new path (the running sidecar refuses the move). Adding or removing
+a subscriber changes the mounts and so replaces the pod too.
 
 **File owner and mode.** A restored file gets the mode and owner recorded when it
 was published (`STATE_MIRROR_RESTORE_OWNERS` limits the owners); an imported file

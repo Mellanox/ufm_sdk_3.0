@@ -254,14 +254,28 @@ jobs:
           else
             echo "  FAIL: restart key unchanged by the first publisher"; FAIL=$((FAIL + 1))
           fi
+          # The key holds the name and path of every publisher: adding, removing
+          # or moving one replaces the pod (a reload refuses a moved stored key).
+          # The publishers of plugin_both are given in full, as in the CI values.
+          PUBS_BOTH='plugins.entries.plugin_both.publishers'
           KEY_BOTH=$(restart_key plugin-both)
-          KEY_MORE=$(restart_key plugin-both \
-            --set 'plugins.entries.plugin_both.publishers[2].name=extra' \
-            --set 'plugins.entries.plugin_both.publishers[2].path=/data/extra')
-          if [ -n "$KEY_BOTH" ] && [ "$KEY_MORE" = "$KEY_BOTH" ]; then
-            echo "  PASS: another publisher does not change the restart key"; PASS=$((PASS + 1))
+          KEY_SAME=$(restart_key plugin-both --set-json "${PUBS_BOTH}=[{\"name\":\"config\",\"path\":\"/config\",\"recursive\":true},{\"name\":\"data\",\"path\":\"/data/reports\",\"recursive\":true}]")
+          KEY_MORE=$(restart_key plugin-both --set-json "${PUBS_BOTH}=[{\"name\":\"config\",\"path\":\"/config\",\"recursive\":true},{\"name\":\"data\",\"path\":\"/data/reports\",\"recursive\":true},{\"name\":\"extra\",\"path\":\"/data/extra\"}]")
+          KEY_MOVED=$(restart_key plugin-both --set-json "${PUBS_BOTH}=[{\"name\":\"config\",\"path\":\"/config\",\"recursive\":true},{\"name\":\"data\",\"path\":\"/data/moved\",\"recursive\":true}]")
+          if [ -n "$KEY_BOTH" ] && [ "$KEY_SAME" = "$KEY_BOTH" ]; then
+            echo "  PASS: unchanged publishers keep the restart key"; PASS=$((PASS + 1))
           else
-            echo "  FAIL: restart key changed by another publisher"; FAIL=$((FAIL + 1))
+            echo "  FAIL: restart key changed with unchanged publishers"; FAIL=$((FAIL + 1))
+          fi
+          if [ -n "$KEY_MORE" ] && [ "$KEY_MORE" != "$KEY_BOTH" ]; then
+            echo "  PASS: another publisher changes the restart key"; PASS=$((PASS + 1))
+          else
+            echo "  FAIL: restart key unchanged by another publisher"; FAIL=$((FAIL + 1))
+          fi
+          if [ -n "$KEY_MOVED" ] && [ "$KEY_MOVED" != "$KEY_BOTH" ]; then
+            echo "  PASS: a moved publisher changes the restart key"; PASS=$((PASS + 1))
+          else
+            echo "  FAIL: restart key unchanged by a moved publisher"; FAIL=$((FAIL + 1))
           fi
 
           if helm template test "${CHART}" -f "${CHART}/ci-values-state-sharing.yaml" \
