@@ -935,16 +935,51 @@ class TestPaths:
         assert os.listdir(outside) == ["x"]
         assert (outside / "x").read_bytes() == b"keep"
 
-    def test_destination_that_is_a_link_is_not_followed(self, owner, views, tmp_path):
+    def test_destination_that_is_a_link_is_not_followed_and_not_replaced(
+        self, owner, views, tmp_path
+    ):
         outside = tmp_path / "outside"
         outside.mkdir()
+        (outside / "x").write_bytes(b"keep")
         os.symlink(outside, views / "conf")
 
-        _run(owner.store, views)
+        with pytest.raises(ImportFailed) as failure:
+            _run(owner.store, views)
 
-        assert os.listdir(outside) == []
-        assert not os.path.islink(views / "conf")
-        assert _snapshot(views / "conf") == _snapshot(owner.root)
+        assert failure.value.reason == subscriber.REASON_LOCAL
+        assert "is a link or a file" in str(failure.value)
+        # A pass that fails leaves the view as it is: the link is still there.
+        assert os.path.islink(views / "conf")
+        assert os.readlink(views / "conf") == str(outside)
+        assert os.listdir(outside) == ["x"]
+
+    def test_destination_that_is_a_file_is_not_replaced(self, owner, views):
+        (views / "conf").write_bytes(b"a file")
+
+        with pytest.raises(ImportFailed) as failure:
+            _run(owner.store, views)
+
+        assert failure.value.reason == subscriber.REASON_LOCAL
+        assert (views / "conf").read_bytes() == b"a file"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read any file")
+class TestUnreadableLocalFile:
+    def test_file_the_sidecar_cannot_read_is_replaced_and_the_pass_goes_on(self, owner, views):
+        _run(owner.store, views, fileMode="0200")
+        assert (views / "conf" / "a.conf").stat().st_mode & 0o777 == 0o200
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+
+        result = _run(owner.store, views, fileMode="0200")
+
+        assert "a.conf" in result.updated
+        # Every file of the view is unreadable for the sidecar: all are replaced.
+        assert result.unchanged == 0
+        # A readable mode in the classifier repairs it, with the new content.
+        _run(owner.store, views, fileMode="0644")
+        assert (views / "conf" / "a.conf").read_bytes() == b"two"
+        assert (views / "conf" / "a.conf").stat().st_mode & 0o777 == 0o644
 
 
 class TestStaging:

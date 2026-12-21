@@ -215,10 +215,19 @@ class _Pass:
         dest_fd = staging_fd = -1
         try:
             try:
-                dest_fd = _open_dir(root_fd, parts, create=True)
+                # A link or a file where the destination must be is not replaced
+                # here: nothing has been checked yet, and a pass that fails must
+                # leave the view as it is. The operator removes it.
+                dest_fd = _open_dir(root_fd, parts, create=True, replace=False)
                 staging_fd = self._open_staging(root_fd)
             except OSError as exc:
-                raise self._fail(REASON_LOCAL, f"cannot prepare the view: {exc}") from exc
+                hint = ""
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    hint = (
+                        f"; the destination {'/'.join(parts)} (or a directory above it) is a "
+                        "link or a file, not a directory, and is not replaced: remove it"
+                    )
+                raise self._fail(REASON_LOCAL, f"cannot prepare the view: {exc}{hint}") from exc
             try:
                 return self._apply(manifest, files, dest_fd, staging_fd)
             finally:
@@ -489,11 +498,19 @@ class _Pass:
 # --- local files, always by directory descriptor and never through a link ----
 
 
-def _open_dir(parent_fd: int, parts: list[str], *, create: bool, mode: int = VIEW_DIR_MODE) -> int:
+def _open_dir(
+    parent_fd: int,
+    parts: list[str],
+    *,
+    create: bool,
+    mode: int = VIEW_DIR_MODE,
+    replace: bool = True,
+) -> int:
     """Open the directory ``parts`` below ``parent_fd``; the caller closes it.
 
     With ``create``, a missing directory is made, and anything else in the way
-    (a file or a link where the manifest now has a directory) is removed.
+    (a file or a link where the manifest now has a directory) is removed, unless
+    ``replace`` is false: then it is an error and nothing in the way is touched.
     """
     fd = os.dup(parent_fd)
     try:
@@ -504,6 +521,8 @@ def _open_dir(parent_fd: int, parts: list[str], *, create: bool, mode: int = VIE
                 if not create or exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
                     raise
                 if exc.errno != errno.ENOENT:
+                    if not replace:
+                        raise
                     os.unlink(part, dir_fd=fd)
                 with suppress(FileExistsError):
                     os.mkdir(part, mode, dir_fd=fd)
@@ -515,6 +534,10 @@ def _open_dir(parent_fd: int, parts: list[str], *, create: bool, mode: int = VIE
     except Exception:
         os.close(fd)
         raise
+
+
+# The local state of a file that exists and cannot be read: matches no manifest entry.
+_UNREADABLE = (("", -1), 0)
 
 
 def _local_state(dest_fd: int, path: str) -> Optional[tuple[tuple[str, int], int]]:
@@ -532,6 +555,11 @@ def _local_state(dest_fd: int, path: str) -> Optional[tuple[tuple[str, int], int
         except OSError as exc:
             if exc.errno in (errno.ENOENT, errno.ELOOP, errno.EMLINK):
                 return None
+            if exc.errno == errno.EACCES:
+                # The sidecar cannot read what it wrote (an import fileMode
+                # without the owner's read bit). Its content cannot be checked,
+                # so the file is replaced, as often as the pass runs.
+                return _UNREADABLE
             raise
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
