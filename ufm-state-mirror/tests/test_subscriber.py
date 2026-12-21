@@ -920,6 +920,34 @@ class TestIncompleteManifest:
         _run(owner.store, views)
         assert (views / "conf" / "tree" / "sub").read_bytes() == b"now a file"
 
+    def test_file_outside_the_new_scope_leaves_the_list_even_when_it_is_gone(self, owner, views):
+        """``recursive`` turned off: no later scan reaches ``tree/sub/y``, so it goes now."""
+        _run(owner.store, views)
+        changed = Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [
+                    {
+                        "name": "conf",
+                        "root": str(owner.root),
+                        "sharedRoot": "/opt/ufm/files/conf",
+                        "members": [
+                            {"path": "a.conf", "handler": "blob"},
+                            {"path": "tree", "handler": "directory", "recursive": False},
+                        ],
+                    }
+                ],
+            }
+        )
+        owner.mirror.reload(changed)
+        (owner.root / "tree" / "sub" / "y").unlink()  # no watcher event
+        owner.mirror.full_scan()
+
+        manifest = read_manifest(owner.store, UFM, "conf")
+        assert sorted(manifest.files) == ["a.conf", "tree/x"]
+
     def test_member_removed_by_a_reload_leaves_the_manifest_at_once(self, owner, views):
         _run(owner.store, views)
         changed = Classifier.from_dict(

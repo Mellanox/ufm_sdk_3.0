@@ -1094,7 +1094,13 @@ class Publisher:
         for p in state.stale:
             if not (p.startswith(below) if entry.is_directory else p == path):
                 continue
-            local = os.path.join(entry.path, p[len(below) :]) if entry.is_directory else entry.path
+            rest = p[len(below) :]
+            if entry.is_directory and not entry.recursive and "/" in rest:
+                # The member no longer reaches this path: later scans skip it,
+                # so its listing must go now, whether or not the file exists.
+                gone.append(p)
+                continue
+            local = os.path.join(entry.path, rest) if entry.is_directory else entry.path
             if not os.path.lexists(local):
                 # Nothing was published for it and its file is not there: a
                 # deletion nobody observed. The listing (and the body it points
