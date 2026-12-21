@@ -341,13 +341,15 @@ class _Pass:
         if self._guard is not None:
             self._changing.enter_context(self._guard())
         try:
+            removed: list[str] = []
             for path in created + updated:
-                _place(staging_fd, self._staged[path], dest_fd, path)
+                removed += _place(staging_fd, self._staged[path], dest_fd, path)
             for path in remode:
                 _chmod(dest_fd, path, self._mode(files[path]))
             # An incomplete manifest leaves out files the owner could not
             # publish; they may well exist. Nothing is removed on its word.
-            removed = _remove_unlisted(dest_fd, set(files)) if manifest.complete else []
+            if manifest.complete:
+                removed += _remove_unlisted(dest_fd, set(files))
         except OSError as exc:
             raise self._fail(REASON_LOCAL, f"cannot update the view: {exc}") from exc
 
@@ -580,16 +582,19 @@ def _open_dir(
     create: bool,
     mode: int = VIEW_DIR_MODE,
     replace: bool = True,
+    removed: Optional[list[str]] = None,
 ) -> int:
     """Open the directory ``parts`` below ``parent_fd``; the caller closes it.
 
     With ``create``, a missing directory is made, and anything else in the way
     (a file or a link where the manifest now has a directory) is removed, unless
     ``replace`` is false: then it is an error and nothing in the way is touched.
+    A file that is removed this way is appended to ``removed``, by its path
+    below ``parent_fd``.
     """
     fd = os.dup(parent_fd)
     try:
-        for part in parts:
+        for depth, part in enumerate(parts):
             try:
                 next_fd = os.open(part, _DIR_FLAGS, dir_fd=fd)
             except OSError as exc:
@@ -599,6 +604,8 @@ def _open_dir(
                     if not replace:
                         raise
                     os.unlink(part, dir_fd=fd)
+                    if removed is not None:
+                        removed.append("/".join(parts[: depth + 1]))
                 with suppress(FileExistsError):
                     os.mkdir(part, mode, dir_fd=fd)
                 next_fd = os.open(part, _DIR_FLAGS, dir_fd=fd)
@@ -651,10 +658,16 @@ def _local_state(dest_fd: int, path: str) -> Optional[tuple[tuple[str, int], int
         os.close(parent_fd)
 
 
-def _place(staging_fd: int, staged: str, dest_fd: int, path: str) -> None:
-    """Rename one staged file to ``path`` in the view."""
+def _place(staging_fd: int, staged: str, dest_fd: int, path: str) -> list[str]:
+    """Rename one staged file to ``path`` in the view.
+
+    Returns the files that had to be removed to make room for it: a file where a
+    directory of the path must be, or the files below a directory where the file
+    now goes.
+    """
     parts = _split(path)
-    parent_fd = _open_dir(dest_fd, parts[:-1], create=True)
+    removed: list[str] = []
+    parent_fd = _open_dir(dest_fd, parts[:-1], create=True, removed=removed)
     try:
         name = parts[-1]
         with suppress(FileNotFoundError):
@@ -662,8 +675,9 @@ def _place(staging_fd: int, staged: str, dest_fd: int, path: str) -> None:
             if stat.S_ISDIR(info.st_mode):
                 # The owner replaced a directory by a file. Nothing below it is
                 # listed any more: a manifest cannot list a path as both.
-                _remove_tree(parent_fd, name)
+                removed += _remove_tree(parent_fd, name, path + "/")
         os.replace(staged, name, src_dir_fd=staging_fd, dst_dir_fd=parent_fd)
+        return removed
     finally:
         os.close(parent_fd)
 
@@ -691,21 +705,26 @@ def _entries(dir_fd: int) -> Iterator[tuple[str, bool]]:
         yield name, stat.S_ISDIR(info.st_mode)
 
 
-def _remove_tree(parent_fd: int, name: str) -> None:
+def _remove_tree(parent_fd: int, name: str, prefix: str = "") -> list[str]:
+    """Remove the directory ``name`` and what is below it; return the files that were."""
     fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
     try:
-        _empty_dir(fd)
+        removed = _empty_dir(fd, prefix)
     finally:
         os.close(fd)
     os.rmdir(name, dir_fd=parent_fd)
+    return removed
 
 
-def _empty_dir(dir_fd: int) -> None:
+def _empty_dir(dir_fd: int, prefix: str = "") -> list[str]:
+    removed: list[str] = []
     for name, is_dir in _entries(dir_fd):
         if is_dir:
-            _remove_tree(dir_fd, name)
+            removed += _remove_tree(dir_fd, name, prefix + name + "/")
         else:
             os.unlink(name, dir_fd=dir_fd)
+            removed.append(prefix + name)
+    return removed
 
 
 def _remove_unlisted(dest_fd: int, listed: set[str], prefix: str = "") -> list[str]:

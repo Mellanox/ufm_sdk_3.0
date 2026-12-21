@@ -553,6 +553,28 @@ def _counts(sub):
     return status.files_written_total, status.files_unchanged_total, status.files_removed_total
 
 
+class TestRemovedCounter:
+    def test_files_removed_to_make_room_for_a_replacement_are_counted(self, owner, views):
+        sub = _subscriber(owner.store, views)
+        sub.run_once(now=0.0)
+        written, _unchanged, removed = _counts(sub)
+
+        # The owner lists "tree/x/deep" where "tree/x" was a file: the file goes
+        # to make room for the directory.
+        def nest(manifest):
+            manifest.files["tree/x/deep"] = manifest.files.pop("tree/x")
+            manifest.files["tree/x/deep"].key = PREFIX + "tree/x"
+            manifest.revision += 1
+
+        _rewrite_manifest(owner.store, nest)
+        _rewrite_body(owner.store, "tree/x", path="tree/x/deep")
+        sub.run_once(now=POLL)
+
+        assert (views / "conf" / "tree" / "x" / "deep").read_bytes() == b"xx"
+        new_written, _unchanged, new_removed = _counts(sub)
+        assert (new_written, new_removed) == (written + 1, removed + 1)
+
+
 class TestIntervals:
     def test_intervals_come_from_the_environment(self, owner, views, monkeypatch):
         monkeypatch.setenv("STATE_MIRROR_IMPORT_POLL_SECONDS", "7.5")
