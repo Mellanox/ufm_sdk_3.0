@@ -1087,9 +1087,18 @@ class Publisher:
             return
         path = entry.export_path
         below = "" if path == "." else path.rstrip("/") + "/"
-        gone = [
-            p for p in state.stale if (p.startswith(below) if entry.is_directory else p == path)
-        ]
+        gone = []
+        for p in state.stale:
+            if not (p.startswith(below) if entry.is_directory else p == path):
+                continue
+            local = os.path.join(entry.path, p[len(below) :]) if entry.is_directory else entry.path
+            if not os.path.lexists(local):
+                # Nothing was published for it and its file is not there: a
+                # deletion nobody observed. The listing (and the body it points
+                # at) stays until the file is published again or its deletion
+                # is confirmed, so the next pod still restores it.
+                continue
+            gone.append(p)
         for p in gone:
             state.stale.discard(p)
             if state.files.pop(p, None) is not None:

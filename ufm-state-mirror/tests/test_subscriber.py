@@ -794,6 +794,36 @@ class TestIncompleteManifest:
         assert (sorted(manifest.files), manifest.complete) == (["a.conf", "tree/x"], True)
         assert _run(owner.store, views).removed == ("tree/sub/y",)
 
+    def test_file_that_vanished_unobserved_after_a_reload_stays_listed(self, owner, views):
+        """A listed file whose source is gone, with no delete seen, is not dropped."""
+        _run(owner.store, views)
+        changed = Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [
+                    {
+                        "name": "conf",
+                        "root": str(owner.root),
+                        "sharedRoot": "/opt/ufm/files/conf",
+                        "members": [
+                            {"path": "a.conf", "handler": "blob"},
+                            {"path": "tree", "handler": "directory", "recursive": False},
+                        ],
+                    }
+                ],
+            }
+        )
+        owner.mirror.reload(changed)
+        (owner.root / "tree" / "x").unlink()  # no watcher event: nobody saw it
+        owner.mirror.full_scan()
+
+        manifest = read_manifest(owner.store, UFM, "conf")
+        # tree/sub/y is out of the member's scope and leaves; tree/x is only
+        # missing, so the next pod can still restore it from its stored body.
+        assert sorted(manifest.files) == ["a.conf", "tree/x"]
+
     def test_member_removed_by_a_reload_leaves_the_manifest_at_once(self, owner, views):
         _run(owner.store, views)
         changed = Classifier.from_dict(
