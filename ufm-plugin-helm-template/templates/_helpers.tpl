@@ -239,7 +239,9 @@ chart-wide redis.external values.
 {{- $username := $own.username | default $ext.username -}}
 {{- $secret := $own.existingSecret | default $ext.existingSecret -}}
 {{- $secretKey := $ext.existingSecretPasswordKey | default "redis-password" -}}
-{{- if $own.existingSecret }}{{- $secretKey = $own.existingSecretPasswordKey | default "redis-password" }}{{- end -}}
+{{- /* A plugin's own key also applies to the chart-wide Secret, which can hold
+       one password per Redis user. */ -}}
+{{- if $own.existingSecret }}{{- $secretKey = $own.existingSecretPasswordKey | default "redis-password" }}{{- else }}{{- $secretKey = $own.existingSecretPasswordKey | default $secretKey }}{{- end -}}
 - name: STATE_MIRROR_BACKEND
   value: {{ $sm.backend | quote }}
 {{- if eq $sm.backend "configmap" }}

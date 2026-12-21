@@ -172,6 +172,18 @@ renders "the restore container may run as root" "runAsNonRoot: false" \
 renders "a sidecar with a plugin UID stays non-root" "runAsUser: 1000$" \
   --set-json 'podSecurityContext={"runAsNonRoot":true,"runAsUser":1000}' --set stateMirror.runAsUser=1000
 
+echo "--- the Redis password of a plugin"
+renders "a plugin's key applies to the chart-wide Secret" "key: ndt-password$" \
+  --set stateMirror.backend=redis --set redis.external.host=r --set redis.external.existingSecret=redis-users \
+  --set plugins.entries.plugin_subs.stateMirror.redis.username=ndt \
+  --set plugins.entries.plugin_subs.stateMirror.redis.existingSecretPasswordKey=ndt-password
+
+echo "--- the Role of a plugin"
+renders "an own classifier may import: its Role can watch" \
+  'verbs: \["get", "list", "watch",' -s templates/plugin-state-mirror-rbac.yaml \
+  --set plugins.entries.plugin_subs.stateMirror.classifierConfigMap=mine \
+  --set-json "${SUBS}=[]" --set-json 'plugins.entries.plugin_both.enabled=false'
+
 echo ""
 echo "Validation rules: ${PASS} passed, ${FAIL} failed"
 [ "${FAIL}" -eq 0 ]

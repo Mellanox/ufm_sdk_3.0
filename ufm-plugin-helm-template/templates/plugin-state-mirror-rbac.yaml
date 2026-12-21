@@ -18,6 +18,8 @@ users.
 {{- $saName := include "ufm-plugin.stateMirror.serviceAccountName" (dict "root" $ "k8sName" $k8sName) }}
 {{- $importing := false }}
 {{- range $plugin.subscribers }}{{- $importing = true }}{{- end }}
+{{- /* An own classifier can have imports that Helm does not see. */}}
+{{- if ($plugin.stateMirror | default dict).classifierConfigMap }}{{- $importing = true }}{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -42,7 +44,8 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     {{- if $importing }}
-    {{- /* An importing sidecar watches the manifests of the exports it imports. */}}
+    {{- /* An importing sidecar watches the manifests of the exports it imports
+           (with an own classifier, it may import). */}}
     verbs: ["get", "list", "watch", "create", "update", "delete"]
     {{- else }}
     verbs: ["get", "list", "create", "update", "delete"]
