@@ -439,8 +439,13 @@ class _Pass:
         return fd
 
     def _mode(self, entry: ManifestFile) -> int:
+        """Permission bits of an imported file: never setuid, setgid or sticky.
+
+        The sidecar can run as root, and on the ConfigMap backend any StateMirror
+        account in the namespace can rewrite another owner's manifest.
+        """
         mode = self.imported.file_mode
-        return stat.S_IMODE(entry.mode if mode is None else mode)
+        return (entry.mode if mode is None else mode) & 0o777
 
     # --- backend ---------------------------------------------------------
 

@@ -289,9 +289,9 @@ class DirectoryHandler(BaseHandler):
                     )
                     continue
                 try:
-                    body = self._read_file_nofollow(relpath)
+                    body, status = self._read_file_nofollow(relpath)
                     key = self._key_for_rel(relpath)
-                    if self._ship(key, body, full, child=relpath):
+                    if self._ship(key, body, full, child=relpath, status=status):
                         log.info("mirror: shipped %s -> %s", full, key)
                         writes += 1
                     else:
@@ -304,19 +304,22 @@ class DirectoryHandler(BaseHandler):
             failures.append(exc)
         return MirrorResult(writes=writes, reads=reads, failures=tuple(failures))
 
-    def _read_file_nofollow(self, relpath: str) -> bytes:
-        """Read one regular child without following any path component."""
+    def _read_file_nofollow(self, relpath: str) -> tuple[bytes, os.stat_result]:
+        """Read one regular child without following any path component.
+
+        Returns the body and the ``fstat`` of the descriptor it was read from.
+        """
         parent_fd, name = self._open_parent(relpath, create=False)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = -1
         try:
             fd = os.open(name, flags, dir_fd=parent_fd)
-            mode = os.fstat(fd).st_mode
-            if not stat.S_ISREG(mode):
+            status = os.fstat(fd)
+            if not stat.S_ISREG(status.st_mode):
                 raise OSError(f"refusing to mirror non-regular file: {relpath}")
             with os.fdopen(fd, "rb") as fh:
                 fd = -1
-                return fh.read()
+                return fh.read(), status
         finally:
             if fd >= 0:
                 os.close(fd)

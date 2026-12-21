@@ -306,8 +306,8 @@ class BaseHandler:
         if not path_exists(self.entry.path):
             log.debug("mirror: %s does not exist yet, skipping", self.entry.path)
             return MirrorResult()
-        body, mode = self._read_file_and_mode(self.entry.path)
-        sent = self._ship(self.entry.redis_key, body, self.entry.path, mode=mode)
+        body, status = self._read_file_and_status(self.entry.path)
+        sent = self._ship(self.entry.redis_key, body, self.entry.path, status=status)
         if sent:
             log.info(
                 "mirror: shipped %s (%d bytes) -> %s",
@@ -361,25 +361,26 @@ class BaseHandler:
         body: bytes,
         fs_path: str,
         child: Optional[str] = None,
-        mode: Optional[int] = None,
+        status: Optional[os.stat_result] = None,
     ) -> bool:
         """Write ``body`` if it changed and report the file to the publisher.
 
-        ``child`` is the path below a directory entry. ``mode`` is the
-        permission bits of the file ``body`` was read from, when the caller
-        took them from the descriptor it read. Returns whether a body was
+        ``child`` is the path below a directory entry. ``status`` is the
+        ``fstat`` of the descriptor ``body`` was read from, so the mode and
+        owner describe the same file as the body even when the path is
+        removed or replaced after the read. Returns whether a body was
         written. The file is reported whether or not it changed, so the export
         manifest lists every file that is in the backend.
         """
         if self.publication is None:
             return self._push_if_changed(key, body)
-        # A single file is read through a symlink, so its mode and owner are
-        # taken through the symlink too: the link's own say nothing about the
-        # file. A directory child is never a symlink.
-        status = os.stat(fs_path) if child is None else os.lstat(fs_path)
-        if mode is None:
-            # No descriptor to ask (a SQLite snapshot is taken by path).
-            mode = stat.S_IMODE(status.st_mode)
+        if status is None:
+            # No descriptor to ask (a SQLite snapshot is taken by path). A
+            # single file is read through a symlink, so its mode and owner are
+            # taken through the symlink too: the link's own say nothing about
+            # the file.
+            status = os.stat(fs_path)
+        mode = stat.S_IMODE(status.st_mode)
         file = PublishedFile(
             export=self.entry.export,
             path=self.export_path_of(child),
@@ -409,7 +410,9 @@ class BaseHandler:
                 info = os.lstat(os.path.join(self.entry.path, rel))
             except OSError:
                 return ()
-            found.append((rel, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid))
+            # Only the permission bits: a volume with fsGroup has setgid
+            # directories, and restore refuses any bit above 0o777.
+            found.append((rel, stat.S_IMODE(info.st_mode) & 0o777, info.st_uid, info.st_gid))
         return tuple(found)
 
     def export_path_of(self, child: Optional[str] = None) -> str:
@@ -563,16 +566,16 @@ class BaseHandler:
         self.store.put(key, body, meta)
 
     @staticmethod
-    def _read_file_and_mode(path: str) -> tuple[bytes, int]:
-        """Content and permission bits of ``path``, from one open descriptor.
+    def _read_file_and_status(path: str) -> tuple[bytes, os.stat_result]:
+        """Content and ``fstat`` of ``path``, from one open descriptor.
 
         Both describe the same file even when ``path`` is a symlink, or is
-        replaced while it is read.
+        replaced or removed while it is read.
         """
         try:
             with open(path, "rb") as f:
-                mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
-                return f.read(), mode
+                status = os.fstat(f.fileno())
+                return f.read(), status
         except OSError as exc:
             log.error("read of %s failed: %s", path, exc)
             raise

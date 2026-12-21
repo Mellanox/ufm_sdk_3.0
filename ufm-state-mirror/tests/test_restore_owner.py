@@ -216,6 +216,82 @@ class TestRestore:
         assert _mode(target) == 0o600
 
 
+class TestFsGroupDirectories:
+    """kubelet makes every directory of a volume with fsGroup setgid (0o2775)."""
+
+    def test_the_setgid_bit_of_a_directory_is_not_recorded(self, fake_redis, tmp_path):
+        (tmp_path / "plugins" / "sub").mkdir(parents=True)
+        os.chmod(tmp_path / "plugins" / "sub", 0o2775)
+        if not os.stat(tmp_path / "plugins" / "sub").st_mode & stat.S_ISGID:
+            pytest.skip("this file system does not keep the setgid bit of a directory")
+        (tmp_path / "plugins" / "sub" / "file").write_bytes(b"x")
+        classifier = _classifier(
+            tmp_path, [{"path": "plugins", "handler": "directory", "recursive": True}]
+        )
+        (handler,) = _handlers(classifier, fake_redis, FakePublication())
+        assert handler.mirror().succeeded
+        assert _meta(fake_redis, "plugins/sub/file")["dirs"]["sub"]["mode"] == 0o775
+
+    @pytest.mark.parametrize("exists", [True, False])
+    def test_a_recorded_setgid_directory_is_restored_without_the_bit(
+        self, fake_redis, tmp_path, exists
+    ):
+        """An export published before the bit was masked records it."""
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        _set_meta(
+            fake_redis,
+            "plugins/secret/cv_credentials",
+            dirs={"secret": {"mode": 0o2775, "uid": os.getuid(), "gid": os.getgid()}},
+        )
+        if exists:
+            os.unlink(tmp_path / "plugins" / "secret" / "cv_credentials")
+        else:
+            _wipe(tmp_path)
+
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        assert (tmp_path / "plugins" / "secret" / "cv_credentials").read_bytes() == b"token"
+        if not exists:
+            assert _mode(tmp_path / "plugins" / "secret") == 0o775
+
+    def test_a_setuid_directory_is_still_refused(self, fake_redis, tmp_path):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        _set_meta(
+            fake_redis,
+            "plugins/secret/cv_credentials",
+            dirs={"secret": {"mode": 0o6775, "uid": 0, "gid": 0}},
+        )
+        _wipe(tmp_path)
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 1
+
+
+class TestFileRemovedDuringScan:
+    def test_mode_and_owner_come_from_the_descriptor_that_was_read(self, fake_redis, tmp_path):
+        """The application removes a file after the handler read it."""
+        (tmp_path / "plugins").mkdir()
+        (tmp_path / "plugins" / "gone").write_bytes(b"body")
+        os.chmod(tmp_path / "plugins" / "gone", 0o640)
+        (tmp_path / "plugins" / "kept").write_bytes(b"kept")
+        classifier = _classifier(tmp_path, [{"path": "plugins", "handler": "directory"}])
+        publication = FakePublication()
+        (handler,) = _handlers(classifier, fake_redis, publication)
+        real_read = handler._read_file_nofollow
+
+        def read_then_remove(relpath):
+            result = real_read(relpath)
+            if relpath == "gone":
+                os.unlink(tmp_path / "plugins" / "gone")
+            return result
+
+        handler._read_file_nofollow = read_then_remove
+        result = handler.mirror()
+
+        assert result.succeeded
+        published = {file.path: file for file in publication.files}
+        assert published["plugins/gone"].mode == 0o640
+        assert published["plugins/gone"].uid == os.getuid()
+        assert "plugins/kept" in published
+
+
 class TestRefusedValues:
     @pytest.mark.parametrize(
         ("field", "value", "text"),

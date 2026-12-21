@@ -678,11 +678,15 @@ the view and its checkpoint; a new pod starts with neither. A checkpoint that
 cannot be read, or that belongs to another owner, export or destination,
 counts as none: the next pass compares every file, which is always safe.
 
-A manifest with a lower (epoch, revision) than the checkpoint is not applied,
-not by a full check either. The import reports `stale_manifest` and the view
-keeps its last good copy. This is what happens when the owner's state in the
-backend was lost and the owner started again from a low number; the view
-follows the owner again after its volume is replaced (a new pod).
+A manifest with a lower (epoch, revision) than the checkpoint is not applied
+at once, not by a full check either: it may come from an old copy of the owner
+that has not stopped yet. The import reports `stale_manifest` and the view
+keeps its last good copy. When the manifest is still older after
+`STATE_MIRROR_IMPORT_STALE_RESET_SECONDS` (default 300), the owner's state in
+the backend was lost and the owner started again from a low number (the
+backend was flushed, or the owner was installed again). The import then starts
+over from that manifest, as on its first check, and the checkpoint moves back
+to it.
 
 ## Migration from an `entries` classifier
 
@@ -754,6 +758,7 @@ exports:
 | `STATE_MIRROR_DELETE_GRACE_SECONDS` | `10` | Time between a file leaving its export manifest and the delete of its stored body. |
 | `STATE_MIRROR_IMPORT_POLL_SECONDS` | `2` | How often the manifest of each import is read to find a change. |
 | `STATE_MIRROR_IMPORT_RECONCILE_SECONDS` | `60` | How often every file of each view is compared with its manifest. |
+| `STATE_MIRROR_IMPORT_STALE_RESET_SECONDS` | `300` | How long a manifest older than the one applied is refused before the import starts over from it (the owner's backend state was lost). |
 | `STATE_MIRROR_IMPORT_EVENTS` | `auto` | `auto`: hear of a new manifest from the backend, sooner than the poll. `off`: poll only. |
 | `POD_UID` | `$HOSTNAME` | Written to the publisher record, to tell which pod holds the epoch. |
 | `STATE_MIRROR_VIEW_ROOTS` | _(none)_ | Directories an import may write its view below, separated by `:`. The chart sets it to the volumes it mounts for imports. Without it every import is refused. |

@@ -215,6 +215,28 @@ class TestImport:
         modes = {mode for _digest, mode in _snapshot(views / "conf").values()}
         assert modes == {0o444}
 
+    @pytest.mark.parametrize("special", [0o4000, 0o2000, 0o1000])
+    def test_setuid_setgid_and_sticky_bits_never_reach_the_view(self, owner, views, special):
+        """A rewritten manifest asks for them; the root sidecar must not apply them."""
+
+        def add_bit(manifest):
+            for name, entry in list(manifest.files.items()):
+                manifest.files[name] = dataclasses.replace(entry, mode=entry.mode | special)
+
+        _rewrite_manifest(owner.store, add_bit)
+        _run(owner.store, views)
+
+        modes = {mode for _digest, mode in _snapshot(views / "conf").values()}
+        assert modes
+        assert all(mode & 0o7000 == 0 for mode in modes)
+        assert stat.S_IMODE(os.stat(views / "conf" / "a.conf").st_mode) == 0o640
+
+    def test_setuid_file_mode_of_the_import_is_not_applied(self, owner, views):
+        _run(owner.store, views, fileMode="4755")
+
+        modes = {mode for _digest, mode in _snapshot(views / "conf").values()}
+        assert modes == {0o755}
+
     def test_second_pass_changes_nothing(self, owner, views):
         _run(owner.store, views)
         before = {p: os.stat(views / "conf" / p).st_ino for p in _snapshot(views / "conf")}

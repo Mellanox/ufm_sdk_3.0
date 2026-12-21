@@ -20,7 +20,9 @@ Restore runs as root, and on the ConfigMap backend any StateMirror account in
 the namespace can rewrite another owner's metadata. So a stored value is
 checked before it is applied, and a value that fails is refused, never applied:
 
-* the mode has no setuid, setgid or sticky bit and no bit above ``0o777``;
+* the mode has no setuid, setgid or sticky bit and no bit above ``0o777``
+  (the setgid bit of a directory is dropped, not refused: a volume with
+  ``fsGroup`` sets it on every directory);
 * ``uid`` and ``gid`` are whole numbers in the range of a Linux id;
 * when ``STATE_MIRROR_RESTORE_OWNERS`` is set, the pair is in that list.
 
@@ -32,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 from dataclasses import dataclass
 from typing import Optional
 
@@ -114,9 +117,15 @@ def for_dir(meta: wire.Meta, relpath: str, where: str, allowed) -> Recorded:
     item = (meta.dirs or {}).get(relpath)
     if item is None:
         return NOTHING
+    mode = item.get("mode")
+    if isinstance(mode, int):
+        # On a volume with fsGroup every directory has the setgid bit, and an
+        # export published before it was masked records it. It is dropped,
+        # never applied: kubelet sets it again where it belongs.
+        mode &= ~stat.S_ISGID
     return check(
         f"{where} (directory {relpath})",
-        item.get("mode"),
+        mode,
         item.get("uid"),
         item.get("gid"),
         allowed,

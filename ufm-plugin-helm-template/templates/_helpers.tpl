@@ -377,11 +377,19 @@ name, k8sName, plugin.
   ports:
     - name: state-mirror
       containerPort: {{ $sm.metricsPort }}
+  {{- /* /ready waits for every required import, and the plugin container
+         starts after it: the owner may not have published yet. That wait gets
+         its own probe, so that kubelet does not restart the sidecar into
+         CrashLoopBackOff while it is spent. */}}
+  {{- $requiredImport := false -}}
+  {{- range .plugin.subscribers -}}
+  {{- if .required -}}{{- $requiredImport = true -}}{{- end -}}
+  {{- end }}
   startupProbe:
     httpGet:
       path: /ready
       port: {{ $sm.metricsPort }}
-    {{- toYaml $sm.startupProbe | nindent 4 }}
+    {{- toYaml (ternary $sm.requiredImportStartupProbe $sm.startupProbe $requiredImport) | nindent 4 }}
   livenessProbe:
     httpGet:
       path: /healthz

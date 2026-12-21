@@ -1323,6 +1323,80 @@ class TestCheckpoint:
         assert _status(restarted).failure == subscriber_loop.REASON_STALE_MANIFEST
         assert _snapshot(views / "conf") == before
 
+    def test_owner_that_started_again_is_followed_after_the_stale_reset_time(self, owner, views):
+        """The backend was flushed: the owner publishes from epoch 1 again, for good."""
+        clock = [1000.0]
+        classifier, _imported = _plugin(views)
+        sub = Subscriber(
+            classifier,
+            owner.store,
+            poll_interval_s=POLL,
+            reconcile_interval_s=FULL,
+            stale_reset_after_s=300.0,
+            monotonic=lambda: clock[0],
+            sleep=lambda _seconds: None,
+        )
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        sub.run_once(now=0.0)
+        applied = _status(sub).applied
+
+        def started_again(manifest):
+            manifest.epoch = applied[0] - 1
+            manifest.revision = 1
+            del manifest.files["tree/x"]
+
+        _rewrite_manifest(owner.store, started_again)
+        sub.run_once(now=POLL)
+        clock[0] += 299.0
+        sub.run_once(now=2 * POLL)
+        assert _status(sub).failure == subscriber_loop.REASON_STALE_MANIFEST
+        assert (views / "conf" / "tree" / "x").exists()
+
+        clock[0] += 1.0
+        sub.run_once(now=3 * POLL)
+
+        status = _status(sub)
+        assert status.failure is None
+        assert status.applied == (applied[0] - 1, 1)
+        assert not (views / "conf" / "tree" / "x").exists()
+        assert (_checkpoint(views)["epoch"], _checkpoint(views)["revision"]) == (applied[0] - 1, 1)
+
+        # Its next revisions are newer than the new checkpoint and go in at once.
+        _rewrite_manifest(owner.store, lambda manifest: setattr(manifest, "revision", 2))
+        sub.run_once(now=4 * POLL)
+        assert _status(sub).applied == (applied[0] - 1, 2)
+
+    def test_a_newer_manifest_restarts_the_stale_reset_time(self, owner, views):
+        clock = [1000.0]
+        classifier, _imported = _plugin(views)
+        sub = Subscriber(
+            classifier,
+            owner.store,
+            poll_interval_s=POLL,
+            reconcile_interval_s=FULL,
+            stale_reset_after_s=300.0,
+            monotonic=lambda: clock[0],
+            sleep=lambda _seconds: None,
+        )
+        (owner.root / "a.conf").write_bytes(b"two")
+        owner.publish()
+        sub.run_once(now=0.0)
+        applied = _status(sub).applied
+        _rewrite_manifest(owner.store, lambda manifest: setattr(manifest, "revision", 1))
+        sub.run_once(now=POLL)
+        clock[0] += 200.0
+        _rewrite_manifest(owner.store, lambda manifest: setattr(manifest, "revision", applied[1]))
+        sub.run_once(now=2 * POLL)
+        assert _status(sub).failure is None
+        _rewrite_manifest(owner.store, lambda manifest: setattr(manifest, "revision", 1))
+        sub.run_once(now=3 * POLL)
+        clock[0] += 200.0
+        sub.run_once(now=4 * POLL)
+
+        assert _status(sub).failure == subscriber_loop.REASON_STALE_MANIFEST
+        assert _status(sub).applied == applied
+
     def test_new_pod_has_no_checkpoint_and_applies_what_it_finds(self, owner, views, tmp_path):
         (owner.root / "a.conf").write_bytes(b"two")
         owner.publish()

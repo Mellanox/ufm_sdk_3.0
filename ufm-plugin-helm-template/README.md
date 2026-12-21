@@ -177,6 +177,12 @@ plugins:
           fileMode: "0444"          # optional; a quoted string
 ```
 
+A `required` import holds the start of the plugin container until the import is
+in sync. While it waits, the sidecar's startup probe is
+`stateMirror.requiredImportStartupProbe` (default: 24 hours) and not
+`stateMirror.startupProbe`, so the sidecar is not restarted while the owner has
+not published yet.
+
 **Publisher.** `path` must be `/config`, `/data` or inside one: they are the
 only volumes the plugin and the StateMirror containers share. Its place in UFM's
 files tree (the claim) is `conf/plugins/<name>` or `data/plugins/<name>`
