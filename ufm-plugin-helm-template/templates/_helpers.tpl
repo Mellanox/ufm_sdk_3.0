@@ -106,7 +106,9 @@ values). Arguments: root, name, k8sName, plugin.
 {{- end -}}
 {{- /* 14: two plugin names that give one Kubernetes name would share one owner */ -}}
 {{- range $other, $otherPlugin := $root.Values.plugins.entries -}}
-{{- if and (ne $other $name) (eq ($other | replace "_" "-") $k8sName) -}}
+{{- /* Only an entry that gets a workload, as in the Deployment template. */ -}}
+{{- $otherEnabled := true -}}{{- if hasKey $otherPlugin "enabled" -}}{{- $otherEnabled = $otherPlugin.enabled -}}{{- end -}}
+{{- if and $otherEnabled $otherPlugin.image $otherPlugin.tag (ne $other $name) (eq ($other | replace "_" "-") $k8sName) -}}
 {{- fail (printf "plugin %s: the plugin names %q and %q give the same Kubernetes name %q" $name $name $other $k8sName) -}}
 {{- end -}}
 {{- end -}}
@@ -158,6 +160,10 @@ values). Arguments: root, name, k8sName, plugin.
 {{- $mount := toString $sub.mountPath -}}
 {{- if not (regexMatch "^/[^\\s]*[^/\\s]$" $mount) -}}
 {{- fail (printf "plugin %s: subscribers[%d] (%s): mountPath %q must be an absolute path without a trailing \"/\"" $name $i $sub.name $mount) -}}
+{{- end -}}
+{{- /* The overlap checks compare strings: "/opt/../config" is /config. */ -}}
+{{- if ne (clean $mount) $mount -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s): mountPath %q must be a clean path, without \".\", \"..\" or \"//\" (it is %q)" $name $i $sub.name $mount (clean $mount)) -}}
 {{- end -}}
 {{- range $volume := list "/config" "/data" "/log" -}}
 {{- if or (eq $mount $volume) (hasPrefix (printf "%s/" $volume) $mount) (hasPrefix (printf "%s/" $mount) $volume) -}}

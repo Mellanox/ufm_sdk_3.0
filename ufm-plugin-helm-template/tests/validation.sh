@@ -118,6 +118,11 @@ bad "metrics port is an extra plugin port" "also a port of the plugin" \
 bad "two plugin names, one Kubernetes name" "give the same Kubernetes name" \
   --set-json 'plugins.entries.plugin-subs={"image":"x","tag":"1","port":8090}'
 
+echo "--- a mountPath is compared as a clean path"
+bad "mountPath through .." "must be a clean path" --set-json "${SUBS}=[$(sub a /opt/../config)]"
+bad "mountPath with ." "must be a clean path" --set-json "${SUBS}=[$(sub a /opt/./a)]"
+bad "mountPath with //" "must be a clean path" --set-json "${SUBS}=[$(sub a /opt//a)]"
+
 echo "--- the rules also run with an own classifier ConfigMap"
 bad "duplicate subscriber with an own classifier" "is used twice" \
   --set plugins.entries.plugin_subs.stateMirror.classifierConfigMap=mine \
@@ -128,6 +133,8 @@ bad "overlapping mounts with an own classifier" "overlaps the mountPath" \
 
 echo "--- valid values still render"
 good "the CI values"
+good "a disabled entry with the same Kubernetes name" \
+  --set-json 'plugins.entries.plugin-subs={"image":"x","tag":"1","enabled":false}'
 good "sibling mountPaths" --set-json "${SUBS}=[$(sub a /opt/a),$(sub b /opt/ab)]"
 good "a mountPath next to a volume name" --set-json "${SUBS}=[$(sub a /configs),$(sub b /database)]"
 good "sibling publisher paths" --set-json "${PUBS}=[$(pub x /data/a),$(pub y /data/ab)]"
