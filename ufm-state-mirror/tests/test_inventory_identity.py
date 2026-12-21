@@ -237,6 +237,42 @@ class TestGauge:
         assert "state_mirror_legacy_uncovered_keys 3" in render_metrics(state)
 
 
+class TestSidecarInventory:
+    def test_the_sidecar_logs_and_reports_the_inventory(self, store, fake_redis, monkeypatch):
+        from state_mirror import mirror
+
+        _old(fake_redis, "ufm:cfg:a.conf", "ufm:plugins/ndt/data.db")
+        api = FakeConfigMaps()
+        monkeypatch.setattr(
+            inventory, "report_configmaps_from_env", lambda classifier: ("report", api)
+        )
+        state = HealthState()
+        mirror._inventory_until_done(state, _classifier(), store)
+        assert "report" in api.written
+        assert state.legacy_uncovered_keys == 1
+
+    def test_a_failed_inventory_is_retried(self, store, fake_redis, monkeypatch):
+        from state_mirror import mirror
+
+        _old(fake_redis, "ufm:plugins/ndt/data.db")
+        real = inventory.compute
+        calls = []
+
+        def flaky(classifier, store):
+            calls.append(1)
+            if len(calls) == 1:
+                raise ConnectionError("backend down")
+            return real(classifier, store)
+
+        monkeypatch.setattr(inventory, "compute", flaky)
+        monkeypatch.setattr(inventory, "report_configmaps_from_env", lambda c: (None, None))
+        sleeps = []
+        state = HealthState()
+        mirror._inventory_until_done(state, _classifier(), store, sleep=sleeps.append)
+        assert sleeps == [mirror.INVENTORY_RETRY_S]
+        assert state.legacy_uncovered_keys == 1
+
+
 class TestIdentity:
     def test_first_start_has_no_record_and_passes(self, store):
         identity.check(store, CLAIMANT, _classifier().identity)
@@ -255,6 +291,19 @@ class TestIdentity:
         identity.write(store, CLAIMANT, _classifier().identity, ufm_version="7", written_by="t")
         with pytest.raises(identity.IdentityMismatch, match="identity --reset"):
             identity.check(store, CLAIMANT, _classifier("fabric-b").identity)
+
+    def test_a_restarted_sidecar_keeps_the_record_of_another_deployment_id(self, store, caplog):
+        """The classifier changed and only the sidecar restarted: no restore ran."""
+        identity.write(
+            store, CLAIMANT, wire.Identity("fabric-a", "ufm"), ufm_version="7", written_by="t"
+        )
+        assert not identity.write(
+            store, CLAIMANT, wire.Identity("fabric-b", "ufm"), ufm_version="7", written_by="t"
+        )
+        assert identity.read(store, CLAIMANT).deployment_id == "fabric-a"
+        assert "differs" in caplog.text
+        with pytest.raises(identity.IdentityMismatch):
+            identity.check(store, CLAIMANT, wire.Identity("fabric-b", "ufm"))
 
     def test_two_claimants_on_one_backend_do_not_collide(self, store):
         identity.write(store, CLAIMANT, _classifier().identity, ufm_version="7", written_by="t")

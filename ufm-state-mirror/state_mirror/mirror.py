@@ -30,6 +30,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import suppress
+from typing import Optional
 
 from state_mirror import identity, inventory
 from state_mirror.classifier import (
@@ -1403,14 +1404,50 @@ class Mirror:
                 log.exception("mirror loop iteration failed; retrying")
 
 
-def _set_uncovered_gauge(state: HealthState, classifier: Classifier, store) -> None:
-    """Set ``state_mirror_legacy_uncovered_keys`` from a read-only inventory."""
+INVENTORY_RETRY_S = 30.0
+
+
+def _inventory_until_done(
+    state: HealthState,
+    classifier: Classifier,
+    store,
+    *,
+    sleep=time.sleep,
+    stop: Optional[threading.Event] = None,
+) -> None:
+    """Make the inventory of old keys, log it, write its report, set the gauge.
+
+    The same as restore does, so a sidecar restart refreshes a report that
+    restore could not write. A failure (the backend is down) is retried every
+    ``INVENTORY_RETRY_S``, so the gauge does not stay at 0 as if nothing were
+    uncovered. It never fails the sidecar and never holds its readiness.
+    """
     if not inventory.applies(classifier):
         return
-    try:
-        state.set_legacy_uncovered_keys(inventory.compute(classifier, store).uncovered)
-    except Exception:
-        log.exception("could not make the inventory of old keys")
+    report, configmaps = inventory.report_configmaps_from_env(classifier)
+    while stop is None or not stop.is_set():
+        try:
+            made = inventory.run(classifier, store, report_configmap=report, configmaps=configmaps)
+        except Exception:
+            log.exception(
+                "could not make the inventory of old keys; retrying in %.0f s", INVENTORY_RETRY_S
+            )
+            sleep(INVENTORY_RETRY_S)
+            continue
+        if made is not None:
+            state.set_legacy_uncovered_keys(made.uncovered)
+        return
+
+
+def _start_inventory(state: HealthState, classifier: Classifier, store) -> None:
+    if not inventory.applies(classifier):
+        return
+    threading.Thread(
+        target=_inventory_until_done,
+        args=(state, classifier, store),
+        name="state-mirror-inventory",
+        daemon=True,
+    ).start()
 
 
 def main() -> int:
@@ -1438,7 +1475,7 @@ def main() -> int:
         classifier_file, classifier = ClassifierFile.load(classifier_path)
         store = build_store(backend_from_env())
         publisher = None
-        _set_uncovered_gauge(state, classifier, store)
+        _start_inventory(state, classifier, store)
         claimant = default_claimant(classifier)
         warn_if_default_claimant(classifier)
         claims = Claims.for_classifier(

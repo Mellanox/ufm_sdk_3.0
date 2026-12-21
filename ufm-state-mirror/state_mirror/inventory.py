@@ -170,6 +170,34 @@ def fail_on_uncovered_from_env() -> bool:
     return os.environ.get(FAIL_ON_UNCOVERED_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def report_configmaps_from_env(classifier: Classifier):
+    """``(name, ConfigMap client)`` of the report the environment asks for.
+
+    The client is ``None`` when no report is asked for, the inventory does not
+    apply, or the client cannot be built (no Kubernetes credentials): the
+    report is optional, so that is logged and the inventory is only logged.
+    """
+    import os
+
+    name = os.environ.get(REPORT_CONFIGMAP_ENV)
+    if not name or not applies(classifier):
+        return name, None
+    try:
+        from kubernetes import client, config
+
+        from state_mirror.k8s_client import K8sConfigMapApi, detect_namespace
+
+        config.load_incluster_config()
+        return name, K8sConfigMapApi(client.CoreV1Api(), detect_namespace())
+    except Exception:
+        log.exception(
+            "cannot reach Kubernetes to write the inventory to the ConfigMap %s; "
+            "the inventory is only logged",
+            name,
+        )
+        return name, None
+
+
 def run(
     classifier: Classifier,
     store: Store,

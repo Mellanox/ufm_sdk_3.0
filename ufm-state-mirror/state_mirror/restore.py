@@ -172,32 +172,13 @@ def _sharing_checks(classifier: Classifier, store: Store) -> bool:
     asks for it, refuse the start. A refusal leaves the pod in its init phase
     with the state untouched.
     """
-    import os
-
     from state_mirror import identity, inventory
     from state_mirror.index import default_claimant
 
     try:
         if classifier.identity is not None:
             identity.check(store, default_claimant(classifier), classifier.identity)
-        report = os.environ.get(inventory.REPORT_CONFIGMAP_ENV)
-        configmaps = None
-        if report and inventory.applies(classifier):
-            # The report is optional: a client that cannot be built (no
-            # Kubernetes credentials) is logged and restore goes on without it.
-            try:
-                from kubernetes import client, config
-
-                from state_mirror.k8s_client import K8sConfigMapApi, detect_namespace
-
-                config.load_incluster_config()
-                configmaps = K8sConfigMapApi(client.CoreV1Api(), detect_namespace())
-            except Exception:
-                log.exception(
-                    "cannot reach Kubernetes to write the inventory to the ConfigMap %s; "
-                    "the inventory is only logged",
-                    report,
-                )
+        report, configmaps = inventory.report_configmaps_from_env(classifier)
         inventory.run(
             classifier,
             store,
