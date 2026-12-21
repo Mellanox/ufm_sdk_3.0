@@ -369,8 +369,10 @@ name, k8sName, plugin.
   securityContext:
     privileged: false
     allowPrivilegeEscalation: false
-    # root, so that a restored file gets the owner it was published with
+    # root, so that a restored file gets the owner it was published with; it
+    # overrides a pod-level runAsNonRoot, which would refuse to start it
     runAsUser: 0
+    runAsNonRoot: false
   resources:
     {{- toYaml $sm.resources | nindent 4 }}
 - name: state-mirror
@@ -426,6 +428,9 @@ name, k8sName, plugin.
     privileged: false
     allowPrivilegeEscalation: false
     runAsUser: {{ $sm.runAsUser | int }}
+    {{- if eq ($sm.runAsUser | int) 0 }}
+    runAsNonRoot: false
+    {{- end }}
   resources:
     {{- toYaml $sm.resources | nindent 4 }}
 {{- end }}

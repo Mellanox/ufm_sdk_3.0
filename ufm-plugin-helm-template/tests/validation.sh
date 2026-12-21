@@ -166,6 +166,12 @@ echo "--- the restart key"
 same_key "an unchanged publisher keeps the key" yes --set-json "${PUBS}=[$(pub x /data/a)]"
 same_key "a moved publisher replaces the pod" no --set-json "${PUBS}=[$(pub x /data/b)]"
 
+echo "--- a pod-level runAsNonRoot"
+renders "the restore container may run as root" "runAsNonRoot: false" \
+  --set-json 'podSecurityContext={"runAsNonRoot":true,"runAsUser":1000}'
+renders "a sidecar with a plugin UID stays non-root" "runAsUser: 1000$" \
+  --set-json 'podSecurityContext={"runAsNonRoot":true,"runAsUser":1000}' --set stateMirror.runAsUser=1000
+
 echo ""
 echo "Validation rules: ${PASS} passed, ${FAIL} failed"
 [ "${FAIL}" -eq 0 ]
