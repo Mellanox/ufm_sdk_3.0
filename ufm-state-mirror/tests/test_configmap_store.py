@@ -126,6 +126,36 @@ class TestK8sConfigMapApiWrites:
         )
 
 
+class _RecordingCoreV1:
+    """Keeps the keyword arguments of the calls that read ConfigMaps."""
+
+    def __init__(self):
+        self.kwargs = {}
+
+    def read_namespaced_config_map(self, name, namespace, **kwargs):
+        self.kwargs["read"] = kwargs
+        raise _ApiException(404)
+
+    def list_namespaced_config_map(self, namespace, **kwargs):
+        self.kwargs["list"] = kwargs
+        return types.SimpleNamespace(items=[])
+
+
+class TestK8sConfigMapApiTimeouts:
+    def test_read_and_list_have_a_connect_and_a_read_timeout(self, monkeypatch):
+        _install_fake_kubernetes(monkeypatch)
+        core = _RecordingCoreV1()
+        api = K8sConfigMapApi(core, "ufm")
+
+        assert api.read_cm("handoff") is None
+        assert api.list_cms("app=state-mirror") == []
+
+        for call in ("read", "list"):
+            connect, read = core.kwargs[call]["_request_timeout"]
+            assert 0 < connect <= 10
+            assert 0 < read <= 60
+
+
 class TestRoundTrip:
     def test_probe_is_read_only(self, cm_store, cm_api):
         cm_store.probe()

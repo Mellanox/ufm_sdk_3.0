@@ -35,6 +35,10 @@ WATCH_REQUEST_TIMEOUT_S = 10.0
 # How much longer than the watch itself its connection may stay silent.
 WATCH_READ_GRACE_S = 15.0
 
+# Timeouts of a ConfigMap read and of a list: (connect, read) seconds. A stalled
+# connection ends with an error the callers handle, instead of holding them.
+CONFIGMAP_REQUEST_TIMEOUT_S = (5.0, 30.0)
+
 _NAMESPACE_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
 
@@ -54,7 +58,9 @@ class K8sConfigMapApi:
         from kubernetes.client.exceptions import ApiException
 
         try:
-            cm = self._api.read_namespaced_config_map(name, self._ns)
+            cm = self._api.read_namespaced_config_map(
+                name, self._ns, _request_timeout=CONFIGMAP_REQUEST_TIMEOUT_S
+            )
         except ApiException as exc:
             if exc.status == 404:
                 return None
@@ -152,7 +158,9 @@ class K8sConfigMapApi:
         return True
 
     def list_cms(self, label_selector: str) -> list[dict]:
-        resp = self._api.list_namespaced_config_map(self._ns, label_selector=label_selector)
+        resp = self._api.list_namespaced_config_map(
+            self._ns, label_selector=label_selector, _request_timeout=CONFIGMAP_REQUEST_TIMEOUT_S
+        )
         return [self._to_dict(cm) for cm in resp.items]
 
     def watch_cms(self, label_selector: str, *, timeout_s: float):
