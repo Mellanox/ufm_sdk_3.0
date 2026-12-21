@@ -186,7 +186,11 @@ k8sName, plugin.
 {{- if .plugin.publishers -}}
 {{- $exports := list -}}
 {{- range .plugin.publishers -}}
-{{- $export := dict "name" .name "source" (clean .path) "sharedRoot" (include "ufm-plugin.stateMirror.sharedRoot" (dict "path" .path "name" $name)) "handler" (.handler | default "directory") -}}
+{{- $handler := .handler | default "directory" -}}
+{{- /* sharedRoot stands for the export root: the directory itself, or the
+       directory of a single file (the engine appends the file name). */ -}}
+{{- $rootPath := ternary (clean .path) (dir (clean .path)) (eq $handler "directory") -}}
+{{- $export := dict "name" .name "source" (clean .path) "sharedRoot" (include "ufm-plugin.stateMirror.sharedRoot" (dict "path" $rootPath "name" $name)) "handler" $handler -}}
 {{- if .recursive -}}{{- $_ := set $export "recursive" true -}}{{- end -}}
 {{- $exports = append $exports $export -}}
 {{- end -}}

@@ -42,6 +42,24 @@ good() {
   fi
 }
 
+# renders <description> <regex> <helm args...>: renders, and a line of the output matches
+renders() {
+  local desc="$1" expected="$2"
+  shift 2
+  local out
+  if ! out=$(helm template test "${CHART}" -f "${VALUES}" -n ufm-enterprise "$@" 2>&1); then
+    echo "  FAIL: ${desc} (did not render)"
+    echo "${out}" | head -3 | sed 's/^/        /'
+    FAIL=$((FAIL + 1))
+  elif echo "${out}" | grep -qE -- "${expected}"; then
+    echo "  PASS: ${desc}"
+    PASS=$((PASS + 1))
+  else
+    echo "  FAIL: ${desc} (no line matches: ${expected})"
+    FAIL=$((FAIL + 1))
+  fi
+}
+
 SUBS='plugins.entries.plugin_subs.subscribers'
 PUBS='plugins.entries.plugin_subs.publishers'
 sub() { # sub <name> <mountPath>
@@ -117,6 +135,11 @@ good "an own classifier with subscribers" \
   --set plugins.entries.plugin_subs.stateMirror.classifierConfigMap=mine
 good "a plugin that does not use state sharing is not checked" \
   --set-json 'plugins.entries.plugin_plain.ports=[9090]' --set stateMirror.metricsPort=9100
+
+echo "--- what the classifier says"
+renders "a file publisher's sharedRoot is its directory" \
+  "sharedRoot: /opt/ufm/files/conf/plugins/plugin_subs$" \
+  --set-json "${PUBS}=[{\"name\":\"s\",\"path\":\"/config/settings.ini\",\"handler\":\"blob\"}]"
 
 echo ""
 echo "Validation rules: ${PASS} passed, ${FAIL} failed"
