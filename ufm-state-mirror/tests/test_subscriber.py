@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import stat
 
 import pytest
@@ -757,6 +758,76 @@ class TestIncompleteManifest:
 
         assert sorted(result.removed) == ["a.conf", "tree/sub/y", "tree/x"]
 
+    def _other_export(self, owner):
+        return Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [
+                    {
+                        "name": "other",
+                        "root": str(owner.root / "tree"),
+                        "sharedRoot": "/opt/ufm/files/other",
+                        "members": [{"path": "x", "handler": "blob"}],
+                    }
+                ],
+            }
+        )
+
+    def _empty_incomplete(self, owner):
+        """The manifest of ``conf`` is empty and not complete: a reader removes nothing."""
+        publisher = owner.mirror._publisher
+        state = publisher._exports["conf"]
+        state.files = {}
+        state.complete = False
+        state.dirty = True
+        publisher.commit()
+        manifest = read_manifest(owner.store, UFM, "conf")
+        assert (manifest.files, manifest.complete) == ({}, False)
+
+    def test_empty_incomplete_export_removed_by_a_reload_is_published_as_complete(
+        self, owner, views
+    ):
+        _run(owner.store, views)
+        self._empty_incomplete(owner)
+
+        owner.mirror.reload(self._other_export(owner))
+        owner.mirror._publisher.commit()
+
+        manifest = read_manifest(owner.store, UFM, "conf")
+        assert (manifest.files, manifest.complete) == ({}, True)
+        assert sorted(_run(owner.store, views).removed) == ["a.conf", "tree/sub/y", "tree/x"]
+
+    def test_empty_incomplete_export_missing_from_the_classifier_at_start_becomes_complete(
+        self, owner, views
+    ):
+        _run(owner.store, views)
+        self._empty_incomplete(owner)
+
+        publisher = Publisher(
+            self._other_export(owner),
+            owner.store,
+            ufm_version="7.0.1",
+            written_by="state-mirror:test",
+            claimant="ns/release/ufm",
+            pod_uid="pod-2",
+            delete_grace_s=0.0,
+        )
+        mirror = Mirror(
+            self._other_export(owner),
+            owner.store,
+            "7.0.1",
+            "state-mirror:test",
+            state=HealthState(allow_poll_only=True),
+            publisher=publisher,
+        )
+        assert mirror._start_publisher()
+        publisher.commit()
+
+        manifest = read_manifest(owner.store, UFM, "conf")
+        assert (manifest.files, manifest.complete) == ({}, True)
+
     def test_member_changed_by_a_reload_keeps_its_files_listed_until_it_is_scanned(
         self, owner, views
     ):
@@ -823,6 +894,31 @@ class TestIncompleteManifest:
         # tree/sub/y is out of the member's scope and leaves; tree/x is only
         # missing, so the next pod can still restore it from its stored body.
         assert sorted(manifest.files) == ["a.conf", "tree/x"]
+
+    def test_file_replaced_by_a_directory_while_no_delete_was_seen(self, owner, views):
+        """Both ``tree/x`` and ``tree/x/z`` would be listed: no reader can apply that."""
+        _run(owner.store, views)
+        (owner.root / "tree" / "x").unlink()  # no watcher event: nobody saw it
+        (owner.root / "tree" / "x").mkdir()
+        (owner.root / "tree" / "x" / "z").write_bytes(b"zz")
+        owner.mirror.full_scan()
+
+        manifest = read_manifest(owner.store, UFM, "conf")
+        assert sorted(manifest.files) == ["a.conf", "tree/sub/y", "tree/x/z"]
+        _run(owner.store, views)
+        assert (views / "conf" / "tree" / "x" / "z").read_bytes() == b"zz"
+
+    def test_directory_replaced_by_a_file_while_no_delete_was_seen(self, owner, views):
+        _run(owner.store, views)
+        shutil.rmtree(owner.root / "tree" / "sub")  # no watcher event
+        (owner.root / "tree" / "sub").write_bytes(b"now a file")
+        owner.mirror.full_scan()
+
+        manifest = read_manifest(owner.store, UFM, "conf")
+        assert sorted(manifest.files) == ["a.conf", "tree/sub", "tree/x"]
+        assert (views / "conf" / "tree" / "sub" / "y").exists()
+        _run(owner.store, views)
+        assert (views / "conf" / "tree" / "sub").read_bytes() == b"now a file"
 
     def test_member_removed_by_a_reload_leaves_the_manifest_at_once(self, owner, views):
         _run(owner.store, views)

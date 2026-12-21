@@ -699,7 +699,10 @@ class Publisher:
         rejected is still in the classifier: it keeps its file list for restore
         and is marked withheld.
         """
-        if not state.files:
+        if not state.files and (state.complete or name in self._rejected):
+            # Nothing is listed and the empty list already says so (or there
+            # is nothing to withhold). An empty list that is not complete
+            # removes nothing at a reader: it is written again as complete.
             return False
         state.retired = True
         if name in self._rejected:
@@ -882,7 +885,7 @@ class Publisher:
         removed = [name for name in self._exports if name not in wanted]
         for name in removed:
             state = self._exports.pop(name)
-            if state.files or state.dirty:
+            if state.files or state.dirty or (not state.complete and name not in self._rejected):
                 if name in self._rejected:
                     state.withheld = True
                 else:
@@ -1312,12 +1315,41 @@ class Publisher:
         """
         changed = []
         for name, state in sorted(self._exports.items()):
+            self._settle_path_types(state)
             complete = name not in failed_exports
             if state.complete != complete or (complete and state.revision == 0):
                 state.complete = complete
                 state.dirty = True
                 changed.append(name)
         return changed
+
+    @staticmethod
+    def _settle_path_types(state: _ExportState) -> None:
+        """Take a path off the list that a newer entry contradicts.
+
+        A path that changed between a file and a directory while no watcher saw
+        the deletion leaves both names listed: ``tree/x`` and ``tree/x/z``. No
+        reader can apply that list. The entry published later is the one the
+        files hold now; the older one goes, and its body is deleted after the
+        manifest that no longer lists it, as for a deletion that was seen.
+        """
+        for path in sorted(state.files):
+            entry = state.files.get(path)
+            if entry is None:
+                continue
+            parts = path.split("/")
+            for depth in range(1, len(parts)):
+                parent = "/".join(parts[:depth])
+                above = state.files.get(parent)
+                if above is None or above.revision == entry.revision:
+                    continue
+                gone = parent if above.revision < entry.revision else path
+                dropped = state.files.pop(gone)
+                state.stale.discard(gone)
+                state.removed_keys.append(dropped.key or state.export.key_prefix + gone)
+                state.dirty = True
+                if gone == path:
+                    break
 
     # --- commit: write the manifests ---------------------------------------
 

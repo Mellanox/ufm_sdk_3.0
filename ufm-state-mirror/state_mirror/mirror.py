@@ -411,6 +411,14 @@ class Mirror:
                 self._settled(handler)
             if not result.succeeded and handler.entry.export:
                 failed_exports.add(handler.entry.export)
+        # A member left unpublished until the next pod start (its old key holds
+        # state this pod did not restore) is not scanned: its export is not
+        # complete, or a reader would take the empty list for "all files gone".
+        failed_exports |= {
+            entry.export
+            for entry in self._classifier.entries
+            if entry.export and entry.path not in self._by_path
+        }
         flushed = self.flush_pending_deletes(self._waiting_groups(failed))
         aggregate = aggregate.plus(flushed)
         if self._publisher is not None:

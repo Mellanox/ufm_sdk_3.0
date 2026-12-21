@@ -435,6 +435,20 @@ class TestInterruptedMigration:
         assert pod.manifest("tree").legacy_migrated is True
         assert pod.pending() == 0
 
+    def test_export_waiting_for_the_next_pod_start_is_not_published_as_complete(self, installed):
+        """An empty, complete list would tell a reader that every file is gone."""
+        store, root, _before = installed
+        full = new_doc(root)
+        without_tree = dict(full, exports=[full["exports"][0]])
+        pod = Pod(store, root, without_tree).run()
+        (root / "tree").mkdir()
+
+        pod.mirror.reload(Classifier.from_dict(full))
+        assert pod.scan().succeeded
+
+        manifest = pod.manifest("tree")
+        assert (manifest.revision, manifest.complete, manifest.files) == (0, False, {})
+
     def test_old_key_added_to_an_export_by_a_reload_is_migrated_at_the_next_pod_start(
         self, installed
     ):
