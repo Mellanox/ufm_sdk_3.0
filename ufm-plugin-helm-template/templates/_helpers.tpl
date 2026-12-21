@@ -211,11 +211,19 @@ k8sName, plugin.
 
 {{/*
 Hash that changes when a classifier change would be refused at reload (the
-schema version, the deployment ID, the owner, and whether there is a publisher
-at all). It replaces the pod for exactly those changes. Arguments: root, k8sName, plugin.
+schema version, the deployment ID, the owner, whether there is a publisher at
+all, and the path of each publisher). It replaces the pod for those changes.
+A publisher's stored key comes from its name, so a new path under the same
+name moves the key, which only a restore can do: the sidecar refuses it.
+Adding or removing a publisher also replaces the pod. Arguments: root,
+k8sName, plugin.
 */}}
 {{- define "ufm-plugin.stateMirror.restartKey" -}}
-{{- printf "2|%s|%s|%t" (.root.Values.stateMirror.deploymentId | default "") .k8sName (not (empty .plugin.publishers)) | sha256sum -}}
+{{- $paths := list -}}
+{{- range .plugin.publishers -}}
+{{- $paths = append $paths (printf "%s=%s" .name (clean .path)) -}}
+{{- end -}}
+{{- printf "3|%s|%s|%t|%s" (.root.Values.stateMirror.deploymentId | default "") .k8sName (not (empty .plugin.publishers)) (sortAlpha $paths | join ",") | sha256sum -}}
 {{- end }}
 
 {{/*

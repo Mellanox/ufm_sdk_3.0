@@ -141,6 +141,31 @@ renders "a file publisher's sharedRoot is its directory" \
   "sharedRoot: /opt/ufm/files/conf/plugins/plugin_subs$" \
   --set-json "${PUBS}=[{\"name\":\"s\",\"path\":\"/config/settings.ini\",\"handler\":\"blob\"}]"
 
+key() { # key <helm args...>: the restart key of plugin_subs
+  helm template test "${CHART}" -f "${VALUES}" -n ufm-enterprise \
+    -s templates/plugin-deployment.yaml "$@" 2>/dev/null |
+    awk '/^  name: .*-plugin-subs$/ {found=1} found && /restart-key/ {print $2; exit}'
+}
+same_key() { # same_key <description> <yes|no> <helm args...>
+  local desc="$1" want="$2"
+  shift 2
+  local base other
+  base=$(key --set-json "${PUBS}=[$(pub x /data/a)]")
+  other=$(key "$@")
+  if { [ "${want}" = yes ] && [ "${base}" = "${other}" ]; } ||
+    { [ "${want}" = no ] && [ -n "${other}" ] && [ "${base}" != "${other}" ]; }; then
+    echo "  PASS: ${desc}"
+    PASS=$((PASS + 1))
+  else
+    echo "  FAIL: ${desc} (${base} / ${other})"
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+echo "--- the restart key"
+same_key "an unchanged publisher keeps the key" yes --set-json "${PUBS}=[$(pub x /data/a)]"
+same_key "a moved publisher replaces the pod" no --set-json "${PUBS}=[$(pub x /data/b)]"
+
 echo ""
 echo "Validation rules: ${PASS} passed, ${FAIL} failed"
 [ "${FAIL}" -eq 0 ]
