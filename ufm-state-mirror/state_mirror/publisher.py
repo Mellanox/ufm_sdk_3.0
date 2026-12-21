@@ -493,6 +493,28 @@ def _covered(path: str, members) -> bool:
     return False
 
 
+def _scanned_by(path: str, members) -> bool:
+    """Whether a scan of one of ``members`` reaches ``path``.
+
+    Like :func:`_covered`, but a directory member that is not recursive
+    reaches only the files directly in it.
+    """
+    for member in members:
+        if member.handler is not Handler.DIRECTORY:
+            if path == member.path:
+                return True
+            continue
+        if member.path == ".":
+            rest = path
+        elif path.startswith(member.path.rstrip("/") + "/"):
+            rest = path[len(member.path.rstrip("/")) + 1 :]
+        else:
+            continue
+        if member.recursive or "/" not in rest:
+            return True
+    return False
+
+
 class Publisher:
     """Epoch, manifests and fencing for the exports of one owner.
 
@@ -1096,13 +1118,14 @@ class Publisher:
         path = entry.export_path
         below = "" if path == "." else path.rstrip("/") + "/"
         gone = []
-        # A path that another member of the export covers (a database below a
-        # directory that is not recursive) is that member's to settle.
+        # A path that a scan of another member of the export reaches (a
+        # database below a directory that is not recursive) is that member's
+        # to settle. One that no member's scan reaches is settled here.
         others = [member for member in state.export.members if member.path != path]
         for p in state.stale:
             if not (p.startswith(below) if entry.is_directory else p == path):
                 continue
-            if _covered(p, others):
+            if _scanned_by(p, others):
                 continue
             rest = p[len(below) :]
             if entry.is_directory and not entry.recursive and "/" in rest:

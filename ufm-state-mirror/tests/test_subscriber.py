@@ -1075,6 +1075,43 @@ class TestIncompleteManifest:
         manifest = read_manifest(owner.store, UFM, "conf")
         assert "tree/sub/y" in manifest.files
 
+    def test_path_that_no_member_scans_any_more_leaves_the_manifest(self, owner, views):
+        """``tree`` and ``tree/sub`` are not recursive: neither reaches ``tree/sub/deep/z``."""
+        (owner.root / "tree" / "sub" / "deep").mkdir()
+        (owner.root / "tree" / "sub" / "deep" / "z").write_bytes(b"z")
+        owner.publish()
+        assert "tree/sub/deep/z" in read_manifest(owner.store, UFM, "conf").files
+        changed = Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [
+                    {
+                        "name": "conf",
+                        "root": str(owner.root),
+                        "sharedRoot": "/opt/ufm/files/conf",
+                        "members": [
+                            {"path": "a.conf", "handler": "blob"},
+                            {"path": "tree", "handler": "directory", "recursive": False},
+                            {
+                                "path": "tree/sub",
+                                "handler": "directory",
+                                "recursive": False,
+                                "key": "own-sub/",
+                            },
+                        ],
+                    }
+                ],
+            }
+        )
+        owner.mirror.reload(changed)
+        owner.mirror.full_scan()
+
+        manifest = read_manifest(owner.store, UFM, "conf")
+        assert "tree/sub/deep/z" not in manifest.files
+        assert "tree/sub/y" in manifest.files
+
     def test_member_removed_by_a_reload_leaves_the_manifest_at_once(self, owner, views):
         _run(owner.store, views)
         changed = Classifier.from_dict(
