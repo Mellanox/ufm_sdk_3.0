@@ -195,8 +195,9 @@ one directory (a `subPath`) read-only at `mountPath`. An export with a `sqlite`
 member cannot be imported.
 
 **The classifier** is rendered per plugin into the ConfigMap
-`<ufmFullname>-plugin-<k8s name>-state-mirror`: `owner` is the Kubernetes name of
-the plugin (`gnmi_telemetry` becomes `gnmi-telemetry`) and each import's
+`<ufmFullname>-plugin-<k8s name>-state-mirror`: `owner` is `plugin:` followed by
+the Kubernetes name of the plugin (`gnmi_telemetry` becomes
+`plugin:gnmi-telemetry`; a bare `gnmi-telemetry` is rejected) and each import's
 `destination` is `/views/<import name>`. The chart sets
 `STATE_MIRROR_VIEW_ROOTS=/views` in the container environment; `viewRoots` is not
 a classifier field, and the engine rejects a classifier that has it. Set

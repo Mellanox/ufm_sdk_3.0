@@ -49,6 +49,7 @@ RESTORE_OWNERS_ENV = "STATE_MIRROR_RESTORE_OWNERS"
 MAX_ID = 2**32 - 2
 MAX_MODE = 0o777
 _ID = re.compile(r"[0-9]+")
+_MAX_ID_DIGITS = len(str(MAX_ID))
 
 
 class RestoreRefused(Exception):
@@ -79,6 +80,9 @@ def allowed_owners() -> Optional[frozenset[tuple[int, int]]]:
         # ASCII digits only: str.isdigit() also accepts "\u00b2", which int() cannot parse.
         if not sep or not _ID.fullmatch(uid) or not _ID.fullmatch(gid):
             raise RestoreRefused(f"{RESTORE_OWNERS_ENV} has an invalid item {item!r}")
+        # Compare the length first: int() refuses a string of over 4300 digits.
+        if any(len(value.lstrip("0")) > _MAX_ID_DIGITS for value in (uid, gid)):
+            raise RestoreRefused(f"{RESTORE_OWNERS_ENV} has an out-of-range item {item!r}")
         pair = (int(uid), int(gid))
         if pair[0] > MAX_ID or pair[1] > MAX_ID:
             raise RestoreRefused(f"{RESTORE_OWNERS_ENV} has an out-of-range item {item!r}")

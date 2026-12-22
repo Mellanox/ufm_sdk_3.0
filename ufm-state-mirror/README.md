@@ -799,8 +799,11 @@ ConfigMap. A report that cannot be written is logged and does not stop the start
 With `--fail-on-uncovered` (or `STATE_MIRROR_FAIL_ON_UNCOVERED_LEGACY_KEYS=true`)
 preflight and restore stop when something is not covered.
 
-**When `--fail-on-uncovered` stops the start.** The log and `report.json` list
-every key that is `not covered`. For each one, either keep it or give it up:
+**When `--fail-on-uncovered` stops the start.** The log and, when
+`STATE_MIRROR_MIGRATION_REPORT_CONFIGMAP` is set, `report.json` list what is `not
+covered`: single keys, or for keys below a directory the directory prefix with the
+number of stored objects under it (two files `plugins/ndt/data.db` and
+`plugins/ndt/second.ini` show as `ufm:plugins/ndt/`, 2 objects). For each one, either keep it or give it up:
 
 - Keep it: set `legacyKey` on the UFM export member that should read it (the key
   itself, or for a directory the key prefix) and run preflight again. The key then

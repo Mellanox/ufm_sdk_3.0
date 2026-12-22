@@ -518,12 +518,17 @@ class TestAllowedOwners:
         ):
             restore_owner.allowed_owners()
 
-    @pytest.mark.parametrize("value", ["4294967295:1", "1:4294967295", "99999999999999999999:1"])
+    @pytest.mark.parametrize(
+        "value", ["4294967295:1", "1:4294967295", "99999999999999999999:1", "1:" + "9" * 5000]
+    )
     def test_an_id_above_the_largest_valid_one_is_refused(self, monkeypatch, value):
         monkeypatch.setenv(restore_owner.RESTORE_OWNERS_ENV, value)
         with pytest.raises(RestoreRefused, match="out-of-range item"):
             restore_owner.allowed_owners()
 
     def test_boundary_and_leading_zero_ids_are_accepted(self, monkeypatch):
-        monkeypatch.setenv(restore_owner.RESTORE_OWNERS_ENV, "0:4294967294, 0001:1,0008:1")
+        monkeypatch.setenv(
+            restore_owner.RESTORE_OWNERS_ENV,
+            "0:4294967294, 0001:1,0008:1,000000000000000000000000000001:1",
+        )
         assert restore_owner.allowed_owners() == frozenset({(0, 4294967294), (1, 1), (8, 1)})
