@@ -338,16 +338,42 @@ class TestPluginRestore:
         data.chmod(0o555)
         db.chmod(0o444)
         try:
-            snapshot = handler.snapshot_bytes()
+            assert handler.mirror().writes == 1
             assert list(data.iterdir()) == [db]
         finally:
             data.chmod(0o755)
             db.chmod(0o600)
+        key = handler.entry.redis_key
         copy = tmp_path / "result.db"
-        copy.write_bytes(snapshot)
+        copy.write_bytes(fake_redis.get(key))
         with closing(sqlite3.connect(copy)) as restored:
             assert restored.execute("PRAGMA journal_mode").fetchone() == ("delete",)
             assert restored.execute("SELECT v FROM t").fetchall() == [("committed in WAL",)]
+
+        # The plugin re-enables WAL and closes its last connection between
+        # polls. SQLite can remove both side files after checkpointing.
+        with closing(sqlite3.connect(db)) as writer:
+            assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            writer.execute("INSERT INTO t VALUES ('later commit')")
+            writer.commit()
+        data.chmod(0o555)
+        db.chmod(0o444)
+        try:
+            assert handler.mirror().writes == 1
+        finally:
+            data.chmod(0o755)
+            db.chmod(0o600)
+
+        # Check the backup through restore, without consulting the source.
+        next_volume = tmp_path / "next"
+        next_volume.mkdir()
+        classifier = _classifier(next_volume, [{"path": "state.db", "handler": "sqlite"}])
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        with closing(sqlite3.connect(next_volume / "state.db")) as restored:
+            assert restored.execute("SELECT v FROM t ORDER BY rowid").fetchall() == [
+                ("committed in WAL",),
+                ("later commit",),
+            ]
 
 
 class TestDirectoriesOfTheMember:

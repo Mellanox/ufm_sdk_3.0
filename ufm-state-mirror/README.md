@@ -33,6 +33,11 @@ The same image runs in two roles inside the UFM pod:
   switches the temporary copy to rollback journal mode (`DELETE`) so the
   read-only sidecar can open it before the plugin starts. Restore runs
   `PRAGMA integrity_check` before installing the database.
+  If a writer closes between polls and removes the WAL files, a read-only
+  sidecar may be unable to open the database. It then takes a temporary
+  copy under a shared file lock and checks its integrity before backing it
+  up. A journal appearing or a database change during capture aborts the
+  attempt. The next poll retries and the previous backup stays available.
 - **Wire format**: each file is two Redis keys — `<key>` (raw bytes) and
   `<key>:meta` (JSON: content hash, size, versions) — written in one
   transaction and verified on restore (hash/size/format), failing closed.
