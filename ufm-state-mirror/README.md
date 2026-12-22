@@ -549,6 +549,14 @@ publishing.
 - **Poll**, every `STATE_MIRROR_IMPORT_POLL_SECONDS` (default 2): read the
   owner's manifest. If it is the manifest that was applied last, nothing else
   is read. If it is newer, the pass runs. If it is older, it is refused.
+  The poll keeps running while the event connection is up: an event wakes the
+  loop early, but does not replace the poll, because a missed event would
+  otherwise go unnoticed until the full check. Each poll reads one manifest per
+  import, so the read rate on the backend is about
+  `imports / STATE_MIRROR_IMPORT_POLL_SECONDS` per second, before the reads that
+  events and retries add. With the default, 40 imports make about 20 ConfigMap
+  GETs per second, even when nothing changes. Raise the interval to lower the
+  cost; the interval is also how long a missed event takes to be noticed.
 - **Full check**, every `STATE_MIRROR_IMPORT_RECONCILE_SECONDS` (default 60):
   run the pass whatever the manifest says. The pass compares every file of the
   view with the manifest by content, so a file that was changed or removed by
