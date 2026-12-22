@@ -189,6 +189,13 @@ files tree (the claim) is `conf/plugins/<name>` or `data/plugins/<name>`
 (the real plugin name) plus the rest of the path. `handler` is `directory` unless
 you set `blob`, `atomic_blob` or `sqlite` for a single file.
 
+On a first start with no saved files, a missing publisher directory inherits
+its parent's permissions and ownership. For a `sqlite` publisher, restore
+converts a standalone WAL snapshot to rollback journal mode (`DELETE`) before
+installing it. This lets the read-only sidecar take its first snapshot without
+creating `-wal` and `-shm` files. A plugin that needs WAL can enable it when
+it opens the restored database.
+
 **Subscriber.** An import is a whole export, narrowed by `include`; it is
 copied into the `state-mirror-views` volume and the plugin container mounts that
 one directory (a `subPath`) read-only at `mountPath`. An export with a `sqlite`

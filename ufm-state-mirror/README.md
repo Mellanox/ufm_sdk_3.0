@@ -28,9 +28,11 @@ The same image runs in two roles inside the UFM pod:
   `sqlite`. SQLite DBs are made durable with consistent online-backup snapshots
   (snapshot-only — the whole DB is shipped when it changes, no WAL-shipping),
   polled by a WAL-aware change fingerprint so live writes are detected whether
-  the DB is in rollback-journal or WAL mode. The handler never changes a DB's
-  journal mode; restore `PRAGMA integrity_check`s the DB, failing closed on
-  corruption.
+  the DB is in rollback-journal or WAL mode. Publishing leaves the live DB's
+  journal mode unchanged. When restoring a plugin's WAL snapshot, restore
+  switches the temporary copy to rollback journal mode (`DELETE`) so the
+  read-only sidecar can open it before the plugin starts. Restore runs
+  `PRAGMA integrity_check` before installing the database.
 - **Wire format**: each file is two Redis keys — `<key>` (raw bytes) and
   `<key>:meta` (JSON: content hash, size, versions) — written in one
   transaction and verified on restore (hash/size/format), failing closed.
@@ -822,6 +824,8 @@ After a successful start the sidecar stores one record per claimant:
 `ufm:state-mirror:identity:<hash of the claimant>`, holding the deployment ID and
 the owner. A later preflight or restore that finds another deployment ID refuses
 to go on, because the state kept under the old ID would no longer be read.
+If a write fails, the sidecar logs the failure and retries on subsequent full
+scans without holding readiness. The check requires a saved record.
 
 - First start with sharing on: no record, nothing is compared.
 - Same ID: nothing changes.

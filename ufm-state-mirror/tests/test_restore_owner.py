@@ -285,6 +285,71 @@ class TestPrivateBeforeTheRename:
         assert not db.exists()
 
 
+class TestPluginRestore:
+    def test_empty_plugin_directory_inherits_the_volume_permissions(
+        self, any_store, tmp_path, monkeypatch
+    ):
+        from state_mirror.watcher import prepare_watch_dirs
+
+        data = tmp_path / "data"
+        data.mkdir()
+        data.chmod(0o770)
+        reports = data / "reports"
+        classifier = _classifier(data, [{"path": "reports", "handler": "directory"}])
+        old_umask = os.umask(0o077)
+        try:
+            assert restore.run(classifier, any_store, UFM_VERSION) == 0
+            owners = []
+            monkeypatch.setattr(os, "geteuid", lambda: 0)
+            monkeypatch.setattr(os, "chown", lambda path, uid, gid: owners.append((path, uid, gid)))
+            prepare_watch_dirs(classifier.entries)
+        finally:
+            os.umask(old_umask)
+        assert _mode(reports) == 0o770
+        assert owners == [(str(reports), data.stat().st_uid, data.stat().st_gid)]
+
+    def test_plugin_wal_restore_can_be_snapshotted_on_a_read_only_mount(self, fake_redis, tmp_path):
+        import sqlite3
+        from contextlib import closing
+
+        data = tmp_path / "data"
+        data.mkdir()
+        db = data / "state.db"
+        classifier = _classifier(data, [{"path": "state.db", "handler": "sqlite"}])
+        (handler,) = _handlers(classifier, fake_redis, FakePublication())
+        with closing(sqlite3.connect(db)) as writer:
+            assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            writer.execute("CREATE TABLE t (v TEXT)")
+            writer.execute("INSERT INTO t VALUES ('committed in WAL')")
+            writer.commit()
+            assert (data / "state.db-wal").stat().st_size > 0
+            assert handler.mirror().succeeded
+            assert writer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+        # Restore into a fresh volume. The writer's -wal and -shm files
+        # belong to the old volume and may survive its last connection.
+        data = tmp_path / "restored"
+        data.mkdir()
+        db = data / "state.db"
+        classifier = _classifier(data, [{"path": "state.db", "handler": "sqlite"}])
+        (handler,) = _handlers(classifier, fake_redis, FakePublication())
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        assert list(data.iterdir()) == [db]
+        data.chmod(0o555)
+        db.chmod(0o444)
+        try:
+            snapshot = handler.snapshot_bytes()
+            assert list(data.iterdir()) == [db]
+        finally:
+            data.chmod(0o755)
+            db.chmod(0o600)
+        copy = tmp_path / "result.db"
+        copy.write_bytes(snapshot)
+        with closing(sqlite3.connect(copy)) as restored:
+            assert restored.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+            assert restored.execute("SELECT v FROM t").fetchall() == [("committed in WAL",)]
+
+
 class TestDirectoriesOfTheMember:
     def test_the_member_directory_comes_back_private(self, fake_redis, tmp_path):
         """``plugins`` is 0700 and its files 0644: an empty volume gets it back 0700."""

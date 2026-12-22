@@ -114,6 +114,10 @@ class DirectoryHandler(BaseHandler):
         self._final_dir_modes: list[tuple[str, int]] = []
         root_recorded = self._member_root_recorded(children, allowed)
         created = not os.path.lexists(self.entry.path)
+        # With no saved children, let prepare_watch_dirs create a missing
+        # plugin directory with the volume's owner and permissions.
+        if created and not children and self.identity and self.identity.owner.startswith("plugin:"):
+            return False
         os.makedirs(self.entry.path, exist_ok=True)
         try:
             if created:

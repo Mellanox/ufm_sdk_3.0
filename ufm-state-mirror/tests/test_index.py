@@ -22,8 +22,8 @@ import shutil
 import pytest
 import yaml
 
+from state_mirror import identity, keys, restore, wire
 from state_mirror import index as index_mod
-from state_mirror import keys, restore, wire
 from state_mirror.classifier import VIEW_ROOTS_ENV, Classifier
 from state_mirror.health import (
     LIVENESS_TIMEOUT_S,
@@ -204,6 +204,42 @@ class TestOneOwner:
         assert record.manifest_key == keys.manifest_key(DEPLOYMENT, "ufm", "conf")
         assert sidecar.files("conf") == ["a.conf", "tree/x"]
         assert sidecar.ready() == 200
+
+    def test_failed_identity_write_is_retried_after_startup(self, any_store, tree, monkeypatch):
+        sidecar = _ufm(tree, any_store)
+        mirror = sidecar.mirror
+        claimant = sidecar.claims.claimant
+        write = identity.write
+        attempts = []
+
+        def fail_once(*args, **kwargs):
+            attempts.append(claimant)
+            if len(attempts) == 1:
+                raise OSError("temporary backend failure")
+            return write(*args, **kwargs)
+
+        class StopLoop(BaseException):
+            pass
+
+        passes = []
+
+        def wait(timeout):
+            passes.append(sidecar.ready())
+            if len(passes) == 1:
+                assert identity.read(any_store, claimant) is None
+            if len(passes) == 3:
+                raise StopLoop
+
+        monkeypatch.setattr(identity, "write", fail_once)
+        monkeypatch.setattr(mirror._wakeup, "wait", wait)
+        with pytest.raises(StopLoop):
+            mirror.run_forever(scan_interval_s=0)
+
+        assert passes == [200, 200, 200]
+        assert len(attempts) == 2
+        assert identity.read(any_store, claimant).deployment_id == DEPLOYMENT
+        with pytest.raises(identity.IdentityMismatch):
+            identity.check(any_store, claimant, wire.Identity("other", UFM))
 
     def test_index_body_is_canonical_json_without_an_owner(self, any_store, tree):
         _ufm(tree, any_store).start()

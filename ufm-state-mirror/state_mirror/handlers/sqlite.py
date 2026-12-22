@@ -21,7 +21,7 @@ object size limits.
 
 There is no WAL-shipping: every cycle ships a full, consistent snapshot rather
 than a base + incremental ``-wal`` segment (HLD 5.5). The handler never changes
-a DB's journal mode -- it only reads.
+a live DB's journal mode. Restore prepares plugin snapshots for read-only mounts.
 
 Change detection: a counter-only poll would miss live writes on a WAL-mode DB,
 because in WAL mode a write lands in ``-wal`` and does NOT bump the main DB
@@ -37,6 +37,7 @@ import os
 import sqlite3
 import tempfile
 import time
+from contextlib import closing
 
 from state_mirror import wire
 from state_mirror.handlers.base import BaseHandler, MirrorResult, path_exists
@@ -228,7 +229,7 @@ class SqliteHandler(BaseHandler):
         body, meta = result
         self._verify_owner(meta, self.entry.redis_key)
         self.compare_with_manifest(self.entry.redis_key, body)
-        self._verify_snapshot(body)
+        body = self._prepare_snapshot(body)
         self._write_file(self.entry.path, body, meta)
         log.info(
             "restore: wrote %s (%d bytes) from %s",
@@ -238,7 +239,7 @@ class SqliteHandler(BaseHandler):
         )
         return True
 
-    def _verify_snapshot(self, body: bytes) -> None:
+    def _prepare_snapshot(self, body: bytes) -> bytes:
         """Integrity-check ``body`` as a SQLite DB without touching the live file.
 
         Writes to a throwaway temp (cleaned up in all cases) and runs
@@ -252,7 +253,19 @@ class SqliteHandler(BaseHandler):
                 f.write(body)
                 f.flush()
                 os.fsync(f.fileno())
+            # The plugin sidecar takes its first backup on a read-only
+            # mount, before a writer can create -wal and -shm. Convert
+            # only this private, standalone backup, never the live DB.
+            if self.identity and self.identity.owner.startswith("plugin:"):
+                with closing(sqlite3.connect(tmp)) as conn:
+                    wal = conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+                    if wal and conn.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                        raise sqlite3.DatabaseError("cannot switch plugin snapshot out of WAL")
+                if wal:
+                    with open(tmp, "rb") as f:
+                        body = f.read()
             self.integrity_check(tmp)
+            return body
         finally:
-            for suffix in ("", "-wal", "-shm"):
+            for suffix in ("", "-wal", "-shm", "-journal"):
                 self._safe_unlink(tmp + suffix)
