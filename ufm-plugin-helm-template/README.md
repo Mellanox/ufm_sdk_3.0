@@ -196,10 +196,13 @@ member cannot be imported.
 
 **The classifier** is rendered per plugin into the ConfigMap
 `<ufmFullname>-plugin-<k8s name>-state-mirror`: `owner` is the Kubernetes name of
-the plugin (`gnmi_telemetry` becomes `gnmi-telemetry`), `viewRoots` is `/views`
-and each import's `destination` is `/views/<import name>`. Set
+the plugin (`gnmi_telemetry` becomes `gnmi-telemetry`) and each import's
+`destination` is `/views/<import name>`. The chart sets
+`STATE_MIRROR_VIEW_ROOTS=/views` in the container environment; `viewRoots` is not
+a classifier field, and the engine rejects a classifier that has it. Set
 `stateMirror.classifierConfigMap` to use your own ConfigMap (key
-`state_mirror.yaml`) instead.
+`state_mirror.yaml`) instead: give each import a `destination` of
+`/views/<import name>` and leave `viewRoots` out.
 
 **Pod order.** The plugin's init container, `state-mirror-restore` (puts the
 stored files back; it also runs for a plugin with subscribers only), then
@@ -213,8 +216,23 @@ the schema version, the deployment ID, the owner and the name and path of every
 publisher, so the pod is replaced when the identity changes and when a publisher
 is added, removed or moved. A moved publisher must replace the pod: its stored
 state is kept under its name, and only restore, at the next start, puts that
-state at the new path (the running sidecar refuses the move). Adding or removing
+state at the new path (the running sidecar refuses the move). This holds for a
+directory moved to another place and for a file moved with the same file name.
+It does not hold for a file that is renamed: the stored key follows the file
+name, so after `/config/old.ini` becomes `/config/new.ini` a restart restores
+nothing at the new name, and the saved content stays under `old.ini`. Migrate
+the saved content to the new name before you rename a file. Adding or removing
 a subscriber changes the mounts and so replaces the pod too.
+
+**Monitoring.** The sidecar serves Prometheus metrics at `/metrics` on
+`stateMirror.metricsPort` (default `9180`). The chart does not create a scrape
+configuration or install alerts. The pod carries the labels `plugin-name:
+<k8s name>` and `app.kubernetes.io/instance: <release>`, which a `PodMonitor` can
+select. The alert rules, among them `StateMirrorRequiredImportNotSynced` and
+`StateMirrorImportLagging`, are in
+[`ufm-state-mirror/deploy/state-mirror-prometheusrule.yaml`](../ufm-state-mirror/deploy/state-mirror-prometheusrule.yaml);
+apply that file in the namespace your Prometheus watches, with the labels its
+rule selector expects.
 
 **File owner and mode.** A restored file gets the mode and owner recorded when it
 was published (`STATE_MIRROR_RESTORE_OWNERS` limits the owners); an imported file

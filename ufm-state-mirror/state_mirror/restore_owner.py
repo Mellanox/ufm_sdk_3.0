@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import stat
 from dataclasses import dataclass
 from typing import Optional
@@ -47,6 +48,7 @@ RESTORE_OWNERS_ENV = "STATE_MIRROR_RESTORE_OWNERS"
 # 2**32 - 1 means "no change" to chown, so it is not a valid owner.
 MAX_ID = 2**32 - 2
 MAX_MODE = 0o777
+_ID = re.compile(r"[0-9]+")
 
 
 class RestoreRefused(Exception):
@@ -72,10 +74,15 @@ def allowed_owners() -> Optional[frozenset[tuple[int, int]]]:
         return None
     pairs = set()
     for item in raw.split(","):
-        uid, sep, gid = item.strip().partition(":")
-        if not sep or not uid.isdigit() or not gid.isdigit():
-            raise RestoreRefused(f"{RESTORE_OWNERS_ENV} has an invalid item {item.strip()!r}")
-        pairs.add((int(uid), int(gid)))
+        item = item.strip()
+        uid, sep, gid = item.partition(":")
+        # ASCII digits only: str.isdigit() also accepts "\u00b2", which int() cannot parse.
+        if not sep or not _ID.fullmatch(uid) or not _ID.fullmatch(gid):
+            raise RestoreRefused(f"{RESTORE_OWNERS_ENV} has an invalid item {item!r}")
+        pair = (int(uid), int(gid))
+        if pair[0] > MAX_ID or pair[1] > MAX_ID:
+            raise RestoreRefused(f"{RESTORE_OWNERS_ENV} has an out-of-range item {item!r}")
+        pairs.add(pair)
     return frozenset(pairs)
 
 

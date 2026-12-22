@@ -799,6 +799,20 @@ ConfigMap. A report that cannot be written is logged and does not stop the start
 With `--fail-on-uncovered` (or `STATE_MIRROR_FAIL_ON_UNCOVERED_LEGACY_KEYS=true`)
 preflight and restore stop when something is not covered.
 
+**When `--fail-on-uncovered` stops the start.** The log and `report.json` list
+every key that is `not covered`. For each one, either keep it or give it up:
+
+- Keep it: set `legacyKey` on the UFM export member that should read it (the key
+  itself, or for a directory the key prefix) and run preflight again. The key then
+  shows as `taken over`.
+- Give it up: StateMirror has no command that deletes a single old key. If every
+  key that is left is obsolete, leave the flag out (and unset
+  `STATE_MIRROR_FAIL_ON_UNCOVERED_LEGACY_KEYS`). The start goes on and the old
+  keys stay in the storage, unread.
+
+Run preflight again after the change: only keys you meant to leave out should
+still be `not covered`.
+
 ## Deployment ID record
 
 After a successful start the sidecar stores one record per claimant:
@@ -817,7 +831,16 @@ If the ID change is intended:
 python -m state_mirror.index identity --reset --claimant <claimant>
 ```
 
-This removes the record only; no state is deleted.
+This removes the record only; no state is deleted, and the new ID does not
+migrate the data kept under the old one.
+
+When the restore or preflight init container is what refuses to go on, no sidecar
+is running to execute the reset in. Run it from a one-off Job instead: the same
+image, namespace, storage settings and credentials as the blocked workload, and
+the same `STATE_MIRROR_CLAIMANT` (copy it from the rendered workload; the plugin
+chart builds it as `<namespace>/<release>/<ufmFullname>-plugin-<k8s name>`). The
+Job runs the command above once. Then retry the start: the record is gone, so the
+new deployment ID is accepted and stored.
 
 ## File mode and owner on restore
 

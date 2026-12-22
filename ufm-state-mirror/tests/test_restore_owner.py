@@ -493,8 +493,37 @@ class TestAllowedOwners:
         monkeypatch.delenv(restore_owner.RESTORE_OWNERS_ENV, raising=False)
         assert restore_owner.allowed_owners() is None
 
-    @pytest.mark.parametrize("value", ["1", "a:b", "1:", ":1", "1:2:3x"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "1",
+            "a:b",
+            "1:",
+            ":1",
+            "1:2:3x",
+            "\u00b2:1",  # superscript two: isdigit() is true, int() raises
+            "\u00b3:1",
+            "1:\u00b2",
+            "-1:1",
+            ",",
+            "1000:1000,",
+            "1000: 1000",
+            "1:1,,2:2",
+        ],
+    )
     def test_a_bad_list_fails_closed(self, monkeypatch, value):
         monkeypatch.setenv(restore_owner.RESTORE_OWNERS_ENV, value)
-        with pytest.raises(RestoreRefused, match="invalid item"):
+        with pytest.raises(
+            RestoreRefused, match=f"{restore_owner.RESTORE_OWNERS_ENV}.*invalid item"
+        ):
             restore_owner.allowed_owners()
+
+    @pytest.mark.parametrize("value", ["4294967295:1", "1:4294967295", "99999999999999999999:1"])
+    def test_an_id_above_the_largest_valid_one_is_refused(self, monkeypatch, value):
+        monkeypatch.setenv(restore_owner.RESTORE_OWNERS_ENV, value)
+        with pytest.raises(RestoreRefused, match="out-of-range item"):
+            restore_owner.allowed_owners()
+
+    def test_boundary_and_leading_zero_ids_are_accepted(self, monkeypatch):
+        monkeypatch.setenv(restore_owner.RESTORE_OWNERS_ENV, "0:4294967294, 0001:1,0008:1")
+        assert restore_owner.allowed_owners() == frozenset({(0, 4294967294), (1, 1), (8, 1)})

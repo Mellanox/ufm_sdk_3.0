@@ -219,8 +219,11 @@ k8sName, plugin.
 Hash that changes when a classifier change would be refused at reload (the
 schema version, the deployment ID, the owner, whether there is a publisher at
 all, and the path of each publisher). It replaces the pod for those changes.
-A publisher's stored key comes from its name, so a new path under the same
-name moves the key, which only a restore can do: the sidecar refuses it.
+A publisher's stored state is kept under its name, so a new path under the same
+name moves the state, which only a restore can do: the sidecar refuses it.
+That holds for a moved directory and for a file moved with the same file name.
+A renamed file gets a new stored key, so a restart does not bring its saved
+content back; the content has to be migrated before the rename.
 Adding or removing a publisher also replaces the pod. Arguments: root,
 k8sName, plugin.
 */}}
