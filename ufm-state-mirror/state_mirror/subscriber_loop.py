@@ -65,7 +65,15 @@ from state_mirror.classifier import Classifier, Import
 from state_mirror.store import Store
 from state_mirror.subscriber import (
     PRIVATE_DIR,
+    REASON_BACKEND,
+    REASON_BODY_MISMATCH,
+    REASON_BODY_MISSING,
+    REASON_CONFIG,
+    REASON_INCOMPLETE,
     REASON_LOCAL,
+    REASON_MANIFEST,
+    REASON_NOT_PUBLISHED,
+    REASON_PATH,
     REASON_PUBLISH_IN_FLIGHT,
     ImportFailed,
     ImportResult,
@@ -93,6 +101,22 @@ REASON_INTERNAL = "internal"
 # times, with this pause, before it counts as failed.
 IN_FLIGHT_RETRIES = 3
 IN_FLIGHT_RETRY_PAUSE_S = 0.2
+# Every reason a check can fail with: the label values of the failure counter.
+FAILURE_REASONS: tuple[str, ...] = (
+    REASON_CONFIG,
+    REASON_NOT_PUBLISHED,
+    REASON_MANIFEST,
+    REASON_PATH,
+    REASON_BODY_MISSING,
+    REASON_BODY_MISMATCH,
+    REASON_PUBLISH_IN_FLIGHT,
+    REASON_INCOMPLETE,
+    REASON_BACKEND,
+    REASON_LOCAL,
+    REASON_STALE_MANIFEST,
+    REASON_INTERNAL,
+)
+
 # After this many failed checks in a row a publication in flight is reported as
 # a warning: the publisher has probably stopped between its two writes.
 IN_FLIGHT_WARN_AFTER = 5
@@ -125,13 +149,25 @@ class ImportStatus:
     # complete manifest and left the view equal to it. A checkpoint of an
     # earlier run does not count: it says what was applied, not what is there.
     synced: bool = False
-    # Wall-clock time of the last check that found the view up to date or made it so.
+    # Wall-clock times. ``started_at``: since when this import is checked.
+    # ``last_success_at``: the last check that succeeded. It found the manifest
+    # that was applied last, or ran the pass. A full check that failed is
+    # repeated at every poll until it succeeds, so no check succeeds while the
+    # view is known to differ from the manifest: the time since the last
+    # success is how far the view may be behind.
+    # ``last_applied_at``: the last time a newer manifest was applied.
+    # ``last_verified_at``: the last pass, which compares every file of the
+    # view with the manifest.
+    started_at: float = 0.0
     last_success_at: Optional[float] = None
+    last_applied_at: Optional[float] = None
+    last_verified_at: Optional[float] = None
     # Reason of the last check if it failed, else None.
     failure: Optional[str] = None
     # Failed checks since the last successful one.
     consecutive_failures: int = 0
     failures_total: dict[str, int] = field(default_factory=dict)
+    full_check_failures_total: int = 0
     # Checks that ran the pass, and checks that did not need to: the manifest
     # was the one applied last.
     passes_total: int = 0
@@ -176,6 +212,7 @@ class Subscriber:
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
         on_status: Optional[Callable[[list[ImportStatus]], None]] = None,
+        on_run: Optional[Callable[[], None]] = None,
     ):
         if poll_interval_s <= 0 or reconcile_interval_s <= 0:
             raise ValueError("the poll and the reconcile interval must be positive")
@@ -186,6 +223,7 @@ class Subscriber:
         self._clock = clock
         self._sleep = sleep
         self._on_status = on_status
+        self._on_run = on_run
         self._lock = threading.Lock()
         self._classifier = classifier
         self._states: dict[str, _State] = {}
@@ -211,7 +249,10 @@ class Subscriber:
                     states[imported.name] = current
                 else:
                     states[imported.name] = _State(
-                        imported, ImportStatus(imported.name, required=imported.required)
+                        imported,
+                        ImportStatus(
+                            imported.name, required=imported.required, started_at=self._clock()
+                        ),
                     )
             removed = sorted(set(self._states) - set(states))
             replaced = [old for name, old in self._states.items() if states.get(name) is not old]
@@ -314,6 +355,8 @@ class Subscriber:
                 self.run_once()
             except Exception:
                 log.exception("import loop iteration failed; retrying")
+            if self._on_run is not None:
+                self._on_run()
             self._wakeup.wait(timeout=self.poll_interval_s)
 
     def run_once(self, now: Optional[float] = None) -> None:
@@ -365,12 +408,12 @@ class Subscriber:
             log.info("import %s was removed or changed during a check; nothing was applied", name)
             return False, None
         except ImportFailed as failure:
-            self._failed(state, failure.reason, str(failure))
+            self._failed(state, failure.reason, str(failure), full)
             self._report()
             return False, None
         except Exception as exc:
             log.exception("import %s: check failed unexpectedly", name)
-            self._failed(state, REASON_INTERNAL, str(exc))
+            self._failed(state, REASON_INTERNAL, str(exc), full)
             self._report()
             return False, None
         self._succeeded(state, result)
@@ -419,6 +462,7 @@ class Subscriber:
                 # manifest overwrite the view (the write is retried).
                 with self._lock:
                     state.status.applied = found
+                    state.status.last_applied_at = self._clock()
                     state.checkpoint_owed = True
             if state.checkpoint_owed:
                 self._persist_checkpoint(state, classifier, imported)
@@ -452,6 +496,7 @@ class Subscriber:
             else:
                 # The pass compared every file of the view with the manifest.
                 status.passes_total += 1
+                status.last_verified_at = status.last_success_at
                 status.complete = result.complete
                 if result.complete and not status.synced:
                     status.synced = True
@@ -477,12 +522,14 @@ class Subscriber:
                 status.applied[0] if status.applied else "none",
             )
 
-    def _failed(self, state: _State, reason: str, message: str) -> None:
+    def _failed(self, state: _State, reason: str, message: str, full: bool = False) -> None:
         status = state.status
         with self._lock:
             changed = status.failure != reason
             status.failure = reason
             status.consecutive_failures += 1
+            if full:
+                status.full_check_failures_total += 1
             status.failures_total[reason] = status.failures_total.get(reason, 0) + 1
             failures = status.consecutive_failures
         # One line when the import starts failing or fails in another way, not
@@ -517,6 +564,10 @@ class Subscriber:
                     applied=state.status.applied,
                     complete=state.status.complete,
                     synced=state.status.synced,
+                    started_at=state.status.started_at,
+                    last_applied_at=state.status.last_applied_at,
+                    last_verified_at=state.status.last_verified_at,
+                    full_check_failures_total=state.status.full_check_failures_total,
                     last_success_at=state.status.last_success_at,
                     failure=state.status.failure,
                     consecutive_failures=state.status.consecutive_failures,
@@ -635,12 +686,14 @@ def subscriber_from_env(
     store: Store,
     *,
     on_status: Optional[Callable[[list[ImportStatus]], None]] = None,
+    on_run: Optional[Callable[[], None]] = None,
 ) -> Subscriber:
     """A subscriber with the intervals of the environment."""
     return Subscriber(
         classifier,
         store,
         on_status=on_status,
+        on_run=on_run,
         poll_interval_s=float(
             os.environ.get("STATE_MIRROR_IMPORT_POLL_SECONDS", DEFAULT_POLL_INTERVAL_S)
         ),

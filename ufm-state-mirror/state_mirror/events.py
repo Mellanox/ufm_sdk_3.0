@@ -347,6 +347,8 @@ class EventListener:
             try:
                 self._session(targets)
             except Exception as exc:
+                # Before the wait for the next attempt, not after it.
+                self._set(connected=False)
                 delay = self._failed(exc, delay)
                 continue
             finally:
