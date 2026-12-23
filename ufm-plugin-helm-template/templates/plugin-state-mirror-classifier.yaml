@@ -1,0 +1,20 @@
+{{- /* One StateMirror classifier per plugin that uses state sharing, unless the
+plugin brings its own (stateMirror.classifierConfigMap). */}}
+{{- $namespace := include "ufm-plugin.namespace" . }}
+{{- range $name := .Values.plugins.entries | keys | sortAlpha }}
+{{- $plugin := index $.Values.plugins.entries $name }}
+{{- $enabled := true }}{{- if hasKey $plugin "enabled" }}{{ $enabled = $plugin.enabled }}{{- end }}
+{{- $sm := $plugin.stateMirror | default dict }}
+{{- if and $enabled $plugin.image $plugin.tag (include "ufm-plugin.usesStateSharing" $plugin) (not $sm.classifierConfigMap) }}
+{{- $k8sName := $name | replace "_" "-" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ufm-plugin.stateMirror.classifierName" (dict "root" $ "k8sName" $k8sName "plugin" $plugin) }}
+  namespace: {{ $namespace }}
+data:
+  state_mirror.yaml: |
+    {{- include "ufm-plugin.stateMirror.classifier" (dict "root" $ "name" $name "k8sName" $k8sName "plugin" $plugin) | nindent 4 }}
+{{- end }}
+{{- end }}
