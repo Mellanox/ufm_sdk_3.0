@@ -36,7 +36,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 import yaml
 
@@ -47,6 +47,12 @@ log = logging.getLogger(__name__)
 
 SCHEMA_VERSION_ENTRIES = 1
 SCHEMA_VERSION_SHARING = 2
+
+# Directory, directly below a view root, that the sidecar keeps for itself: it
+# stages imported files there before renaming them into a view. An import
+# destination is therefore a directory below its view root, never the view root
+# itself and never inside this directory.
+VIEW_PRIVATE_DIR = ".state-mirror"
 
 OWNER_UFM = "ufm"
 OWNER_PLUGIN = "plugin"
@@ -551,6 +557,25 @@ def _inside(directory: str, candidate: str) -> bool:
     return candidate.startswith(directory.rstrip(os.sep) + os.sep)
 
 
+def view_layout_problem(destination: str, view_roots: Iterable[str]) -> Optional[str]:
+    """Why ``destination`` cannot hold a view below ``view_roots``; ``None`` if it can.
+
+    Both are normalized absolute paths. The application mounts the destination
+    only, so the files staged in ``<view root>/.state-mirror`` stay out of its
+    sight; that needs the destination to be a directory below the view root.
+    """
+    for root in view_roots:
+        if destination == root:
+            return (
+                f"destination {destination!r} is a view root itself; it must be a directory "
+                f"below the view root, so that files are staged outside the destination"
+            )
+        private = os.path.join(root, VIEW_PRIVATE_DIR)
+        if _inside(private, destination):
+            return f"destination {destination!r} is inside the reserved directory {private!r}"
+    return None
+
+
 def _paths_overlap(a: str, b: str) -> bool:
     return _inside(a, b) or _inside(b, a)
 
@@ -895,6 +920,10 @@ class _SharingParser:
                 f"{ctx}: destination {destination!r} is not inside any view root "
                 f"({VIEW_ROOTS_ENV}: {os.pathsep.join(view_roots) or 'not set'})"
             )
+        elif destination is not None:
+            problem = view_layout_problem(destination, view_roots)
+            if problem:
+                self._errors.append(f"{ctx}: {problem}")
         include = self._include(raw.get("include"), ctx)
         required = self._collect(lambda: _coerce_bool(raw.get("required", False), "required", ctx))
         file_mode = self._file_mode(raw.get("fileMode"), ctx)

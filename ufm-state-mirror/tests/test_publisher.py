@@ -192,6 +192,10 @@ class TestManifest:
         assert again.withheld is True
         assert again.files == manifest.files
         assert again.published_files == {}
+        # A reader that does not look at the flag must not take the empty list
+        # for the whole truth and empty its view.
+        manifest.complete = True
+        assert Manifest.from_body(manifest.to_body(), MANIFEST_KEY).complete is False
 
     def test_withheld_that_is_not_a_boolean_is_refused(self, any_store, tree):
         Sidecar(tree, any_store).start()
