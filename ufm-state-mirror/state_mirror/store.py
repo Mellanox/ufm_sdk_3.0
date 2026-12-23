@@ -32,7 +32,9 @@ import base64
 import hashlib
 import logging
 import re
+import threading
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from typing import Iterator, Optional, Protocol
 
 from state_mirror import keys, wire
@@ -98,6 +100,33 @@ class Store(ABC):
         """Perform a cheap backend round-trip or raise on failure."""
 
 
+class _ReadFailures:
+    """Log a backend outage once per key until the error changes or a read succeeds."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        # Keep only recent failures, even when a directory has millions of files.
+        self._recent = OrderedDict()
+
+    def failed(self, key: str, reason: str, exc: Exception) -> None:
+        # Kubernetes includes a fresh request ID and Date in each response.
+        # Compare the status and reason instead of the full HTTP headers.
+        status = getattr(exc, "status", None)
+        detail = getattr(exc, "reason", None) if status else str(exc)
+        signature = (reason, type(exc), status, detail)
+        with self._lock:
+            previous = self._recent.pop(key, None)
+            self._recent[key] = signature
+            if len(self._recent) > 1024:
+                self._recent.popitem(last=False)
+        if previous != signature:
+            log.error("read failed for %s [%s]: %s", key, reason, exc)
+
+    def succeeded(self, key: str) -> None:
+        with self._lock:
+            self._recent.pop(key, None)
+
+
 class RedisStore(Store):
     """:class:`Store` backed by Redis/Valkey: one body key + one ``:meta`` key.
 
@@ -108,6 +137,7 @@ class RedisStore(Store):
 
     def __init__(self, client):
         self._client = client
+        self._read_failures = _ReadFailures()
 
     @property
     def client(self):
@@ -115,7 +145,14 @@ class RedisStore(Store):
         return self._client
 
     def get(self, key: str) -> Optional[tuple[bytes, Meta]]:
-        return wire.read_and_verify(self._client, key)
+        try:
+            result = wire.read_and_verify(self._client, key)
+        except wire.WireError as exc:
+            if exc.reason is not None:
+                self._read_failures.failed(key, exc.reason, exc)
+            raise
+        self._read_failures.succeeded(key)
+        return result
 
     def get_meta(self, key: str) -> Optional[Meta]:
         backend_progress()
@@ -356,6 +393,7 @@ class ConfigMapStore(Store):
     def __init__(self, api: ConfigMapApi, *, max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES):
         self._api = api
         self._max = max_object_bytes
+        self._read_failures = _ReadFailures()
 
     @property
     def api(self) -> ConfigMapApi:
@@ -493,13 +531,15 @@ class ConfigMapStore(Store):
 
     def _read(self, key: str) -> Optional[dict]:
         try:
-            return self._api.read_cm(configmap_name(key))
+            result = self._api.read_cm(configmap_name(key))
         except Exception as exc:
             reason = classify_k8s_error(exc)
-            if reason == "notfound":
-                return None
-            log.error("configmap read failed for %s [%s]: %s", key, reason, exc)
-            raise wire.WireError(f"{key}: configmap read failed: {exc}", reason=reason) from exc
+            if reason != "notfound":
+                self._read_failures.failed(key, reason, exc)
+                raise wire.WireError(f"{key}: configmap read failed: {exc}", reason=reason) from exc
+            result = None
+        self._read_failures.succeeded(key)
+        return result
 
     @staticmethod
     def _meta_of(cm: dict) -> Optional[Meta]:

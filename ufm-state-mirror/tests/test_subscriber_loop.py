@@ -47,6 +47,7 @@ from state_mirror.events import EventsStatus
 from state_mirror.health import HealthState, handle_request, render_metrics
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import read_manifest
+from state_mirror.store import RedisStore
 from state_mirror.subscriber_loop import Subscriber, checkpoint_path, subscriber_from_env
 
 # The publishing UFM pod and the view volume, as in test_subscriber.
@@ -1447,6 +1448,52 @@ class TestReload:
             view_roots=[str(views)],
         )
         return classifier, both
+
+    def test_two_imports_sharing_a_failed_read_log_only_transitions(
+        self, owner, views, caplog, monkeypatch
+    ):
+        _, both = self._two_imports(views)
+        store = owner.store
+        sub = Subscriber(both, store)
+        sub.run_once(now=0)
+        if isinstance(store, RedisStore):
+            backend, method = store.client, "get"
+        else:
+            backend, method = store.api, "read_cm"
+        read = getattr(backend, method)
+        error = RuntimeError("connection refused")
+
+        def fail(key):
+            raise error
+
+        monkeypatch.setattr(backend, method, fail)
+        caplog.clear()
+        for tick in range(1, 31):
+            sub.run_once(now=tick * POLL)
+        # Count all loggers, including wire and store. Both imports read
+        # one manifest, so there is one backend error and two loop warnings.
+        assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
+        assert len(_loop_records(caplog)) == 2
+        assert [s.consecutive_failures for s in sub.status().values()] == [30, 30]
+
+        error = RuntimeError("NOPERM denied")
+        error.status = 403
+        sub.run_once(now=31 * POLL)
+        sub.run_once(now=32 * POLL)
+        assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 2
+
+        # A different key and a different caller must still get diagnostics.
+        for _ in range(2):
+            with pytest.raises(wire.WireError):
+                store.get("ufm:other")
+        assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 3
+
+        monkeypatch.setattr(backend, method, read)
+        sub.run_once(now=33 * POLL)
+        assert all(s.failure is None for s in sub.status().values())
+        monkeypatch.setattr(backend, method, fail)
+        sub.run_once(now=34 * POLL)
+        assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 4
 
     def test_added_import_is_filled_and_the_other_keeps_its_state(self, owner, views):
         one, both = self._two_imports(views)

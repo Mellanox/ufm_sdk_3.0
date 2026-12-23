@@ -355,7 +355,6 @@ def read_and_verify(client: Any, body_key: str) -> Optional[tuple[bytes, Meta]]:
         raw_meta = client.get(meta_key(body_key))
     except Exception as exc:
         reason = classify_redis_error(exc)
-        log.error("read of metadata for %s failed [%s]: %s", body_key, reason, exc)
         raise WireError(f"{body_key}: metadata read failed: {exc}", reason=reason) from exc
     if raw_meta is None:
         log.debug("%s has no metadata in Redis (bootstrap path)", body_key)
@@ -372,7 +371,6 @@ def read_and_verify(client: Any, body_key: str) -> Optional[tuple[bytes, Meta]]:
         body = client.get(body_key)
     except Exception as exc:
         reason = classify_redis_error(exc)
-        log.error("read of body for %s failed [%s]: %s", body_key, reason, exc)
         raise WireError(f"{body_key}: body read failed: {exc}", reason=reason) from exc
     return verify_body(body, meta, body_key), meta
 
