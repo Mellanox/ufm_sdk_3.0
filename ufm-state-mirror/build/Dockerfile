@@ -24,7 +24,10 @@ ENV PYTHONUNBUFFERED=1 \
     DEBIAN_FRONTEND=noninteractive \
     PATH=/opt/venv/bin:$PATH
 
+# apt-get upgrade: the base image is behind the Ubuntu security updates between
+# its own rebuilds, so take them here.
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         python3 python3-venv ca-certificates \
     && python3 -m venv /opt/venv \
@@ -33,7 +36,10 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+# pip is needed only for this step. The copy that Ubuntu puts in the venv (24.0)
+# has open advisories, so it is removed once the dependencies are in.
+RUN pip install --no-cache-dir -r /app/requirements.txt \
+    && pip uninstall -y pip
 
 COPY state_mirror /app/state_mirror
 
