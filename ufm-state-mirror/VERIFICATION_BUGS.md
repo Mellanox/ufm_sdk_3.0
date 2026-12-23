@@ -41,7 +41,7 @@ image settings for that upgrade. See both chart READMEs for failure recovery.
   retirement and upgrade regressions; Ruff 0.6.9 lint/format.
 - Plugin chart: eight lifecycle/render tests; all 66 existing validation checks;
   Helm lint; rendered classifiers also exercised by SDK publisher tests.
-- UFM: 153 tests passed, two Linux realtime-signal cases skipped, across lifecycle,
+- UFM: 155 tests passed, two Linux realtime-signal cases skipped, across lifecycle,
   classifier/sharing/watchdog rendering, handoff/init, skeleton-upgrade and Docker
   configuration suites. SDK imports were enabled against the paired checkout.
 - `bash -n docker_ubuntu/docker_init.sh` and both repositories' `git diff --check`.

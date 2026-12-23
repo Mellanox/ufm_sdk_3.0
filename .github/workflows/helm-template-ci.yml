@@ -101,6 +101,12 @@ jobs:
             fi
           }
 
+          # Lifecycle Jobs have their own temporary API credentials. Runtime
+          # assertions must inspect only ordinary release resources.
+          runtime_objects() {
+            awk 'BEGIN{RS="---\n"; ORS="---\n"} !/helm.sh\/hook:/ {print}'
+          }
+
           render() { helm template test "${CHART}" -f "${CHART}/$1" -n "${NS}"; }
           render_set() { helm template test "${CHART}" -f "${CHART}/$1" --set "$2" -n "${NS}"; }
 
@@ -288,6 +294,8 @@ jobs:
           # --- State sharing: access to the cluster and to Redis ---
           echo "--- ci-values-state-sharing.yaml: RBAC and Redis assertions ---"
           OUT=$(render ci-values-state-sharing.yaml)
+          assert_contains "independent lifecycle hooks are present" "$OUT" "state-mirror-lifecycle"
+          OUT=$(printf '%s\n' "$OUT" | runtime_objects)
           assert_count    "one ServiceAccount per sharing plugin" "$OUT" "^kind: ServiceAccount" 2
           assert_count    "one RoleBinding per sharing plugin"    "$OUT" "kind: RoleBinding" 2
           assert_count    "one Role per sharing plugin (ConfigMaps)" "$OUT" '"configmaps"' 2
@@ -304,13 +312,15 @@ jobs:
           assert_contains "an importing plugin may watch"  "$SUBS_ROLE" '"watch"'
           assert_contains "its Role is for the right plugin" "$BOTH_ROLE" "plugin-name: plugin-both"
 
-          echo "--- ci-values-state-sharing.yaml + Redis: no cluster access ---"
+          echo "--- ci-values-state-sharing.yaml + Redis: no runtime cluster access ---"
           OUT=$(helm template test "${CHART}" -f "${CHART}/ci-values-state-sharing.yaml" -n "${NS}" \
             --set stateMirror.backend=redis --set redis.external.host=redis.example \
             --set redis.external.username=chart-user --set redis.external.existingSecret=chart-secret \
             --set plugins.entries.plugin_both.stateMirror.redis.username=own-user \
             --set plugins.entries.plugin_both.stateMirror.redis.existingSecret=own-secret)
-          assert_not_contains "no ServiceAccount with Redis" "$OUT" "kind: ServiceAccount"
+          assert_contains "Redis shutdown hooks have independent credentials" "$OUT" "state-mirror-lifecycle"
+          OUT=$(printf '%s\n' "$OUT" | runtime_objects)
+          assert_not_contains "no runtime ServiceAccount with Redis" "$OUT" "kind: ServiceAccount"
           assert_not_contains "no Role with Redis"           "$OUT" "kind: Role"
           assert_not_contains "no token mount with Redis"    "$OUT" "mountPath: /var/run/secrets"
           assert_count    "the pod still has no automatic token" "$OUT" "automountServiceAccountToken: false" 2
