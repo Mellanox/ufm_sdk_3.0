@@ -47,7 +47,8 @@ nodeSelector: {}
 imagePullSecrets: []
 
 # State sharing (StateMirror). Used only by a plugin that sets publishers,
-# subscribers or stateMirror.classifierConfigMap under plugins.entries.<name>;
+# subscribers, stateMirror.retiredExports or stateMirror.classifierConfigMap
+# under plugins.entries.<name>;
 # a plugin without them renders exactly as before. Needs ufmFiles.mode=configmap.
 stateMirror:
   # Required when any plugin uses state sharing. Must equal the deployment ID of
@@ -78,6 +79,11 @@ stateMirror:
   livenessProbe: {periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 6}
   # Size of the emptyDir that holds the imported files of one plugin.
   viewSizeLimit: 1Gi
+  # Lifecycle hooks stop removed workloads before Helm deletes their access,
+  # and release their claims without deleting their stored data. Must exceed
+  # the longest plugin termination grace, including its final StateMirror save.
+  # Keep deploymentId, image and backend configured when removing the last entry.
+  lifecycleTimeoutSeconds: 180
 
 # Redis/Valkey backend (stateMirror.backend=redis). Same shape as the UFM chart.
 redis:

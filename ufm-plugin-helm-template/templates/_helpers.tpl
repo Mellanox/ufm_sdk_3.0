@@ -47,7 +47,7 @@ classifier ConfigMap. Argument: the plugin's values.
 */}}
 {{- define "ufm-plugin.usesStateSharing" -}}
 {{- $sm := .stateMirror | default dict -}}
-{{- if or .publishers .subscribers $sm.classifierConfigMap -}}y{{- end -}}
+{{- if or .publishers .subscribers $sm.classifierConfigMap $sm.retiredExports -}}y{{- end -}}
 {{- end }}
 
 {{- define "ufm-plugin.anyStateSharing" -}}
@@ -195,6 +195,9 @@ k8sName, plugin.
 {{- define "ufm-plugin.stateMirror.classifier" -}}
 {{- $id := required "stateMirror.deploymentId is required when a plugin uses state sharing" (.root.Values.stateMirror | default dict).deploymentId -}}
 {{- $doc := dict "schemaVersion" 2 "deploymentId" $id "owner" (printf "plugin:%s" .k8sName) -}}
+{{- with (.plugin.stateMirror | default dict).retiredExports -}}
+{{- $_ := set $doc "retiredExports" . -}}
+{{- end -}}
 {{- $name := .name -}}
 {{- if .plugin.publishers -}}
 {{- $exports := list -}}
