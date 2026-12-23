@@ -355,7 +355,7 @@ class ConfigMapApi(Protocol):
 
     def delete_cm(self, name: str) -> None: ...
 
-    def list_cms(self, label_selector: str) -> list[dict]: ...
+    def list_cms(self, label_selector: str, *, metadata_only: bool = False) -> list[dict]: ...
 
     def watch_cms(self, label_selector: str, *, timeout_s: float) -> Iterator[Optional[dict]]:
         """Watch the objects ``label_selector`` selects, for at most ``timeout_s``.
@@ -493,7 +493,7 @@ class ConfigMapStore(Store):
     def list_keys(self, prefix: str) -> list[str]:
         selector = list_selector(prefix)
         try:
-            items = self._api.list_cms(selector)
+            items = self._api.list_cms(selector, metadata_only=True)
         except Exception as exc:
             reason = classify_k8s_error(exc)
             log.error("configmap list failed [%s]: %s", reason, exc)
@@ -509,7 +509,7 @@ class ConfigMapStore(Store):
         """Prove API/RBAC reachability without mutating cluster state."""
         selector = f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}"
         try:
-            self._api.list_cms(selector)
+            self._api.list_cms(selector, metadata_only=True)
         except Exception as exc:
             reason = classify_k8s_error(exc)
             raise wire.WireError(f"configmap probe failed: {exc}", reason=reason) from exc

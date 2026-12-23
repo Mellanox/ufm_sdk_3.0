@@ -141,7 +141,7 @@ class _RecordingCoreV1:
 
     def list_namespaced_config_map(self, namespace, **kwargs):
         self.kwargs["list"] = kwargs
-        return types.SimpleNamespace(items=[])
+        return types.SimpleNamespace(items=[], metadata=types.SimpleNamespace(_continue=None))
 
 
 class TestK8sConfigMapApiTimeouts:
@@ -244,7 +244,7 @@ class TestFailClosed:
 
 class TestErrorClassification:
     def test_probe_403_raises_forbidden(self, cm_store, cm_api):
-        def boom(_selector):
+        def boom(_selector, *, metadata_only=False):
             raise _ApiException(403)
 
         cm_api.list_cms = boom

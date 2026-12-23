@@ -319,7 +319,7 @@ class FakeConfigMapApi:
     def close(self):
         self.closed = True
 
-    def list_cms(self, label_selector):
+    def list_cms(self, label_selector, *, metadata_only=False):
         wanted = dict(term.split("=", 1) for term in label_selector.split(",") if term)
         self.list_selectors.append(label_selector)
         out = []

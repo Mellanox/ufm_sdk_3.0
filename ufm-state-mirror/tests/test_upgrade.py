@@ -86,7 +86,7 @@ class FakeConfigMaps:
     def delete_cm(self, name):
         self.objs.pop(name, None)
 
-    def list_cms(self, label_selector):
+    def list_cms(self, label_selector, *, metadata_only=False):
         key, value = label_selector.split("=", 1)
         return [
             copy.deepcopy(obj)
