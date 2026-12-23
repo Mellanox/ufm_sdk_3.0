@@ -80,6 +80,9 @@ class Owner:
             state=HealthState(allow_poll_only=True),
             publisher=publisher,
         )
+        # These tests deliver observed deletes explicitly. A real watcher
+        # started by reload would also report the deletions we mean to miss.
+        self.mirror._arm = lambda _resolver, _handler: None
         assert self.mirror._start_publisher()
 
     def publish(self):
