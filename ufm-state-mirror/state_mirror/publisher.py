@@ -170,6 +170,9 @@ class Manifest:
     # The ownership claim of the export is rejected: it is not published, and
     # ``files`` is kept only so that restore finds the state of the owner again.
     withheld: bool = False
+    # Export-wide, including members that have no file yet. None indicates
+    # a legacy manifest whose contents cannot be classified by an importer.
+    handlers: Optional[tuple[str, ...]] = None
 
     @property
     def published_files(self) -> dict[str, ManifestFile]:
@@ -197,6 +200,8 @@ class Manifest:
                 item["key"] = entry.key
             files[path] = item
         payload: dict[str, Any] = {}
+        if self.handlers is not None:
+            payload["handlers"] = list(self.handlers)
         if self.deleted:
             payload["deleted"] = sorted(self.deleted)
         if self.withheld:
@@ -268,6 +273,7 @@ class Manifest:
             files=files,
             deleted=tuple(deleted),
             withheld=withheld,
+            handlers=_key_list(data.get("handlers"), key, "handlers"),
             legacy_migrated=data.get("legacy_migrated") is True,
             legacy_keys=_legacy_keys(data.get("legacy_keys"), key),
             restored_keys=_key_list(data.get("restored_keys"), key, "restored_keys"),
@@ -425,6 +431,9 @@ class _ExportState:
     manifest_key: str
     revision: int = 0
     files: dict[str, ManifestFile] = field(default_factory=dict)
+    # Keep the previous classification until a successful scan replaces
+    # the previous publisher's list, including during a handler change.
+    previous_handlers: Optional[tuple[str, ...]] = ()
     # The manifest object as last read or written; what the conditional write expects.
     stored: Optional[tuple[bytes, wire.Meta]] = None
     dirty: bool = False
@@ -815,6 +824,7 @@ class Publisher:
                     f"publisher; this publisher took epoch {epoch} and does not overwrite it"
                 )
             if manifest is not None:
+                state.previous_handlers = manifest.handlers
                 state.files = dict(manifest.files)
                 state.revision = manifest.revision
                 state.deleted = set(manifest.deleted) & state.member_paths
@@ -1024,6 +1034,11 @@ class Publisher:
         reload; what that scan does not find leaves the list then, and not
         before, so a scan that fails does not take a saved file out of it.
         """
+        old = {member.handler.value for member in state.export.members}
+        if old != {member.handler.value for member in export.members}:
+            if state.previous_handlers is not None:
+                state.previous_handlers = tuple(sorted(old.union(state.previous_handlers)))
+            state.dirty = True
         unchanged = set(state.export.members) & set(export.members)
         if state.export.root != export.root:
             unchanged = set()
@@ -1356,6 +1371,12 @@ class Publisher:
         for name, state in sorted(self._exports.items()):
             self._settle_path_types(state)
             complete = name not in failed_exports
+            if complete and not state.moved and not state.stale:
+                current = {member.handler.value for member in state.export.members}
+                previous = state.previous_handlers
+                if previous is None or not current.issuperset(previous):
+                    state.dirty = True
+                state.previous_handlers = ()
             if state.complete != complete or (complete and state.revision == 0):
                 state.complete = complete
                 state.dirty = True
@@ -1612,7 +1633,13 @@ class Publisher:
     # --- internals ----------------------------------------------------------
 
     def _manifest(self, state: _ExportState, epoch: int, revision: int) -> Manifest:
+        handlers = {member.handler.value for member in state.export.members}
+        previous = state.previous_handlers
+        if state.retired and not state.files:
+            previous = ()
+            handlers.clear()
         return Manifest(
+            handlers=None if previous is None else tuple(sorted(handlers.union(previous))),
             deployment_id=self.identity.deployment_id,
             owner=self.identity.owner,
             export=state.export.name,

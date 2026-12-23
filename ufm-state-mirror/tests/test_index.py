@@ -982,6 +982,7 @@ class TestSubscriptions:
         assert pod.mirror.apply_claims()
         assert pod.ready() == 200
         assert "no owner has claimed its export" in caplog.text
+        assert "deployment fabric-a, expected ufm/conf" in caplog.text
         assert "not ready" not in caplog.text
         assert 'state_mirror_import_unowned{import="ufm-conf"} 1' in pod.metrics()
         assert (views / "conf" / "a.conf").read_bytes() == b"conf"

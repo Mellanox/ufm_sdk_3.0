@@ -922,12 +922,15 @@ class Mirror:
             log.info("ownership claim of export %s is accepted now", name)
         for name in result.displaced:
             log.warning("this claim took over the shared path of %s; its record is rejected", name)
+        sources = {i.name: f"{i.owner.label}/{i.export}" for i in self._declared.imports}
         for name, required in sorted(result.unowned.items()):
             if name not in self.state.imports_unowned or not self.state.imports_unowned[name]:
                 log.warning(
-                    "import %s: no owner has claimed its export%s",
+                    "import %s: no owner has claimed its export%s (deployment %s, expected %s)",
                     name,
                     " (required: not ready)" if required and name not in synced else "",
+                    self._declared.deployment_id,
+                    sources.get(name, name),
                 )
         self._conflicts = set(result.rejected)
         self.state.set_claims(

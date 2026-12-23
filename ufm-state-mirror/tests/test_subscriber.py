@@ -144,6 +144,74 @@ def _run(store, views, **fields):
     return import_once(store, classifier, imported)
 
 
+@pytest.mark.parametrize("mixed", [True, False])
+def test_sqlite_member_refuses_entire_export_even_when_excluded(any_store, views, tmp_path, mixed):
+    import sqlite3
+
+    root = tmp_path / "source"
+    root.mkdir()
+    db = sqlite3.connect(root / "private")
+    db.execute("CREATE TABLE t (v TEXT)")
+    db.close()
+    members = [{"path": "private", "handler": "sqlite"}]
+    if mixed:
+        (root / "sample.db").write_bytes(b"plain")
+        members.append({"path": "sample.db", "handler": "blob"})
+    config = Classifier.from_dict(
+        {
+            "schemaVersion": 2,
+            "deploymentId": "fabric-a",
+            "owner": "ufm",
+            "exports": [
+                {
+                    "name": "conf",
+                    "root": str(root),
+                    "sharedRoot": "/opt/ufm/files/conf",
+                    "members": members,
+                }
+            ],
+        }
+    )
+    pub = Publisher(
+        config,
+        any_store,
+        ufm_version="7.0.1",
+        written_by="test",
+        claimant="ns/release/ufm",
+        pod_uid="p1",
+    )
+    mirror = Mirror(config, any_store, "7.0.1", "test", publisher=pub)
+    assert mirror._start_publisher()
+    assert mirror.full_scan().succeeded
+    with pytest.raises(ImportFailed) as error:
+        _run(any_store, views, include=["sample.db"] if mixed else ["private"])
+    assert error.value.reason == subscriber.REASON_CONFIG
+    assert not (views / "conf").exists()
+    if mixed:
+        # Removing SQLite lets the ordinary blob through despite its extension.
+        members.pop(0)
+        config = Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [
+                    {
+                        "name": "conf",
+                        "root": str(root),
+                        "sharedRoot": "/opt/ufm/files/conf",
+                        "members": members,
+                    }
+                ],
+            }
+        )
+        mirror._arm = lambda _resolver, _handler: None
+        mirror.reload(config)
+        assert mirror.full_scan().succeeded
+        _run(any_store, views)
+        assert (views / "conf/sample.db").read_bytes() == b"plain"
+
+
 def _run_at(store, views, destination):
     """Run the import with a destination that classifier validation refuses."""
     classifier, imported = _plugin(views)

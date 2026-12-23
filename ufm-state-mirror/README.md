@@ -434,7 +434,12 @@ equal to the export of the other owner. It does so by repeating one pass,
 `state_mirror.subscriber.import_once`, as described under "The import loop"
 below. One pass:
 
-1. Read the owner's export manifest and verify it.
+1. Verify the export manifest and its list of member handlers. A SQLite member
+   blocks the entire import with reason `config`, including filtered views and
+   cached revisions. An older manifest without handler information also blocks
+   import. Upgrade publishers first and wait for a successful full scan before
+   upgrading subscribers. Restrict backend credentials separately to control
+   direct reads.
 2. Fetch every file whose content differs from the local copy and verify it.
    Accepted bodies are written to a staging directory.
 3. Rename the staged files into the destination, with the mode the owner
@@ -449,7 +454,7 @@ fails with one of these reasons:
 
 | Reason | Meaning |
 | --- | --- |
-| `config` | The import cannot run as configured (no `deploymentId`, wrong destination). |
+| `config` | The import cannot run as configured (missing deployment ID, wrong destination, missing or disallowed export handlers). |
 | `not_published` | The owner has no manifest for the export, or only the one of its first start (revision 0, see below). |
 | `manifest` | The manifest is corrupt, of a newer schema, of another owner or export, or points at a key of another owner. |
 | `path` | The manifest lists a path that is absolute, contains `.` or `..`, or is both a file and a directory. Checked for every path, also one `include` leaves out, before anything is written. |

@@ -530,6 +530,8 @@ class BaseHandler:
         or a chown, or after a member was renamed and kept its key) is written
         again, so the two never disagree.
         """
+        if meta.handler != self.entry.handler.value:
+            return False
         return (meta.identity, meta.export, meta.path, meta.mode, meta.uid, meta.gid) == (
             self.identity,
             file.export,

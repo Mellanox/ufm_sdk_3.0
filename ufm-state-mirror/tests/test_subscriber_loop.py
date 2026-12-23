@@ -1148,6 +1148,22 @@ class TestIntervals:
             subscriber_from_env(classifier, owner.store)
 
 
+@pytest.mark.parametrize("handlers", [None, ("sqlite",), ("sqlite", "blob"), ("unknown",)])
+def test_unsafe_export_refused_before_filters_and_cached_success(owner, views, handlers):
+    sub = _subscriber(owner.store, views, include=["a.conf"])
+    sub.run_once(now=0)
+    before = _snapshot(views / "conf")
+    _rewrite_manifest(owner.store, lambda m: setattr(m, "handlers", handlers))
+    sub.run_once(now=POLL)
+    assert _status(sub).failure == subscriber.REASON_CONFIG
+    assert _snapshot(views / "conf") == before
+    # A new process reading the same checkpoint must refuse it too.
+    again = _subscriber(owner.store, views, include=["a.conf"])
+    again.run_once(now=0)
+    assert _status(again).failure == subscriber.REASON_CONFIG
+    assert not _status(again).synced
+
+
 class TestOutage:
     def test_loop_keeps_running_and_recovers_without_a_restart(self, owner, views, caplog):
         store = _DownStore(owner.store)
