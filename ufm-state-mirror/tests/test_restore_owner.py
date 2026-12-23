@@ -286,6 +286,79 @@ class TestPrivateBeforeTheRename:
 
 
 class TestPluginRestore:
+    @pytest.mark.parametrize("handler", ["blob", "atomic_blob", "sqlite", "directory"])
+    @pytest.mark.parametrize("special", [0o4000, 0o2000, 0o1000])
+    def test_nested_publish_restore(
+        self, fake_redis, tmp_path, handler, special, caplog, monkeypatch
+    ):
+        import sqlite3
+
+        source = tmp_path / "source"
+        target = tmp_path / "target"
+        target.mkdir()
+        target.chmod(0o770)
+        path = "a/b/member"
+        rel = path + "/item" if handler == "directory" else path
+        original = source / rel
+        original.parent.mkdir(parents=True)
+        if handler == "sqlite":
+            db = sqlite3.connect(original)
+            db.execute("CREATE TABLE t (v TEXT)")
+            db.close()
+        else:
+            original.write_bytes(b"saved")
+        original.chmod(special | 0o640)
+        members = [{"path": path, "handler": handler}]
+        (writer,) = _handlers(_classifier(source, members), fake_redis, FakePublication())
+        before = _mode(original)
+        if before != special | 0o640:
+            # Some filesystems silently clear setuid/setgid on chmod. Inject
+            # the missing bits at the common publication boundary there.
+            from types import SimpleNamespace
+
+            ship = writer._ship
+
+            def with_bits(key, body, fs_path, child=None, status=None):
+                info = status or os.stat(fs_path)
+                recorded = SimpleNamespace(
+                    st_mode=info.st_mode | special, st_uid=info.st_uid, st_gid=info.st_gid
+                )
+                return ship(key, body, fs_path, child=child, status=recorded)
+
+            monkeypatch.setattr(writer, "_ship", with_bits)
+        assert writer.mirror().succeeded
+        assert _mode(original) == before
+        assert "special permission bits" in caplog.text
+        assert _meta(fake_redis, rel)["mode"] == 0o640
+        assert restore.run(_classifier(target, members), RedisStore(fake_redis), UFM_VERSION) == 0
+        assert _mode(target / rel) == 0o640
+        assert _mode(target / "a") == _mode(target / "a/b") == 0o770
+        if handler == "sqlite":
+            db = sqlite3.connect(target / rel)
+            db.execute("INSERT INTO t VALUES ('restored')")
+            db.commit()
+            db.close()
+        else:
+            assert (target / rel).read_bytes() == b"saved"
+
+    def test_root_owner_checked_only_when_assigned(self, fake_redis, tmp_path, monkeypatch):
+        classifier, _ = _publish_tree(fake_redis, tmp_path)
+        path = "plugins/secret/cv_credentials"
+        dirs = _meta(fake_redis, path)["dirs"]
+        dirs["."] = {"mode": 0o700, "uid": 12345, "gid": 12345}
+        _set_meta(fake_redis, path, dirs=dirs)
+        monkeypatch.setenv(restore_owner.RESTORE_OWNERS_ENV, f"{os.getuid()}:{os.getgid()}")
+        root = tmp_path / "plugins"
+        root.chmod(0o750)
+        _wipe(tmp_path)
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 0
+        assert _mode(root) == 0o750
+        assert root.stat().st_uid == os.getuid()
+        _wipe(tmp_path)
+        root.rmdir()
+        assert restore.run(classifier, RedisStore(fake_redis), UFM_VERSION) == 1
+        assert not root.exists()
+
     def test_empty_plugin_directory_inherits_the_volume_permissions(
         self, any_store, tmp_path, monkeypatch
     ):
@@ -301,12 +374,12 @@ class TestPluginRestore:
             assert restore.run(classifier, any_store, UFM_VERSION) == 0
             owners = []
             monkeypatch.setattr(os, "geteuid", lambda: 0)
-            monkeypatch.setattr(os, "chown", lambda path, uid, gid: owners.append((path, uid, gid)))
+            monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: owners.append((uid, gid)))
             prepare_watch_dirs(classifier.entries)
         finally:
             os.umask(old_umask)
         assert _mode(reports) == 0o770
-        assert owners == [(str(reports), data.stat().st_uid, data.stat().st_gid)]
+        assert owners == [(data.stat().st_uid, data.stat().st_gid)]
 
     def test_plugin_wal_restore_can_be_snapshotted_on_a_read_only_mount(self, fake_redis, tmp_path):
         import sqlite3

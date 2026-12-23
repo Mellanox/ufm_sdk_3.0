@@ -157,3 +157,33 @@ def apply(fd: int, recorded: Recorded, where: str, *, default_mode: int) -> None
         log.warning(
             "fchown of restored %s to %d:%d failed: %s", where, recorded.uid, recorded.gid, exc
         )
+
+
+def ensure_directory(directory: str) -> None:
+    """Create missing watch or restore parents with the volume's access rights."""
+    missing = []
+    path = os.path.abspath(directory)
+    while not os.path.lexists(path):
+        path, name = os.path.split(path)
+        missing.append(name)
+    if not missing and os.path.isdir(path):
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        for name in reversed(missing):
+            parent = os.fstat(fd)
+            try:
+                os.mkdir(name, 0o700, dir_fd=fd)
+                created = True
+            except FileExistsError:
+                created = False
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            if created:
+                if os.geteuid() == 0:
+                    os.fchown(fd, parent.st_uid, parent.st_gid)
+                os.fchmod(fd, stat.S_IMODE(parent.st_mode) & 0o3777)
+    finally:
+        os.close(fd)

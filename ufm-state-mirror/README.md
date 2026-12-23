@@ -876,9 +876,20 @@ The recorded values are not trusted. On the ConfigMap backend any StateMirror
 account in the namespace can rewrite another owner's metadata, and restore runs
 as root. Before it applies anything, restore refuses a recorded:
 
-- mode with a setuid, setgid or sticky bit, or any bit above `0777`;
+- regular file mode with any bit above `0777`, including setuid, setgid and sticky bits;
 - `uid` or `gid` that is not a whole number in `0` .. `4294967294`, or only one of the two;
-- owner outside `STATE_MIRROR_RESTORE_OWNERS`, when that list is set.
+- owner outside `STATE_MIRROR_RESTORE_OWNERS`, when that list is set. An existing
+  volume root keeps its current owner and permissions, so its recorded owner
+  needs no grant. A missing root still requires the grant.
+
+Publication strips special bits from regular file metadata and logs a warning.
+The source file keeps its permissions. If an older snapshot fails this check,
+preserve the original volume and backend, republish from the trusted source
+with the updated sidecar, and verify a successful scan before retrying restore.
+If only the backup survives, recover it in isolation and verify its contents
+before republishing. Never relax restore checks to accept special bits.
+On a fresh plugin volume, missing parent directories above a saved member
+inherit their parent's ownership and permissions.
 
 A refused value is never applied. Restore of the entry fails and the log names
 the file and the value, so the pod stays in its init phase. The check runs for

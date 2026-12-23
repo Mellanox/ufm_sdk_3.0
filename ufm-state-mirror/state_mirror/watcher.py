@@ -26,11 +26,11 @@ from __future__ import annotations
 
 import logging
 import os
-import stat
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 from state_mirror.classifier import Entry
+from state_mirror.restore_owner import ensure_directory
 
 log = logging.getLogger(__name__)
 
@@ -156,27 +156,10 @@ def prepare_watch_dirs(entries: list[Entry]) -> None:
     it as if it had made it. A failure is logged; the sidecar reports it.
     """
     for directory, _recursive in PathResolver(entries).watch_dirs():
-        missing = []
-        path = os.path.normpath(directory)
-        while not os.path.isdir(path):
-            missing.append(path)
-            parent = os.path.dirname(path)
-            if parent == path:
-                break
-            path = parent
-        for new in reversed(missing):
-            try:
-                parent = os.stat(os.path.dirname(new))
-                os.mkdir(new, 0o700)
-                os.chmod(new, stat.S_IMODE(parent.st_mode) & 0o3777)
-                if hasattr(os, "geteuid") and os.geteuid() == 0:
-                    os.chown(new, parent.st_uid, parent.st_gid)
-                log.info("created the watch directory %s", new)
-            except FileExistsError:
-                continue
-            except OSError as exc:
-                log.error("cannot create the watch directory %s: %s", new, exc)
-                break
+        try:
+            ensure_directory(directory)
+        except OSError as exc:
+            log.error("cannot create the watch directory %s: %s", directory, exc)
 
 
 def build_observer(resolver: PathResolver, handler: MirrorEventHandler) -> ObserverSetup:

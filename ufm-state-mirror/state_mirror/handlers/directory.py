@@ -112,13 +112,23 @@ class DirectoryHandler(BaseHandler):
         # children are restored; its recorded mode is applied after them,
         # deepest first, so a read-only directory (0500) can still be filled.
         self._final_dir_modes: list[tuple[str, int]] = []
-        root_recorded = self._member_root_recorded(children, allowed)
         created = not os.path.lexists(self.entry.path)
+        # Always validate the recorded fields. The allow-list governs only
+        # assignments, and an existing mount keeps its owner and mode.
+        root_recorded = self._member_root_recorded(children, allowed if created else None)
         # With no saved children, let prepare_watch_dirs create a missing
         # plugin directory with the volume's owner and permissions.
-        if created and not children and self.identity and self.identity.owner.startswith("plugin:"):
-            return False
-        os.makedirs(self.entry.path, exist_ok=True)
+        if created:
+            parent = os.path.dirname(self.entry.path)
+            if self.identity and self.identity.owner.startswith("plugin:"):
+                if not children:
+                    return False
+                restore_owner.ensure_directory(parent)
+            else:
+                os.makedirs(parent, exist_ok=True)
+            os.mkdir(self.entry.path, DEFAULT_RESTORED_DIR_MODE)
+        elif not os.path.isdir(self.entry.path):
+            raise NotADirectoryError(self.entry.path)
         try:
             if created:
                 self._apply_new_dir(self.entry.path, ".", root_recorded)

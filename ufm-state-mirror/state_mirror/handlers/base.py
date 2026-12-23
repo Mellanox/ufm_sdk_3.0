@@ -381,6 +381,9 @@ class BaseHandler:
             # the file.
             status = os.stat(fs_path)
         mode = stat.S_IMODE(status.st_mode)
+        if mode & ~restore_owner.MAX_MODE:
+            log.warning("publishing %s without special permission bits (mode %#o)", fs_path, mode)
+            mode &= restore_owner.MAX_MODE
         file = PublishedFile(
             export=self.entry.export,
             path=self.export_path_of(child),
@@ -594,7 +597,10 @@ class BaseHandler:
         """
         directory = os.path.dirname(path)
         if directory:
-            os.makedirs(directory, exist_ok=True)
+            if meta and meta.identity and meta.identity.owner.startswith("plugin:"):
+                restore_owner.ensure_directory(directory)
+            else:
+                os.makedirs(directory, exist_ok=True)
         prev = BaseHandler._stat_or_none(path)
         recorded = restore_owner.NOTHING
         if meta is not None:
