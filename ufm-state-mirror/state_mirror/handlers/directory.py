@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import os
 import stat
+from collections import OrderedDict
 from contextlib import suppress
 from typing import Optional
 
@@ -377,13 +378,35 @@ class DirectoryHandler(BaseHandler):
                         writes += 1
                     else:
                         reads += 1
+                    if hasattr(self, "_mirror_failures"):
+                        self._mirror_failures.pop(full, None)
                 except Exception as exc:
-                    log.exception("mirror: child failed %s; continuing with siblings", full)
+                    self._report_mirror_failure(full, exc)
                     failures.append(exc)
+            if hasattr(self, "_mirror_failures"):
+                self._mirror_failures.pop(self.entry.path, None)
         except Exception as exc:
-            log.exception("mirror: directory traversal failed for %s", self.entry.path)
+            self._report_mirror_failure(self.entry.path, exc)
             failures.append(exc)
         return MirrorResult(writes=writes, reads=reads, failures=tuple(failures))
+
+    def _report_mirror_failure(self, path: str, exc: Exception) -> None:
+        # Keep diagnostics bounded while still returning every failure for metrics.
+        if not hasattr(self, "_mirror_failures"):
+            self._mirror_failures = OrderedDict()
+        signature = (type(exc), getattr(exc, "errno", None), str(exc))
+        previous = self._mirror_failures.pop(path, None)
+        self._mirror_failures[path] = signature
+        if len(self._mirror_failures) > 1024:
+            self._mirror_failures.popitem(last=False)
+        if previous != signature:
+            log.error(
+                "mirror: cannot publish %s in export %s: %s; the export stays incomplete "
+                "and required imports wait until it can be published",
+                path,
+                self.entry.export or self.entry.path,
+                exc,
+            )
 
     def _read_file_nofollow(self, relpath: str) -> tuple[bytes, os.stat_result]:
         """Read one regular child without following any path component.

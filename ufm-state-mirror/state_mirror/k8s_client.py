@@ -267,6 +267,7 @@ class K8sConfigMapApi:
         return {
             "name": meta.name,
             "resource_version": meta.resource_version,
+            "labels": dict(meta.labels or {}),
             "annotations": dict(meta.annotations or {}),
             "data": dict(cm.data or {}),
             "binary_data": dict(cm.binary_data or {}),

@@ -31,6 +31,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import suppress
+from dataclasses import replace
 from typing import Optional
 
 from state_mirror import identity, inventory
@@ -992,7 +993,7 @@ class Mirror:
             self.reload(active_classifier(declared, result))
         except Exception:
             self._set_rejected(None)
-            self._restore_claims()
+            self._restore_claims(declared)
             raise
         self._declared = declared
         self._report_claims(result)
@@ -1043,7 +1044,7 @@ class Mirror:
                 reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
             )
 
-    def _restore_claims(self) -> None:
+    def _restore_claims(self, attempted: Classifier) -> None:
         """Put the claims of the classifier in use back after a reload failed.
 
         The index already had the new claims, so the exports the change removed
@@ -1052,7 +1053,13 @@ class Mirror:
         the next full scan drops it.
         """
         try:
-            result = self._claims.claim(self._declared)
+            previous_names = {export.name for export in self._declared.exports}
+            introduced = {export.name for export in attempted.exports} - previous_names
+            previous = replace(
+                self._declared,
+                retired_exports=tuple(set(self._declared.retired_exports) | introduced),
+            )
+            result = self._claims.claim(previous)
         except Exception:
             log.exception(
                 "could not put the previous ownership claims back after a failed "

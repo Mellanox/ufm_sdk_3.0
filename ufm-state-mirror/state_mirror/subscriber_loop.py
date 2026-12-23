@@ -520,6 +520,7 @@ class Subscriber:
         synced = False
         with self._lock:
             recovered = status.failure
+            was_complete = status.complete
             status.failure = None
             status.consecutive_failures = 0
             status.last_success_at = self._clock()
@@ -537,6 +538,12 @@ class Subscriber:
                 status.files_written_total += len(result.created) + len(result.updated)
                 status.files_removed_total += len(result.removed)
             state.warned_in_flight = False
+        if result is not None and not result.complete and was_complete is not False:
+            log.warning(
+                "import %s: incomplete at the owner; available files were applied, "
+                "nothing was removed; required startup waits for a complete export",
+                status.name,
+            )
         if synced:
             log.info(
                 "import %s is in sync: the view equals the complete manifest of revision %s, "

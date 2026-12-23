@@ -931,3 +931,84 @@ ruff check .
 ```
 
 See `BUILD.md` for the image build and release flow.
+
+
+### Incomplete exports and required-import startup
+
+A required import starts its application only after its first complete synchronization.
+If an owner cannot read or publish a file, the export remains incomplete. Available
+files can still be copied, but an incomplete manifest never authorizes deleting an
+unlisted file from the view. Correct the owner's permissions or publishing error;
+changing the import to `required: false` explicitly permits starting without the full
+configuration and is not a general repair.
+
+The owner's log identifies the failing path and export once per distinct error until
+a successful read resets it; every failed pass still contributes to error metrics.
+The subscriber logs an incomplete export on transition, exposes
+`state_mirror_import_incomplete{import="<name>"}`, and includes required-import reasons
+in the HTTP 503 body of `/ready`. The startup wait container prints those details
+while waiting. The wait remains unbounded so a delayed owner can recover without
+starting the application with missing configuration.
+
+### Explicitly retiring an export
+
+Omitting a previously published export from a smaller classifier is refused before
+its claims are released or its publisher epoch is taken. This prevents an old or
+misconfigured pod from emptying plugin views. To deliberately retire an export,
+remove it from `exports` and name it in the schema-version-2 classifier:
+
+```yaml
+retiredExports:
+  - old-export
+```
+
+An active export cannot also be listed in `retiredExports`. An explicit retirement
+releases its claim and publishes an empty complete manifest, which removes its files
+from subscriber views; stored bodies are retained. Coordinate dependent plugins
+before doing this. Readiness of an application that already synchronized remains
+latched, so readiness alone does not establish that its configuration is still present.
+A classifier may contain only `retiredExports` to retire the owner's last export.
+Manual claim release is different: it does not publish an empty manifest. A rejected
+ownership claim likewise keeps its saved file list for restore and withholds it from
+subscribers; it is not treated as an authorized retirement.
+
+### Release lifecycle and recovery
+
+The matching UFM and plugin charts require StateMirror image `2.0.0-2` or later.
+Build and publish that image before using their new lifecycle hooks. An older
+image does not contain `state_mirror.lifecycle` or the explicit-retirement policy.
+
+On uninstall, a pre-delete Job scales the affected Deployments to zero, waits
+for the Deployment controller and all selected pods (including native sidecars)
+to finish, and only then lets Helm remove application credentials. A timeout or
+API failure fails the hook visibly. Keep hooks enabled and allow enough Helm
+timeout for application shutdown and StateMirror's final save. This ordering
+cannot guarantee a final save during a backend outage; inspect final-scan logs.
+
+Plugin cleanup releases claims and subscriptions with a CAS scoped to exactly
+one namespace/release prefix; it never deletes application bodies:
+
+```bash
+python -m state_mirror.index --deployment-id <id> release-claimants \
+  --claimant-prefix '<namespace>/<release>/' --keep-owner plugin:<retained-name>
+```
+
+Repeat `--keep-owner` for every retained entry, including disabled plugins.
+Without any `--keep-owner`, all plugin claims of that release are released.
+Run only after the corresponding removed writers have stopped, with the same
+backend and credentials used for the deployment index. The manual single-owner
+form remains available; scope it to the exact claimant:
+
+```bash
+python -m state_mirror.index --deployment-id <id> release \
+  --owner plugin:<name> --claimant '<namespace>/<release>/<workload>'
+```
+
+Uninstall intentionally retains stored application state. A later install can
+restore earlier users, tokens, partitions and plugin files. The restore log
+explicitly reports reuse of existing backend state. For the complete ConfigMap
+and Redis clean-start procedure, including legacy objects, claimant identity
+records and upgrade metadata, see [Starting clean in the UFM chart README](https://github.com/Mellanox/UFM/blob/master/k8s/helm/ufm-enterprise/README.md#starting-clean).
+The same README describes recovery when a previous uninstall left a committed
+handoff pointing to a replaced backend. Never suppress that check for a live
+or interrupted upgrade by deleting its metadata.

@@ -93,6 +93,11 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
     except Exception:
         log.exception("cannot record the restore of old keys; failing closed")
         return 1
+    if restored or from_legacy:
+        log.info(
+            "existing backend state restored; uninstall retains saved state. "
+            "For an intentional clean installation follow the clean-start procedure"
+        )
     log.info(
         "restore complete: %d restored, %d restored from old keys, %d bootstrapped, "
         "%d left deleted",

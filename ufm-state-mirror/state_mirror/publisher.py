@@ -581,6 +581,7 @@ class Publisher:
             name: _legacy_members(state.export) for name, state in self._exports.items()
         }
         self._entries = list(classifier.entries)
+        self._retired_exports = classifier.retired_exports
         for state in self._exports.values():
             state.member_paths = _member_paths(classifier, state.export.name)
         # A classifier without exports (imports only). The publisher then only
@@ -628,6 +629,12 @@ class Publisher:
                 else "nothing to retire",
             )
             return
+        # A smaller or older classifier cannot declare missing exports empty.
+        self._require_retirement(
+            name
+            for name, (_state, manifest) in left.items()
+            if manifest.files or not manifest.complete
+        )
         # The manifest of a removed export counts too: it is written once more,
         # and its epoch must not go down.
         highest = max(
@@ -661,6 +668,19 @@ class Publisher:
             epoch,
             len(self._exports),
         )
+
+    def _require_retirement(self, names, classifier=None) -> None:
+        allowed = set(
+            classifier.retired_exports if classifier is not None else self._retired_exports
+        )
+        missing = sorted(set(names) - allowed - self._rejected)
+        if missing:
+            raise PublisherError(
+                "export(s) "
+                + ", ".join(missing)
+                + " are absent from this classifier; preserve them or explicitly name them "
+                "in retiredExports to retire them and empty subscriber views"
+            )
 
     def _drop_uncovered(self, state: _ExportState) -> None:
         """Take out of the file list what no member of the export covers.
@@ -872,6 +892,7 @@ class Publisher:
                 f"({self.identity} to {classifier.identity})"
             )
         wanted = {export.name: export for export in classifier.exports}
+        self._require_retirement(set(self._exports) - set(wanted), classifier)
         if self.retire_only and wanted:
             raise PublisherError(
                 "this publisher was started without exports; restart the pod to publish exports"
@@ -939,6 +960,7 @@ class Publisher:
             self._narrow(state, wanted[name])
             self._exports[name] = state
         self._entries = list(classifier.entries)
+        self._retired_exports = classifier.retired_exports
         for name, state in sorted(self._exports.items()):
             if self._not_restored(name, state) and state.unmigrated:
                 log.warning(

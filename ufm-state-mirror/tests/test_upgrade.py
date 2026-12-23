@@ -786,3 +786,35 @@ def test_redis_manifest_cas_detects_metadata_only_change(fake_redis):
     assert not store.put_if_unchanged(MANIFEST_KEY, (old_body, old_meta), new_body, new_meta)
     assert fake_redis.store[MANIFEST_KEY] == old_body
     assert fake_redis.store[wire.meta_key(MANIFEST_KEY)] == b"changed-meta"
+
+
+class TestNamedHandoff:
+    def test_named_preflight_and_commit_do_not_list_configmaps(
+        self, classifier, fake_redis, tmp_path, monkeypatch
+    ):
+        store = RedisStore(fake_redis)
+        api = FakeConfigMaps()
+        api.source_gv()
+        monkeypatch.setenv("STATE_MIRROR_HANDOFF_CONFIGMAP", "ufm-upgrade")
+
+        def forbidden_list(*args, **kwargs):
+            raise AssertionError("named Redis handoff must not require ConfigMap list access")
+
+        api.list_cms = forbidden_list
+        _preflight(store, api, classifier)
+        first = commit(
+            handoff_dir=_mount_handoff(tmp_path, api),
+            target_version="7.1.0",
+            store=store,
+            configmaps=api,
+        )
+        assert first.target_version == "7.1.0"
+        _preflight(store, api, classifier)  # retry remains valid with durable manifest
+
+    def test_named_preflight_refuses_unlabelled_object(self, classifier, fake_redis, monkeypatch):
+        api = FakeConfigMaps()
+        api.source_gv()
+        api.write_cm("ufm-upgrade", labels={}, annotations={}, data={}, binary_data={})
+        monkeypatch.setenv("STATE_MIRROR_HANDOFF_CONFIGMAP", "ufm-upgrade")
+        with pytest.raises(UpgradeError, match="not a StateMirror upgrade handoff"):
+            _preflight(RedisStore(fake_redis), api, classifier)

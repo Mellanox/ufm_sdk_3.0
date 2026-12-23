@@ -440,6 +440,12 @@ def _render_imports(snap: dict, now: float, lines: list[str]) -> None:
         lambda status: int(bool(status["complete"])),
     )
     series(
+        "state_mirror_import_incomplete",
+        "gauge",
+        "1 if the owner published an incomplete manifest; required initial sync waits",
+        lambda status: int(status["complete"] is False),
+    )
+    series(
         "state_mirror_import_failing",
         "gauge",
         "1 if the last check of the import failed; the view keeps its last good copy",
@@ -714,7 +720,21 @@ def handle_request(path: str, state: HealthState) -> tuple[int, str, bytes]:
     if path == "/ready":
         if state.is_ready():
             return 200, "text/plain", b"ready\n"
-        return 503, "text/plain", b"not ready\n"
+        snap = state.snapshot()
+        reasons = []
+        for name, status in sorted(snap["imports"].items()):
+            if not status["required"] or status["synced"]:
+                continue
+            if status["failure"] is not None:
+                reason = status["failure"]
+            elif snap["imports_unowned"].get(name):
+                reason = "no owner has claimed the export"
+            elif status["complete"] is False:
+                reason = "incomplete at the owner"
+            else:
+                reason = "waiting for the first complete export"
+            reasons.append(f"required import {name}: {reason}\n")
+        return 503, "text/plain", ("not ready\n" + "".join(reasons)).encode()
     if path == "/healthz":
         if state.is_alive():
             return 200, "text/plain", b"ok\n"

@@ -43,6 +43,19 @@ def ready(url: str, timeout_s: float = 2.0) -> bool:
         return False
 
 
+def readiness_details(url: str, timeout_s: float = 2.0) -> str:
+    """Read the bounded diagnostic body of /ready, including its HTTP 503 response."""
+    try:
+        try:
+            response = urllib.request.urlopen(url, timeout=timeout_s)  # noqa: S310
+        except urllib.error.HTTPError as exc:
+            response = exc
+        with response:
+            return response.read(8192).decode("utf-8", errors="replace").strip()
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return str(exc)
+
+
 def wait(
     url: str,
     *,
@@ -60,6 +73,8 @@ def wait(
                 url,
                 now - started,
             )
+            if check is ready:
+                log.info("readiness details: %s", readiness_details(url))
             last_log = now
         sleep(POLL_S)
     log.info("the sidecar is ready after %.0f s; the plugin can start", monotonic() - started)
