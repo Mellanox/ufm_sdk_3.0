@@ -209,10 +209,32 @@ renders "an own classifier may import: its Role can watch" \
   --set plugins.entries.plugin_subs.stateMirror.classifierConfigMap=mine \
   --set-json "${SUBS}=[]" --set-json 'plugins.entries.plugin_both.enabled=false'
 
-echo "--- a required import"
+echo "--- import startup"
 renders "the plugin waits in an init container" "name: state-mirror-wait$"
-renders "the sidecar's startup probe checks only that it runs" "path: /healthz$" \
-  -s templates/plugin-deployment.yaml --set-json 'plugins.entries.plugin_subs.enabled=false'
+
+# Only the sidecar's startupProbe.httpGet.path counts. Its liveness and
+# readiness probes always contain /healthz and /ready, respectively.
+startup_path() {
+  local plugin="$1" expected="$2" actual
+  actual=$(helm template test "${CHART}" -f "${VALUES}" -n ufm-enterprise \
+    -s templates/plugin-deployment.yaml | awk -v plugin="$plugin" '
+      /^  name: / { selected = ($2 ~ ("-plugin-" plugin "$")) }
+      /^      [^ ]/ { init = ($1 == "initContainers:") }
+      /^        - / { sidecar = (init && $2 == "name:" && $3 == "state-mirror") }
+      /^          [^ ]/ { startup = (sidecar && $1 == "startupProbe:") }
+      /^            [^ ]/ { http = (startup && $1 == "httpGet:") }
+      selected && init && sidecar && startup && http && /^              path: / { print $2 }
+    ')
+  if [ "$actual" = "$expected" ]; then
+    echo "  PASS: $plugin sidecar startup probe uses $expected"
+    PASS=$((PASS + 1))
+  else
+    echo "  FAIL: $plugin sidecar startup probe expected $expected, got ${actual:-no path}"
+    FAIL=$((FAIL + 1))
+  fi
+}
+startup_path plugin-both /healthz  # required import
+startup_path plugin-subs /ready    # optional import
 
 echo ""
 echo "Validation rules: ${PASS} passed, ${FAIL} failed"
