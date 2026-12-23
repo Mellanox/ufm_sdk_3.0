@@ -50,6 +50,7 @@ from state_mirror.index import (
     default_claimant,
     warn_if_default_claimant,
 )
+from state_mirror.progress import mirror_heartbeat
 from state_mirror.publisher import DEFAULT_DELETE_GRACE_S, Publisher
 from state_mirror.redis_errors import LOCAL_IO_REASON, classify_redis_error
 from state_mirror.reload import (
@@ -69,6 +70,10 @@ log = logging.getLogger("state_mirror.mirror")
 # the delete queue fans out per directory child and is the one that can grow
 # during a long backend outage, so it gets an explicit cap with a drop policy.
 DEFAULT_MAX_QUEUE = 100_000
+# A watchdog observer that stopped while running is started again: at once, and
+# when that fails, after a pause that doubles from the first value to the second.
+WATCH_RESTART_MIN_S = 1.0
+WATCH_RESTART_MAX_S = 60.0
 
 
 def _reason(exc: BaseException) -> str:
@@ -159,6 +164,10 @@ class Mirror:
             self._resolver, self._mark_dirty, self._mark_delete
         )
         self._observer = None
+        # When to try to start a stopped observer again (monotonic); ``None``
+        # while it runs, and when it was never started (poll-only mode).
+        self._watch_restart_at: float | None = None
+        self._watch_restart_pause = WATCH_RESTART_MIN_S
 
     def _mark_dirty(self, entry: Entry) -> None:
         with self._lock:
@@ -661,6 +670,58 @@ class Mirror:
         emitters = getattr(observer, "emitters", None)
         return emitters is None or all(emitter.is_alive() for emitter in emitters)
 
+    def check_watching(self, now: float | None = None) -> bool:
+        """Start the observer again when it stopped; ``True`` when it was started.
+
+        An observer stops as a whole when one of its watches ends, and a watch
+        ends when its directory is removed (also when it is recreated right
+        away: the watch belonged to the removed one). Without a watcher a
+        change is found only by the periodic scan, and a deletion is not found
+        at all, because a scan never deletes (HLD 5.3.7).
+
+        The caller runs a full scan after ``True``: the new observer is already
+        running then, so the scan and the events together miss no change that
+        is still on disk. A file that was deleted while no observer ran stays in
+        the backend, like any deletion that was not observed.
+        """
+        now = time.monotonic() if now is None else now
+        if self._observer is not None:
+            if self._observer_healthy(self._observer):
+                self._watch_restart_at = None
+                self._watch_restart_pause = WATCH_RESTART_MIN_S
+                return False
+            log.error(
+                "watchdog observer stopped (a watched directory was removed, or a watch "
+                "failed); starting it again"
+            )
+            self._cleanup_observer(self._observer)
+            self._observer = None
+            self.state.mark_watching(False, all_required_armed=False)
+            self._watch_restart_at = now
+            self._watch_restart_pause = WATCH_RESTART_MIN_S
+        if self._watch_restart_at is None or now < self._watch_restart_at:
+            return False
+        observer = self._arm(self._resolver, self._event_handler)
+        if observer is None:
+            log.error(
+                "watchdog observer could not be started again; next attempt in %.0fs. Until "
+                "then changes are found by the periodic scan and deletions are not found",
+                self._watch_restart_pause,
+            )
+            self._watch_restart_at = now + self._watch_restart_pause
+            self._watch_restart_pause = min(self._watch_restart_pause * 2, WATCH_RESTART_MAX_S)
+            return False
+        self._observer = observer
+        self._watch_restart_at = None
+        self._watch_restart_pause = WATCH_RESTART_MIN_S
+        self.state.mark_watching(True, all_required_armed=True)
+        self.state.inc_watchdog_restarts()
+        log.warning(
+            "watchdog observer started again; a full scan follows. A file that was deleted "
+            "while it was stopped was not seen and stays in the backend"
+        )
+        return True
+
     def start_watching(self) -> bool:
         """Arm every required watchdog watch; return whether strict setup passed."""
         observer = self._arm(self._resolver, self._event_handler)
@@ -800,8 +861,7 @@ class Mirror:
             # until the switch succeeds: the sidecar is not ready before that.
             self._report_claims(result, blocking=True)
             return None
-        self._report_claims(result)
-        return not result.blocking
+        return self._report_claims(result)
 
     def _claim_failed(self, exc: Exception, message: str) -> None:
         reason = _reason(exc)
@@ -845,8 +905,10 @@ class Mirror:
             ", ".join(sorted(names)),
         )
 
-    def _report_claims(self, result: ClaimResult, blocking: bool = False) -> None:
-        """Log and show ``result``. ``blocking`` holds readiness whatever it says."""
+    def _report_claims(self, result: ClaimResult, blocking: bool = False) -> bool:
+        """Record the claims and return whether they permit readiness."""
+        synced = self.state.synced_imports_after_startup()
+        blocking = blocking or result.blocks_readiness(synced)
         new = set(result.rejected) - self._conflicts
         for name in sorted(new):
             log.error(
@@ -862,15 +924,16 @@ class Mirror:
                 log.warning(
                     "import %s: no owner has claimed its export%s",
                     name,
-                    " (required: not ready)" if required else "",
+                    " (required: not ready)" if required and name not in synced else "",
                 )
         self._conflicts = set(result.rejected)
         self.state.set_claims(
             self._conflicts | self._reload_conflicts,
             set(result.unowned),
-            result.blocking or blocking,
+            blocking,
             new_rejections=len(new),
         )
+        return not blocking
 
     def _reload_declared(self, declared: Classifier) -> None:
         """Apply a changed classifier file, after its exports were claimed.
@@ -1277,6 +1340,13 @@ class Mirror:
         NOT the per-DB SQLite cadence, which is each entry's ``poll_interval_ms``
         enforced inside :meth:`poll_sqlite`.
         """
+        token = mirror_heartbeat.set(self.state.heartbeat)
+        try:
+            self._run(scan_interval_s, poll_interval_s, startup_retry_s)
+        finally:
+            mirror_heartbeat.reset(token)
+
+    def _run(self, scan_interval_s: float, poll_interval_s: float, startup_retry_s: float) -> None:
         while not self.startup_once():
             log.error("startup reconcile incomplete; retrying in %.1fs", startup_retry_s)
             self._wakeup.wait(timeout=startup_retry_s)
@@ -1285,14 +1355,14 @@ class Mirror:
         last_scan = time.monotonic()
         while True:
             try:
-                if self._observer is not None and not self._observer_healthy(self._observer):
-                    log.error("watchdog observer stopped after readiness; running degraded")
-                    self._cleanup_observer(self._observer)
-                    self._observer = None
-                    self.state.mark_watching(False, all_required_armed=False)
                 self._wakeup.wait(timeout=poll_interval_s)
                 self._wakeup.clear()
                 now = time.monotonic()
+                if self.check_watching(now=now):
+                    # Whatever changed while no observer ran, and is still on disk.
+                    self.full_scan()
+                    self.apply_claims()
+                    last_scan = now
                 self.check_classifier(now=now)
                 self.drain_once(now=now)
                 # poll_sqlite enforces each DB's own poll_interval_ms internally.

@@ -12,6 +12,7 @@
 
 """Unit tests for the readiness/liveness/metrics server."""
 
+import types
 import urllib.error
 import urllib.request
 
@@ -66,6 +67,50 @@ class TestReadiness:
         status, _ct, body = handle_request("/ready", s)
         assert status == 200
         assert body == b"ready\n"
+
+
+class TestImportsGate:
+    @staticmethod
+    def _import(name, synced, required=True):
+        return types.SimpleNamespace(name=name, required=required, synced=synced)
+
+    def test_required_import_added_during_startup_retries_still_holds_ready(self):
+        state = HealthState()
+        # The first checks find nothing that waits (no import yet, or only
+        # optional ones); the sidecar itself is not ready.
+        state.set_imports([self._import("optional", False, required=False)])
+        assert state.imports_synced_latched is False
+
+        # A reload adds a required import while the startup is still retrying.
+        state.set_imports([self._import("late", False)])
+        state.mark_watching(True)
+        state.mark_initial_reconcile(True)
+
+        assert state.is_ready() is False
+        state.set_imports([self._import("late", True)])
+        assert state.is_ready() is True
+
+    def test_import_gate_latches_once_the_sidecar_has_been_ready(self):
+        state = HealthState()
+        state.mark_watching(True)
+        state.mark_initial_reconcile(True)
+        state.set_imports([self._import("a", True)])
+        assert state.is_ready() is True
+
+        # Imports that wait after that do not withdraw readiness.
+        state.set_imports([self._import("a", False)])
+        assert state.is_ready() is True
+
+    def test_imports_in_sync_before_the_sidecar_is_ready_latch_with_it(self):
+        state = HealthState()
+        state.set_imports([self._import("a", True)])
+        assert state.is_ready() is False
+
+        state.mark_watching(True)
+        state.mark_initial_reconcile(True)
+        assert state.is_ready() is True
+        state.set_imports([self._import("a", False)])
+        assert state.is_ready() is True
 
 
 class TestLiveness:

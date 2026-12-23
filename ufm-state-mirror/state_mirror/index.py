@@ -324,8 +324,14 @@ class ClaimResult:
 
     @property
     def blocking(self) -> bool:
-        """Whether the sidecar must not report ready with this classifier."""
-        return bool(self.rejected) or any(self.unowned.values())
+        """A new classifier needs a claim for every required import."""
+        return self.blocks_readiness(set())
+
+    def blocks_readiness(self, synced_imports: set[str]) -> bool:
+        """Only an already synced view can tolerate losing its owner."""
+        return bool(self.rejected) or any(
+            required and name not in synced_imports for name, required in self.unowned.items()
+        )
 
 
 def read_index(store: Store, deployment_id: str) -> tuple[Index, Optional[tuple[bytes, wire.Meta]]]:

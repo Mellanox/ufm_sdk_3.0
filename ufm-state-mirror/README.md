@@ -118,6 +118,12 @@ The same image runs in two roles inside the UFM pod:
   without a backend failure. Local filesystem errors fail reconciliation but do
   not mark Redis or the Kubernetes API unreachable.
 - `state_mirror_watchdog_active` — 1 if the watchdog observer is running.
+- `state_mirror_watchdog_restarts_total` — times the observer stopped while the
+  sidecar was running and was started again. The observer stops as a whole when
+  a watched directory is removed (also when it is recreated right away). The
+  sidecar starts it again at once (then every 1 s, doubling to 60 s, while that
+  fails) and runs a full scan. A file deleted while no observer ran is not
+  seen: it stays in the backend, as for any deletion that was not observed.
 - `state_mirror_poll_only_enabled` — 1 only when the internal, unsupported
   poll-only readiness escape hatch was explicitly enabled.
 - `state_mirror_last_write_timestamp_seconds` — last successful store write.
@@ -543,6 +549,16 @@ publishing.
 - **Poll**, every `STATE_MIRROR_IMPORT_POLL_SECONDS` (default 2): read the
   owner's manifest. If it is the manifest that was applied last, nothing else
   is read. If it is newer, the pass runs. If it is older, it is refused.
+  The poll keeps running while the event connection is up: an event wakes the
+  loop early, but does not replace the poll, because a missed event would
+  otherwise go unnoticed until the full check. Each poll reads one manifest per
+  import, so the read rate on the backend is about
+  `imports / STATE_MIRROR_IMPORT_POLL_SECONDS` per second, before the reads that
+  events and retries add. With the default, 40 imports make about 20 ConfigMap
+  GETs per second, even when nothing changes. Raise the interval to lower the
+  cost. The interval also bounds how long a missed event goes unnoticed: the
+  loop waits one interval after each check, so the delay is up to one interval
+  plus the time the check itself takes.
 - **Full check**, every `STATE_MIRROR_IMPORT_RECONCILE_SECONDS` (default 60):
   run the pass whatever the manifest says. The pass compares every file of the
   view with the manifest by content, so a file that was changed or removed by
@@ -611,7 +627,9 @@ view equal to it. An import without `required` never holds readiness.
 | A required import has not been in sync yet (not published, backend unreachable, a body missing) | 200 | 503 |
 | A required import has only an incomplete manifest. Its files are in the view | 200 | 503 |
 | After a sidecar restart the checkpoint is there, but the view could not be compared and repaired yet | 200 | 503 |
-| Every required import is in sync | 200 | 200 |
+| A required import has no claimed owner at startup, even with a saved manifest | 200 | 503 |
+| Every required import is in sync and has a claimed owner | 200 | 200 |
+| An owner releases its claim after startup and successful sync | 200 | 200 |
 | An optional import is missing or failing | 200 | 200 |
 | After the first sync: the backend fails, an import lags, or its manifest becomes incomplete | 200 | 200 |
 | The publisher of this sidecar is fenced, also after it was ready | 200 | 503 |
@@ -626,6 +644,11 @@ holds for a required import that a reload adds to a running sidecar: it does
 not withdraw readiness, and it is reported as not in sync until it is. (A
 reload that would add a required import nobody owns is refused, see "File
 ownership".)
+
+If an owner releases its claim after startup and sync, the importer keeps
+its last good view and stays ready. The next claim check logs a warning and
+sets `state_mirror_import_unowned` to 1. Before restarting the importer,
+restore the claim or remove the required import from its configuration.
 
 A checkpoint does not count as in sync. It says which manifest was applied
 before the restart, not what is in the view now, so the first check after a

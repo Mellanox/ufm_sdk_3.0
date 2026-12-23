@@ -225,6 +225,7 @@ class Subscriber:
         self._on_status = on_status
         self._on_run = on_run
         self._lock = threading.Lock()
+        self._report_lock = threading.Lock()
         self._classifier = classifier
         self._states: dict[str, _State] = {}
         self._wakeup = threading.Event()
@@ -551,7 +552,12 @@ class Subscriber:
     # --- for readiness and metrics ---------------------------------------
 
     def _report(self) -> None:
-        if self._on_status is not None:
+        if self._on_status is None:
+            return
+        # The copy and its delivery are one step, so reports reach ``on_status``
+        # in the order they were taken: a copy taken before a reload cannot
+        # arrive after the reload's own report and hide an import it added.
+        with self._report_lock:
             self._on_status(list(self.status().values()))
 
     def status(self) -> dict[str, ImportStatus]:

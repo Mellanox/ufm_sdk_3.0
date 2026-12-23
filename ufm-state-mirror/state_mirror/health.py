@@ -85,6 +85,7 @@ class HealthState:
         self.backend_errors = {reason: 0 for reason in BACKEND_ERROR_REASONS}
         self.mirror_ops_total = 0
         self.full_scans_total = 0
+        self.watchdog_restarts_total = 0
         self.events_total = 0
         self.dropped_events_total = 0
         self.unexpected_deletes_total = 0
@@ -117,6 +118,8 @@ class HealthState:
         self.imports: dict[str, dict] = {}
         self.imports_synced_latched = False
         self.imports_ready = True
+        self._imports_waiting = False
+        self._imports_reported = False
         # When the import loop last went through its imports (0 if never), and
         # the listener that hears of a new manifest before the poll.
         self.import_loop_last_run = 0.0
@@ -144,10 +147,33 @@ class HealthState:
         """
         with self._lock:
             self.imports = {status.name: dict(vars(status)) for status in statuses}
-            waiting = [s.name for s in statuses if s.required and not s.synced]
-            if not waiting:
-                self.imports_synced_latched = True
-            self.imports_ready = self.imports_synced_latched or not waiting
+            self._imports_waiting = any(s.required and not s.synced for s in statuses)
+            self._imports_reported = True
+            self._update_imports_gate()
+
+    def _update_imports_gate(self) -> None:
+        """Latch the import part of readiness, once the sidecar itself has been ready.
+
+        Until then the gate follows the imports as they are, so a required
+        import that a reload adds during the startup retries still holds
+        ``/ready``; it is latched only when nothing waits and the rest of the
+        startup gate has latched too.
+        """
+        if (
+            self._imports_reported
+            and self.readiness_latched
+            and not self._imports_waiting
+            and not self.claims_blocking
+        ):
+            self.imports_synced_latched = True
+        self.imports_ready = self.imports_synced_latched or not self._imports_waiting
+
+    def synced_imports_after_startup(self) -> set[str]:
+        """Imports whose last good view can survive release of their owner."""
+        with self._lock:
+            if not self.imports_synced_latched:
+                return set()
+            return {name for name, status in self.imports.items() if status["synced"]}
 
     def set_publisher_epoch(self, epoch: int) -> None:
         with self._lock:
@@ -184,6 +210,7 @@ class HealthState:
                 self.imports_unowned[name] = 1
             self.claim_rejections_total += new_rejections
             self.claims_blocking = blocking
+            self._update_imports_gate()
 
     def forget_export(self, export: str) -> None:
         with self._lock:
@@ -231,6 +258,7 @@ class HealthState:
         watcher_gate = self.required_watchers_armed or self.allow_poll_only
         if self.initial_reconcile_ok and watcher_gate:
             self.readiness_latched = True
+            self._update_imports_gate()
 
     def tick(self, dirty_depth: int, pending_deletes: int) -> None:
         with self._lock:
@@ -286,6 +314,10 @@ class HealthState:
     def add_mirror_ops(self, n: int) -> None:
         with self._lock:
             self.mirror_ops_total += n
+
+    def inc_watchdog_restarts(self) -> None:
+        with self._lock:
+            self.watchdog_restarts_total += 1
 
     def inc_full_scans(self) -> None:
         with self._lock:
@@ -526,6 +558,11 @@ def render_metrics(state: HealthState, now: float | None = None) -> str:
         "state_mirror_watchdog_active",
         "1 if the watchdog observer is running",
         int(snap["watchdog_active"]),
+    )
+    counter(
+        "state_mirror_watchdog_restarts_total",
+        "Times the watchdog observer stopped while running and was started again",
+        snap["watchdog_restarts_total"],
     )
     gauge(
         "state_mirror_last_write_timestamp_seconds",

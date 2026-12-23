@@ -39,7 +39,7 @@ from typing import Optional, Protocol
 from state_mirror import keys, wire
 from state_mirror.backends import Backend, backend_from_env, build_store
 from state_mirror.classifier import Classifier, Entry
-from state_mirror.k8s_client import K8sConfigMapApi, detect_namespace
+from state_mirror.k8s_client import configmap_api_from_env, detect_namespace
 from state_mirror.logconfig import setup_logging
 from state_mirror.store import Store
 
@@ -911,15 +911,8 @@ def commit(
     return manifest
 
 
-def _configmap_api(namespace: str) -> K8sConfigMapApi:
-    from kubernetes import client, config
-
-    config.load_incluster_config()
-    return K8sConfigMapApi(client.CoreV1Api(), namespace)
-
-
 def _runtime(namespace: str) -> tuple[Store, ConfigMapApi]:
-    api = _configmap_api(namespace)
+    api = configmap_api_from_env(namespace)
     backend = backend_from_env()
     if backend is Backend.CONFIGMAP:
         from state_mirror.store import ConfigMapStore

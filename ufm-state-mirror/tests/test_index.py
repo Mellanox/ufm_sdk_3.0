@@ -42,6 +42,7 @@ from state_mirror.index import (
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import Publisher, PublisherRecord, read_manifest
 from state_mirror.reload import ClassifierFile, ReloadRejected
+from state_mirror.subscriber_loop import Subscriber
 
 UFM_VERSION = "7.0.1"
 WRITTEN_BY = "state-mirror:test"
@@ -912,6 +913,49 @@ class TestSubscriptions:
 
         assert sidecar.ready() == 200
         assert 'state_mirror_import_unowned{import="ufm-conf"} 0' in sidecar.metrics()
+
+    def test_releasing_a_synced_owner_preserves_readiness_until_restart(
+        self, any_store, tree, monkeypatch, caplog
+    ):
+        views = tree / "views"
+        views.mkdir()
+        monkeypatch.setenv(VIEW_ROOTS_ENV, str(views))
+        imported = _import("ufm-conf", UFM, "conf", required=True)
+        imported["destination"] = str(views / "conf")
+
+        def importer():
+            pod = _plugin(tree, any_store, exports=[], imports=[imported])
+            subscriber = Subscriber(
+                pod.mirror._classifier, any_store, on_status=pod.state.set_imports
+            )
+            return pod, subscriber
+
+        pod, subscriber = importer()
+        assert not pod.start()
+        assert pod.ready() == 503
+        owner = _ufm(tree, any_store)
+        assert owner.start()
+        assert pod.start()
+        assert pod.ready() == 503
+        subscriber.run_once(now=0)
+        assert pod.ready() == 200
+        assert (views / "conf" / "a.conf").read_bytes() == b"conf"
+
+        caplog.clear()
+        assert owner.claims.release(UFM) == 1
+        assert pod.mirror.apply_claims()
+        assert pod.ready() == 200
+        assert "no owner has claimed its export" in caplog.text
+        assert "not ready" not in caplog.text
+        assert 'state_mirror_import_unowned{import="ufm-conf"} 1' in pod.metrics()
+        assert (views / "conf" / "a.conf").read_bytes() == b"conf"
+
+        # Even a complete retained manifest cannot replace a claim on restart.
+        restarted, new_subscriber = importer()
+        new_subscriber.run_once(now=0)
+        assert new_subscriber.status()["ufm-conf"].synced
+        assert not restarted.start()
+        assert restarted.ready() == 503
 
     def test_rejected_export_does_not_count_as_an_owner(self, any_store, tree):
         _plugin(tree, any_store, TFS).start()
