@@ -30,6 +30,7 @@ HTTP handlers only read snapshots of it.
 from __future__ import annotations
 
 import logging
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -442,6 +443,31 @@ def handle_request(path: str, state: HealthState) -> tuple[int, str, bytes]:
     return 404, "text/plain", b"not found\n"
 
 
+class _DualStackServer(ThreadingHTTPServer):
+    """Accepts IPv4 and IPv6 on one socket.
+
+    The kubelet probes the pod's primary IP, which is IPv6 on an IPv6-first
+    dual-stack cluster, so an IPv4-only listener fails every probe there.
+    """
+
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
+def _bind(host: str, port: int, handler) -> ThreadingHTTPServer:
+    if host != "::":
+        return ThreadingHTTPServer((host, port), handler)
+    try:
+        return _DualStackServer((host, port), handler)
+    except OSError as exc:
+        # Hosts booted with IPv6 disabled cannot open an IPv6 socket.
+        log.warning("health server cannot bind [::]:%d (%s); using IPv4 only", port, exc)
+        return ThreadingHTTPServer(("0.0.0.0", port), handler)
+
+
 def _make_handler(state: HealthState):
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 - required by BaseHTTPRequestHandler
@@ -462,7 +488,7 @@ def _make_handler(state: HealthState):
 class HealthServer:
     """Runs :func:`handle_request` over HTTP in a daemon thread. Fail-soft."""
 
-    def __init__(self, state: HealthState, port: int = DEFAULT_PORT, host: str = "0.0.0.0"):
+    def __init__(self, state: HealthState, port: int = DEFAULT_PORT, host: str = "::"):
         self.state = state
         self.port = port
         self.host = host
@@ -471,7 +497,7 @@ class HealthServer:
 
     def start(self) -> bool:
         try:
-            self._httpd = ThreadingHTTPServer((self.host, self.port), _make_handler(self.state))
+            self._httpd = _bind(self.host, self.port, _make_handler(self.state))
         except OSError as exc:
             log.error("health server failed to bind %s:%d: %s", self.host, self.port, exc)
             return False

@@ -12,8 +12,11 @@
 
 """Unit tests for the readiness/liveness/metrics server."""
 
+import socket
 import urllib.error
 import urllib.request
+
+import pytest
 
 from state_mirror.health import HealthServer, HealthState, handle_request, render_metrics
 
@@ -212,5 +215,17 @@ class TestLiveServer:
             assert body == b"ready\n"
             status, body = _get(base + "/metrics")
             assert b"state_mirror_ready 1" in body
+        finally:
+            server.stop()
+
+    @pytest.mark.skipif(not socket.has_ipv6, reason="no IPv6 on this host")
+    @pytest.mark.parametrize("host", ["127.0.0.1", "[::1]"])
+    def test_default_bind_serves_ipv4_and_ipv6(self, host):
+        server = HealthServer(HealthState(), port=0)
+        assert server.start() is True
+        try:
+            port = server._httpd.server_address[1]
+            status, _ = _get(f"http://{host}:{port}/healthz")
+            assert status == 200
         finally:
             server.stop()
