@@ -18,13 +18,29 @@ import urllib.request
 
 import pytest
 
+from state_mirror import health
 from state_mirror.health import HealthServer, HealthState, handle_request, render_metrics
+
+# The servers under test are local, so a proxy from the environment must not
+# carry the requests.
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _ipv6_loopback_usable():
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
 
 
 def _get(url):
     """GET returning (status, body), treating HTTP error codes as responses."""
     try:
-        with urllib.request.urlopen(url) as r:
+        with _opener.open(url) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
@@ -218,14 +234,38 @@ class TestLiveServer:
         finally:
             server.stop()
 
-    @pytest.mark.skipif(not socket.has_ipv6, reason="no IPv6 on this host")
-    @pytest.mark.parametrize("host", ["127.0.0.1", "[::1]"])
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "127.0.0.1",
+            pytest.param(
+                "[::1]",
+                marks=pytest.mark.skipif(
+                    not _ipv6_loopback_usable(), reason="no IPv6 loopback on this host"
+                ),
+            ),
+        ],
+    )
     def test_default_bind_serves_ipv4_and_ipv6(self, host):
         server = HealthServer(HealthState(), port=0)
         assert server.start() is True
         try:
             port = server._httpd.server_address[1]
             status, _ = _get(f"http://{host}:{port}/healthz")
+            assert status == 200
+        finally:
+            server.stop()
+
+    def test_falls_back_to_ipv4_without_ipv6(self, monkeypatch):
+        def no_ipv6(*args, **kwargs):
+            raise OSError("Address family not supported by protocol")
+
+        monkeypatch.setattr(health, "_DualStackServer", no_ipv6)
+        server = HealthServer(HealthState(), port=0)
+        assert server.start() is True
+        try:
+            port = server._httpd.server_address[1]
+            status, _ = _get(f"http://127.0.0.1:{port}/healthz")
             assert status == 200
         finally:
             server.stop()
