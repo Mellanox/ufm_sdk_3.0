@@ -32,11 +32,14 @@ import base64
 import hashlib
 import logging
 import re
+import threading
 from abc import ABC, abstractmethod
-from typing import Optional, Protocol
+from collections import OrderedDict
+from typing import Iterator, Optional, Protocol
 
 from state_mirror import keys, wire
 from state_mirror.k8s_errors import classify_k8s_error
+from state_mirror.progress import backend_progress
 from state_mirror.redis_errors import classify_redis_error
 from state_mirror.wire import Meta
 
@@ -97,6 +100,33 @@ class Store(ABC):
         """Perform a cheap backend round-trip or raise on failure."""
 
 
+class _ReadFailures:
+    """Log a backend outage once per key until the error changes or a read succeeds."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        # Keep only recent failures, even when a directory has millions of files.
+        self._recent = OrderedDict()
+
+    def failed(self, key: str, reason: str, exc: Exception) -> None:
+        # Kubernetes includes a fresh request ID and Date in each response.
+        # Compare the status and reason instead of the full HTTP headers.
+        status = getattr(exc, "status", None)
+        detail = getattr(exc, "reason", None) if status else str(exc)
+        signature = (reason, type(exc), status, detail)
+        with self._lock:
+            previous = self._recent.pop(key, None)
+            self._recent[key] = signature
+            if len(self._recent) > 1024:
+                self._recent.popitem(last=False)
+        if previous != signature:
+            log.error("read failed for %s [%s]: %s", key, reason, exc)
+
+    def succeeded(self, key: str) -> None:
+        with self._lock:
+            self._recent.pop(key, None)
+
+
 class RedisStore(Store):
     """:class:`Store` backed by Redis/Valkey: one body key + one ``:meta`` key.
 
@@ -107,11 +137,25 @@ class RedisStore(Store):
 
     def __init__(self, client):
         self._client = client
+        self._read_failures = _ReadFailures()
+
+    @property
+    def client(self):
+        """The client the store writes through, for a subscription to its events."""
+        return self._client
 
     def get(self, key: str) -> Optional[tuple[bytes, Meta]]:
-        return wire.read_and_verify(self._client, key)
+        try:
+            result = wire.read_and_verify(self._client, key)
+        except wire.WireError as exc:
+            if exc.reason is not None:
+                self._read_failures.failed(key, exc.reason, exc)
+            raise
+        self._read_failures.succeeded(key)
+        return result
 
     def get_meta(self, key: str) -> Optional[Meta]:
+        backend_progress()
         raw = self._client.get(wire.meta_key(key))
         return Meta.from_json(raw) if raw is not None else None
 
@@ -140,14 +184,18 @@ else
 end
 redis.call('SET', KEYS[1], ARGV[4])
 redis.call('SET', KEYS[2], ARGV[5])
-if ARGV[6] ~= '' then redis.call('PUBLISH', ARGV[6], ARGV[7]) end
+if ARGV[6] ~= '' then redis.pcall('PUBLISH', ARGV[6], ARGV[7]) end
 return 1
 """
         # The announcement is sent by the same script as the write, so a reader
-        # never hears of a revision that is not stored yet.
+        # never hears of a revision that is not stored yet. It is sent with
+        # pcall: the write is done at that point, and an announcement that is
+        # refused (no permission for the channel) must not make it look failed.
+        # A reader that hears nothing finds the write at its next poll.
         channel, payload = event or ("", b"")
         expected_body, expected_meta = expected or (b"", None)
         try:
+            backend_progress()
             result = self._client.eval(
                 script,
                 2,
@@ -177,11 +225,14 @@ return 1
         # The prefix is literal text: a path such as ``cfg[1]/`` must not be
         # read as a character class by MATCH.
         found = []
+        backend_progress()
         for key in self._client.scan_iter(match=_glob_escape(prefix) + "*"):
+            backend_progress()
             found.append(key.decode() if isinstance(key, (bytes, bytearray)) else key)
         return found
 
     def probe(self) -> None:
+        backend_progress()
         self._client.ping()
 
 
@@ -304,7 +355,18 @@ class ConfigMapApi(Protocol):
 
     def delete_cm(self, name: str) -> None: ...
 
-    def list_cms(self, label_selector: str) -> list[dict]: ...
+    def list_cms(self, label_selector: str, *, metadata_only: bool = False) -> list[dict]: ...
+
+    def watch_cms(self, label_selector: str, *, timeout_s: float) -> Iterator[Optional[dict]]:
+        """Watch the objects ``label_selector`` selects, for at most ``timeout_s``.
+
+        Yields ``None`` once, when the position of the watch is taken and the
+        API server accepted the watch: every change after it is delivered. A
+        watch that is refused raises before anything is yielded. Then one ``{"type", "name",
+        "annotations"}`` per object that was created, changed or deleted. Ends
+        when the API server ends the watch and raises when it fails.
+        """
+        ...
 
     def write_cm_cas(
         self,
@@ -331,6 +393,12 @@ class ConfigMapStore(Store):
     def __init__(self, api: ConfigMapApi, *, max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES):
         self._api = api
         self._max = max_object_bytes
+        self._read_failures = _ReadFailures()
+
+    @property
+    def api(self) -> ConfigMapApi:
+        """The API the store writes through, for a watch of its objects."""
+        return self._api
 
     def get(self, key: str) -> Optional[tuple[bytes, Meta]]:
         cm = self._read(key)
@@ -425,7 +493,7 @@ class ConfigMapStore(Store):
     def list_keys(self, prefix: str) -> list[str]:
         selector = list_selector(prefix)
         try:
-            items = self._api.list_cms(selector)
+            items = self._api.list_cms(selector, metadata_only=True)
         except Exception as exc:
             reason = classify_k8s_error(exc)
             log.error("configmap list failed [%s]: %s", reason, exc)
@@ -441,7 +509,7 @@ class ConfigMapStore(Store):
         """Prove API/RBAC reachability without mutating cluster state."""
         selector = f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}"
         try:
-            self._api.list_cms(selector)
+            self._api.list_cms(selector, metadata_only=True)
         except Exception as exc:
             reason = classify_k8s_error(exc)
             raise wire.WireError(f"configmap probe failed: {exc}", reason=reason) from exc
@@ -463,13 +531,15 @@ class ConfigMapStore(Store):
 
     def _read(self, key: str) -> Optional[dict]:
         try:
-            return self._api.read_cm(configmap_name(key))
+            result = self._api.read_cm(configmap_name(key))
         except Exception as exc:
             reason = classify_k8s_error(exc)
-            if reason == "notfound":
-                return None
-            log.error("configmap read failed for %s [%s]: %s", key, reason, exc)
-            raise wire.WireError(f"{key}: configmap read failed: {exc}", reason=reason) from exc
+            if reason != "notfound":
+                self._read_failures.failed(key, reason, exc)
+                raise wire.WireError(f"{key}: configmap read failed: {exc}", reason=reason) from exc
+            result = None
+        self._read_failures.succeeded(key)
+        return result
 
     @staticmethod
     def _meta_of(cm: dict) -> Optional[Meta]:

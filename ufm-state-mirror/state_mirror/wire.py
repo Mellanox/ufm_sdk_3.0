@@ -34,6 +34,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from state_mirror.progress import backend_progress
 from state_mirror.redis_errors import classify_redis_error
 
 log = logging.getLogger(__name__)
@@ -72,7 +73,17 @@ SHARING_SCHEMA_VERSION = 2
 
 # Metadata fields added for state sharing. They are written only when set, so an
 # object of a classifier without an owner has byte-identical metadata to before.
-_SHARING_FIELDS = ("deployment_id", "owner", "export", "path", "mode", "epoch", "revision")
+_SHARING_FIELDS = (
+    "deployment_id",
+    "owner",
+    "export",
+    "path",
+    "mode",
+    "uid",
+    "gid",
+    "epoch",
+    "revision",
+)
 
 
 @dataclass(frozen=True)
@@ -119,6 +130,11 @@ class Meta:
     export: Optional[str] = None
     path: Optional[str] = None
     mode: Optional[int] = None
+    # Owner of the file, and mode and owner of the directories above it (path ->
+    # {"mode", "uid", "gid"}). Restore applies them to what it creates.
+    uid: Optional[int] = None
+    gid: Optional[int] = None
+    dirs: Optional[dict[str, dict[str, int]]] = None
     epoch: Optional[int] = None
     revision: Optional[int] = None
 
@@ -143,6 +159,8 @@ class Meta:
             value = getattr(self, name)
             if value is not None:
                 payload[name] = value
+        if self.dirs:
+            payload["dirs"] = self.dirs
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     @staticmethod
@@ -166,6 +184,9 @@ class Meta:
                 export=_optional(data, "export", str),
                 path=_optional(data, "path", str),
                 mode=_optional(data, "mode", int),
+                uid=_optional(data, "uid", int),
+                gid=_optional(data, "gid", int),
+                dirs=_dirs(data.get("dirs")),
                 epoch=_optional(data, "epoch", int),
                 revision=_optional(data, "revision", int),
             )
@@ -184,6 +205,20 @@ def _optional(data: dict[str, Any], name: str, kind: type) -> Any:
     return value
 
 
+def _dirs(value: Any) -> Optional[dict[str, dict[str, int]]]:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"'dirs' must be an object, got {value!r}")
+    for path, item in value.items():
+        if not isinstance(item, dict):
+            raise ValueError(f"'dirs' item {path!r} must be an object")
+        for name in ("mode", "uid", "gid"):
+            if name in item and (isinstance(item[name], bool) or not isinstance(item[name], int)):
+                raise ValueError(f"'dirs' item {path!r} has a malformed {name}")
+    return value
+
+
 def build_meta(
     body: bytes,
     handler: str,
@@ -194,6 +229,9 @@ def build_meta(
     export: Optional[str] = None,
     path: Optional[str] = None,
     mode: Optional[int] = None,
+    uid: Optional[int] = None,
+    gid: Optional[int] = None,
+    dirs: Optional[dict[str, dict[str, int]]] = None,
     epoch: Optional[int] = None,
     revision: Optional[int] = None,
 ) -> Meta:
@@ -212,6 +250,9 @@ def build_meta(
         meta.export = export
         meta.path = path
         meta.mode = mode
+        meta.uid = uid
+        meta.gid = gid
+        meta.dirs = dirs or None
         meta.epoch = epoch
         meta.revision = revision
     return meta
@@ -261,6 +302,7 @@ def write_pair(client: Any, body_key: str, body: bytes, meta: Meta) -> None:
         pipe = client.pipeline(transaction=True)
         pipe.set(body_key, body)
         pipe.set(meta_key(body_key), meta.to_json())
+        backend_progress()
         pipe.execute()
     except Exception as exc:  # redis.RedisError, connection drops, etc.
         reason = classify_redis_error(exc)
@@ -281,6 +323,7 @@ def delete_pair(client: Any, body_key: str) -> None:
         pipe = client.pipeline(transaction=True)
         pipe.delete(body_key)
         pipe.delete(meta_key(body_key))
+        backend_progress()
         pipe.execute()
     except Exception as exc:
         reason = classify_redis_error(exc)
@@ -348,10 +391,10 @@ def read_and_verify(client: Any, body_key: str) -> Optional[tuple[bytes, Meta]]:
     ``WireError`` on a present-but-corrupt object.
     """
     try:
+        backend_progress()
         raw_meta = client.get(meta_key(body_key))
     except Exception as exc:
         reason = classify_redis_error(exc)
-        log.error("read of metadata for %s failed [%s]: %s", body_key, reason, exc)
         raise WireError(f"{body_key}: metadata read failed: {exc}", reason=reason) from exc
     if raw_meta is None:
         log.debug("%s has no metadata in Redis (bootstrap path)", body_key)
@@ -364,10 +407,10 @@ def read_and_verify(client: Any, body_key: str) -> Optional[tuple[bytes, Meta]]:
     _ensure_supported_format(meta, body_key)
 
     try:
+        backend_progress()
         body = client.get(body_key)
     except Exception as exc:
         reason = classify_redis_error(exc)
-        log.error("read of body for %s failed [%s]: %s", body_key, reason, exc)
         raise WireError(f"{body_key}: body read failed: {exc}", reason=reason) from exc
     return verify_body(body, meta, body_key), meta
 

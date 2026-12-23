@@ -192,6 +192,10 @@ class TestManifest:
         assert again.withheld is True
         assert again.files == manifest.files
         assert again.published_files == {}
+        # A reader that does not look at the flag must not take the empty list
+        # for the whole truth and empty its view.
+        manifest.complete = True
+        assert Manifest.from_body(manifest.to_body(), MANIFEST_KEY).complete is False
 
     def test_withheld_that_is_not_a_boolean_is_refused(self, any_store, tree):
         Sidecar(tree, any_store).start()
@@ -422,6 +426,92 @@ class TestEpoch:
         assert sidecar.publisher.epoch == 1
 
 
+def _advance_manifest(store):
+    """Change the stored manifest without taking the publisher's epoch."""
+    body, _ = store.get(MANIFEST_KEY)
+    manifest = Manifest.from_body(body, MANIFEST_KEY)
+    manifest.revision = 5
+    body = manifest.to_body()
+    meta = wire.build_meta(body, "export_manifest", UFM_VERSION, "t", identity=UFM)
+    store.put(MANIFEST_KEY, body, meta)
+
+
+class TestShutdown:
+    def test_refused_final_manifest_fails_shutdown(self, any_store, tree, caplog):
+        pod = Sidecar(tree, any_store).start()
+        _advance_manifest(any_store)
+        # Only the final scan sees this change. There is no next cycle to retry.
+        (tree / "a.conf").write_bytes(b"two")
+
+        caplog.set_level("INFO")
+        assert not pod.mirror._final_scan()
+        assert not pod.publisher.fenced
+        assert pod.manifest().revision == 5
+        assert pod.manifest().files["a.conf"].hash == wire.content_hash(b"one")
+        assert "final publication incomplete (pending manifests: conf)" in caplog.text
+        assert "final scan and publication complete" not in caplog.text
+
+    def test_final_scan_retries_a_manifest_refused_during_drain(self, any_store, tree):
+        pod = Sidecar(tree, any_store).start()
+        _advance_manifest(any_store)
+        (tree / "a.conf").write_bytes(b"two")
+        pod.mirror._mark_dirty(pod.classifier.entries[0])
+
+        assert pod.mirror._final_scan()
+        manifest = pod.manifest()
+        assert manifest.revision == 6
+        assert manifest.files["a.conf"].hash == wire.content_hash(b"two")
+
+    def test_final_scan_publishes_a_last_write_and_an_observed_delete(
+        self, any_store, tree, monkeypatch
+    ):
+        pod = Sidecar(tree, any_store).start()
+        mirror = pod.mirror
+        monkeypatch.setattr(mirror, "startup_once", lambda: True)
+
+        def terminate(timeout):
+            (tree / "a.conf").write_bytes(b"last")
+            pod.delete("tree/x")
+            mirror.shutdown.requested = True
+
+        monkeypatch.setattr(mirror._wakeup, "wait", terminate)
+        assert mirror.run_forever()
+        assert "tree/x" not in pod.manifest().files
+        (tree / "a.conf").unlink()
+        assert restore.run(pod.classifier, any_store, UFM_VERSION) == 0
+        assert (tree / "a.conf").read_bytes() == b"last"
+
+    def test_replacement_fences_the_final_scan(self, any_store, tree):
+        old = Sidecar(tree, any_store).start()
+        (tree / "a.conf").write_bytes(b"new")
+        Sidecar(tree, any_store, pod_uid="replacement").start()
+        (tree / "a.conf").write_bytes(b"stale")
+        assert not old.mirror._final_scan()
+        assert old.publisher.fenced
+        assert any_store.get(PREFIX + "conf:a.conf")[0] == b"new"
+
+    def test_unreachable_backend_fails_final_scan(self, any_store, tree, monkeypatch, caplog):
+        pod = Sidecar(tree, any_store).start()
+
+        def unavailable(key):
+            raise ConnectionError("unavailable")
+
+        monkeypatch.setattr(any_store, "get", unavailable)
+        assert not pod.mirror._final_scan()
+        assert "could not confirm final publication" in caplog.text
+
+    def test_shutdown_during_startup_does_not_start_a_writer(self, any_store, tree, monkeypatch):
+        pod = Sidecar(tree, any_store)
+
+        def failed_start():
+            pod.mirror.shutdown.requested = True
+            return False
+
+        monkeypatch.setattr(pod.mirror, "startup_once", failed_start)
+        assert not pod.mirror.run_forever()
+        assert any_store.get(RECORD_KEY) is None
+
+
 class TestStalePublisher:
     def test_first_publisher_is_fenced_by_a_second_one(self, any_store, tree, tmp_path):
         old = Sidecar(tree, any_store, pod_uid="pod-old").start()
@@ -491,13 +581,7 @@ class TestStalePublisher:
 
     def test_refused_write_with_the_current_epoch_is_retried(self, any_store, tree):
         sidecar = Sidecar(tree, any_store).start()
-        # The stored manifest is not the one the publisher last saw, while it
-        # still holds the newest epoch.
-        body, meta = any_store.get(MANIFEST_KEY)
-        other = Manifest.from_body(body, MANIFEST_KEY)
-        other.revision = 5
-        again = wire.build_meta(other.to_body(), "export_manifest", UFM_VERSION, "t", identity=UFM)
-        any_store.put(MANIFEST_KEY, other.to_body(), again)
+        _advance_manifest(any_store)
 
         (tree / "a.conf").write_bytes(b"two")
         sidecar.mirror._mark_dirty(sidecar.classifier.entries[0])
@@ -832,6 +916,69 @@ class TestSqliteSnapshotOfAReplacedPod:
         assert mirror.full_scan().succeeded
 
         assert self._value(any_store.get(key)[0], tmp_path) == "new"
+
+
+@pytest.mark.skipif(not shutil.which("helm"), reason="requires Helm to render the plugin chart")
+def test_chart_rename_and_rollback_keep_the_latest_body(tmp_path, any_store):
+    import subprocess
+    from pathlib import Path
+
+    import yaml
+
+    chart = Path(__file__).resolve().parents[2] / "ufm-plugin-helm-template"
+    for index, filename in enumerate(["old.ini", "new.ini", "old.ini"]):
+        entry = {
+            "image": "busybox",
+            "tag": "1.36",
+            "publishers": [{"name": "settings", "path": f"/config/{filename}", "handler": "blob"}],
+        }
+        rendered = subprocess.check_output(
+            [
+                "helm",
+                "template",
+                "test",
+                str(chart),
+                "-s",
+                "templates/plugin-state-mirror-classifier.yaml",
+                "--set",
+                "stateMirror.deploymentId=fabric-a,stateMirror.image.tag=test",
+                "--set-json",
+                "plugins.entries.ndt=" + json.dumps(entry),
+            ]
+        )
+        doc = yaml.safe_load(yaml.safe_load(rendered)["data"]["state_mirror.yaml"])
+        volume = tmp_path / str(index)
+        volume.mkdir()
+        export = doc["exports"][0]
+        assert export["source"] == f"/config/{filename}"
+        target = volume / filename
+        export["source"] = str(target)
+        classifier = Classifier.from_dict(doc)
+        key = "ufm:fabric-a:owner:plugin:ndt:settings:file"
+        assert classifier.entries[0].redis_key == key
+        if index:
+            assert restore.run(classifier, any_store, UFM_VERSION) == 0
+            assert target.read_bytes() == (b"initial" if index == 1 else b"latest")
+            assert target.stat().st_mode & 0o777 == 0o640
+        if index < 2:
+            target.write_bytes(b"initial" if index == 0 else b"latest")
+            target.chmod(0o640)
+        clock = Clock()
+        publisher = Publisher(
+            classifier,
+            any_store,
+            ufm_version=UFM_VERSION,
+            written_by="test",
+            monotonic=clock,
+            delete_grace_s=10,
+        )
+        mirror = Mirror(classifier, any_store, UFM_VERSION, "test", publisher=publisher)
+        assert mirror._start_publisher()
+        assert mirror.full_scan().succeeded
+        assert mirror._sweep_unlisted().succeeded
+        clock.now += 11
+        assert mirror.full_scan().succeeded
+        assert any_store.get(key)[0] == target.read_bytes()
 
 
 class TestRestoreOfAMemberThatMovedAndKeptItsKey:

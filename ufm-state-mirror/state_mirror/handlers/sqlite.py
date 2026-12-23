@@ -12,16 +12,16 @@
 
 """SQLite handler (HLD 5.3.4 / Phase 5): snapshot-only.
 
-Naive file-level mirroring of a live SQLite DB can capture a mid-transaction
-state, so we never copy the file bytes directly. Instead we take a consistent
-copy with the SQLite online backup API and mirror the whole DB as one blob,
+Take consistent snapshots with the SQLite online backup API. If a closed
+WAL database cannot reopen on a read-only mount, first stage a checked,
+standalone copy for SQLite. Mirror the whole DB as one blob,
 only when the DB actually changed. This is the right fit for UFM's DBs, which
 are small (gv.db is typically < 50 MiB) and comfortably under the backend's
 object size limits.
 
 There is no WAL-shipping: every cycle ships a full, consistent snapshot rather
 than a base + incremental ``-wal`` segment (HLD 5.5). The handler never changes
-a DB's journal mode -- it only reads.
+a live DB's journal mode. Restore prepares plugin snapshots for read-only mounts.
 
 Change detection: a counter-only poll would miss live writes on a WAL-mode DB,
 because in WAL mode a write lands in ``-wal`` and does NOT bump the main DB
@@ -32,11 +32,14 @@ file's size and mtime, so it detects both replacement and ordinary WAL writes.
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
+import shutil
 import sqlite3
 import tempfile
 import time
+from contextlib import closing
 
 from state_mirror import wire
 from state_mirror.handlers.base import BaseHandler, MirrorResult, path_exists
@@ -110,16 +113,78 @@ class SqliteHandler(BaseHandler):
     @staticmethod
     def integrity_check(path: str) -> None:
         """Run PRAGMA integrity_check; raise sqlite3.DatabaseError if not 'ok'."""
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30.0)
-        try:
-            row = conn.execute("PRAGMA integrity_check;").fetchone()
-        finally:
-            conn.close()
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30.0)) as conn:
+            SqliteHandler._check_integrity(conn, path)
+
+    @staticmethod
+    def _check_integrity(conn: sqlite3.Connection, path: str) -> None:
+        row = conn.execute("PRAGMA integrity_check;").fetchone()
         result = row[0] if row else None
         if result != "ok":
             raise sqlite3.DatabaseError(f"integrity_check failed for {path}: {result!r}")
 
     # ---- snapshot (online backup) -----------------------------------------
+    def _stage_closed_wal(self, target: str) -> bool:
+        """Stage only a checkpointed WAL database with no journal files.
+
+        A shared POSIX lock prevents another process obtaining SQLite's
+        exclusive DB lock to delete a WAL or change journal mode. It does
+        not stop WAL writes. Reject the copy if a writer opens a journal
+        or a checkpoint or replacement changes the DB during the copy.
+        """
+        path = self.entry.path
+
+        def has_journal() -> bool:
+            return any(path_exists(path + suffix) for suffix in ("-wal", "-shm", "-journal"))
+
+        with open(path, "rb") as source:
+            # Keep this descriptor open throughout. Closing another descriptor
+            # for the same inode here would release our process's POSIX locks.
+            fcntl.lockf(source, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            before = os.fstat(source.fileno())
+            header = source.read(20)
+            # SQLite file format: write/read versions at offsets 18 and 19.
+            if not header.startswith(b"SQLite format 3\0") or header[18:20] != b"\x02\x02":
+                return False
+            if has_journal():
+                return False
+            with open(target, "wb") as staged:
+                staged.write(header)
+                shutil.copyfileobj(source, staged)
+            after = os.stat(path)
+            return (
+                os.path.samestat(before, after)
+                and before.st_size == after.st_size
+                and before.st_mtime_ns == after.st_mtime_ns
+                and before.st_ctime_ns == after.st_ctime_ns
+                and not has_journal()
+            )
+
+    def _backup(self, dst: sqlite3.Connection) -> None:
+        uri = f"file:{self.entry.path}?mode=ro"
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as src:
+                src.backup(dst)
+        except sqlite3.OperationalError as exc:
+            # The last writer can remove -wal and -shm. A read-only sidecar
+            # cannot recreate them. Never use immutable=1 on a live database.
+            # Python before 3.11 exposes only the SQLite error message.
+            if getattr(exc, "sqlite_errorname", str(exc)) not in (
+                "SQLITE_READONLY_DIRECTORY",
+                "SQLITE_READONLY",
+                "SQLITE_CANTOPEN",
+                "attempt to write a readonly database",
+                "unable to open database file",
+            ):
+                raise
+            with tempfile.TemporaryDirectory(prefix="statemirror-wal-") as directory:
+                path = os.path.join(directory, "source.db")
+                if not self._stage_closed_wal(path):
+                    raise
+                with closing(sqlite3.connect(path, timeout=30.0)) as staged:
+                    self._check_integrity(staged, path)
+                    staged.backup(dst)
+
     def snapshot_bytes(self) -> bytes:
         """Consistent copy of the live DB via the SQLite online backup API.
 
@@ -130,15 +195,8 @@ class SqliteHandler(BaseHandler):
         os.close(fd)
         try:
             started = time.perf_counter()
-            src = sqlite3.connect(f"file:{self.entry.path}?mode=ro", uri=True, timeout=30.0)
-            try:
-                dst = sqlite3.connect(tmp, timeout=30.0)
-                try:
-                    src.backup(dst)
-                finally:
-                    dst.close()
-            finally:
-                src.close()
+            with closing(sqlite3.connect(tmp, timeout=30.0)) as dst:
+                self._backup(dst)
             self.last_snapshot_seconds = time.perf_counter() - started
             with open(tmp, "rb") as f:
                 return f.read()
@@ -228,8 +286,8 @@ class SqliteHandler(BaseHandler):
         body, meta = result
         self._verify_owner(meta, self.entry.redis_key)
         self.compare_with_manifest(self.entry.redis_key, body)
-        self._verify_snapshot(body)
-        self._write_file(self.entry.path, body)
+        body = self._prepare_snapshot(body)
+        self._write_file(self.entry.path, body, meta)
         log.info(
             "restore: wrote %s (%d bytes) from %s",
             self.entry.path,
@@ -238,7 +296,7 @@ class SqliteHandler(BaseHandler):
         )
         return True
 
-    def _verify_snapshot(self, body: bytes) -> None:
+    def _prepare_snapshot(self, body: bytes) -> bytes:
         """Integrity-check ``body`` as a SQLite DB without touching the live file.
 
         Writes to a throwaway temp (cleaned up in all cases) and runs
@@ -252,7 +310,19 @@ class SqliteHandler(BaseHandler):
                 f.write(body)
                 f.flush()
                 os.fsync(f.fileno())
+            # The plugin sidecar takes its first backup on a read-only
+            # mount, before a writer can create -wal and -shm. Convert
+            # only this private, standalone backup, never the live DB.
+            if self.identity and self.identity.owner.startswith("plugin:"):
+                with closing(sqlite3.connect(tmp)) as conn:
+                    wal = conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+                    if wal and conn.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                        raise sqlite3.DatabaseError("cannot switch plugin snapshot out of WAL")
+                if wal:
+                    with open(tmp, "rb") as f:
+                        body = f.read()
             self.integrity_check(tmp)
+            return body
         finally:
-            for suffix in ("", "-wal", "-shm"):
+            for suffix in ("", "-wal", "-shm", "-journal"):
                 self._safe_unlink(tmp + suffix)

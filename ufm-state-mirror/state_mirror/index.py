@@ -324,8 +324,14 @@ class ClaimResult:
 
     @property
     def blocking(self) -> bool:
-        """Whether the sidecar must not report ready with this classifier."""
-        return bool(self.rejected) or any(self.unowned.values())
+        """A new classifier needs a claim for every required import."""
+        return self.blocks_readiness(set())
+
+    def blocks_readiness(self, synced_imports: set[str]) -> bool:
+        """Only an already synced view can tolerate losing its owner."""
+        return bool(self.rejected) or any(
+            required and name not in synced_imports for name, required in self.unowned.items()
+        )
 
 
 def read_index(store: Store, deployment_id: str) -> tuple[Index, Optional[tuple[bytes, wire.Meta]]]:
@@ -676,6 +682,17 @@ def active_classifier(classifier: Classifier, result: ClaimResult) -> Classifier
     )
 
 
+def _reset_identity(claimant: Optional[str], store: Store) -> int:
+    from state_mirror import identity
+
+    if not identity.usable(claimant or ""):
+        print("no claimant: pass --claimant or set STATE_MIRROR_CLAIMANT", file=sys.stderr)
+        return 2
+    removed = identity.reset(store, claimant)
+    print("removed the identity record" if removed else "no identity record to remove")
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     from state_mirror.backends import backend_from_env, build_store
     from state_mirror.logconfig import setup_logging
@@ -708,9 +725,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     release = sub.add_parser("release", help="remove the claims of an owner; keeps its data")
     release.add_argument("--owner", required=True, help="ufm or plugin:<name>")
     release.add_argument("--claimant", help="only the records of this claimant")
+    ident = sub.add_parser(
+        "identity",
+        help="forget the deployment ID this claimant last started with (after an intended change)",
+    )
+    ident.add_argument("--reset", action="store_true", required=True)
+    ident.add_argument(
+        "--claimant",
+        default=os.environ.get("STATE_MIRROR_CLAIMANT"),
+        help="default: $STATE_MIRROR_CLAIMANT",
+    )
     args = parser.parse_args(argv)
 
     setup_logging("state_mirror.index")
+    if args.command == "identity":
+        return _reset_identity(args.claimant, build_store(backend_from_env()))
     deployment_id = args.deployment_id
     if not deployment_id and args.classifier:
         deployment_id = Classifier.load_file(args.classifier).deployment_id

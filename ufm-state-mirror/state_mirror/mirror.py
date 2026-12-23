@@ -25,13 +25,23 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import sqlite3
 import threading
 import time
 from collections import OrderedDict
 from contextlib import suppress
+from typing import Optional
 
-from state_mirror.classifier import Classifier, ClassifierError, Entry, Handler
+from state_mirror import identity, inventory
+from state_mirror.classifier import (
+    SCHEMA_VERSION_SHARING,
+    Classifier,
+    ClassifierError,
+    Entry,
+    Handler,
+)
+from state_mirror.events import listener_from_env
 from state_mirror.handlers import MirrorResult, make_handler
 from state_mirror.handlers.base import path_exists
 from state_mirror.handlers.sqlite import SqliteHandler
@@ -43,6 +53,7 @@ from state_mirror.index import (
     default_claimant,
     warn_if_default_claimant,
 )
+from state_mirror.progress import mirror_heartbeat
 from state_mirror.publisher import DEFAULT_DELETE_GRACE_S, Publisher
 from state_mirror.redis_errors import LOCAL_IO_REASON, classify_redis_error
 from state_mirror.reload import (
@@ -52,6 +63,7 @@ from state_mirror.reload import (
     ReloadRejected,
     WatchUnavailable,
 )
+from state_mirror.subscriber_loop import Subscriber, subscriber_from_env
 from state_mirror.watcher import MirrorEventHandler, PathResolver, build_observer
 
 log = logging.getLogger("state_mirror.mirror")
@@ -61,6 +73,10 @@ log = logging.getLogger("state_mirror.mirror")
 # the delete queue fans out per directory child and is the one that can grow
 # during a long backend outage, so it gets an explicit cap with a drop policy.
 DEFAULT_MAX_QUEUE = 100_000
+# A watchdog observer that stopped while running is started again: at once, and
+# when that fails, after a pause that doubles from the first value to the second.
+WATCH_RESTART_MIN_S = 1.0
+WATCH_RESTART_MAX_S = 60.0
 
 
 def _reason(exc: BaseException) -> str:
@@ -71,6 +87,30 @@ def _reason(exc: BaseException) -> str:
     if isinstance(exc, sqlite3.Error):
         return LOCAL_IO_REASON
     return getattr(exc, "reason", None) or classify_redis_error(exc)
+
+
+class Shutdown:
+    """Request a final reconcile without taking locks from a signal handler."""
+
+    def __init__(self):
+        self.requested = False
+
+    def install(self, seconds: int) -> None:
+        if seconds < 1:
+            raise ValueError("STATE_MIRROR_SHUTDOWN_SECONDS must be positive")
+
+        def request(signum, frame):
+            if not self.requested:
+                self.requested = True
+                # Bound even an in-flight backend call. Repeated SIGTERM must
+                # never extend the budget or initiate a second final scan.
+                signal.alarm(seconds)
+
+        def expired(signum, frame):
+            raise SystemExit("StateMirror shutdown deadline exceeded, final backup unconfirmed")
+
+        signal.signal(signal.SIGALRM, expired)
+        signal.signal(signal.SIGTERM, request)
 
 
 class Mirror:
@@ -86,8 +126,14 @@ class Mirror:
         classifier_file: ClassifierFile | None = None,
         reload_check_interval_s: float = DEFAULT_CHECK_INTERVAL_S,
         claims: Claims | None = None,
+        subscriber: Subscriber | None = None,
+        shutdown: Shutdown | None = None,
     ):
+        self.shutdown = shutdown or Shutdown()
         self.store = store
+        # Set for a version 2 classifier: keeps the views of its imports up to
+        # date in its own thread. The mirror only tells it about a reload.
+        self._subscriber = subscriber
         self.state = state or HealthState()
         self._ufm_version = ufm_version
         self._written_by = written_by
@@ -95,6 +141,7 @@ class Mirror:
         # export manifests; without it the mirror behaves exactly as before.
         self._publisher = publisher
         self._swept_unlisted = False
+        self._identity_written = False
         # ``_declared`` is the classifier as written; ``_classifier`` is the one
         # in use, which leaves out the exports whose ownership claim was rejected.
         self._declared = classifier
@@ -147,6 +194,10 @@ class Mirror:
             self._resolver, self._mark_dirty, self._mark_delete
         )
         self._observer = None
+        # When to try to start a stopped observer again (monotonic); ``None``
+        # while it runs, and when it was never started (poll-only mode).
+        self._watch_restart_at: float | None = None
+        self._watch_restart_pause = WATCH_RESTART_MIN_S
 
     def _mark_dirty(self, entry: Entry) -> None:
         with self._lock:
@@ -346,6 +397,8 @@ class Mirror:
                 self.state.record_error(reason, backend_unreachable=False)
                 failures.append(exc)
                 continue
+            if reappeared and self._replaced_by_directory(key, fs_path):
+                reappeared = False
             if reappeared:
                 with self._lock:
                     self._pending_deletes.pop(key, None)
@@ -363,6 +416,19 @@ class Mirror:
                 self.state.record_store_down(reason)
                 failures.append(exc)
         return MirrorResult(writes=writes, failures=tuple(failures))
+
+    def _replaced_by_directory(self, key: str, fs_path: str) -> bool:
+        """Whether a deleted file that a manifest lists is a directory now.
+
+        Then the file did not come back: a directory took its name. Its delete
+        goes on, or the manifest would list the path both as a file and as a
+        directory, which no subscriber can apply.
+        """
+        return (
+            self._publisher is not None
+            and os.path.isdir(fs_path)
+            and key in self._publisher.listed_keys()
+        )
 
     def _apply_delete(self, entry_path: str, fs_path: str) -> bool:
         """Propagate one observed delete; return whether the backend was written."""
@@ -393,6 +459,7 @@ class Mirror:
             return MirrorResult()
         aggregate = MirrorResult()
         failed: set[str] = set()
+        failed_exports: set[str] = set()
         for handler in self._handlers:
             self.state.heartbeat()
             # A full scan also checks that the stored snapshot is still this
@@ -408,8 +475,22 @@ class Mirror:
                 failed.add(handler.entry.path)
             else:
                 self._settled(handler)
+            if not result.succeeded and handler.entry.export:
+                failed_exports.add(handler.entry.export)
+        # A member left unpublished until the next pod start (its old key holds
+        # state this pod did not restore) is not scanned: its export is not
+        # complete, or a reader would take the empty list for "all files gone".
+        failed_exports |= {
+            entry.export
+            for entry in self._classifier.entries
+            if entry.export and entry.path not in self._by_path
+        }
         flushed = self.flush_pending_deletes(self._waiting_groups(failed))
         aggregate = aggregate.plus(flushed)
+        if self._publisher is not None:
+            # Decides which manifests are marked complete, and gives an export
+            # without files its first manifest revision.
+            self._publisher.scan_finished(failed_exports)
         self._complete_migration(aggregate)
         aggregate = aggregate.plus(self._publish_manifests(heartbeat=True))
         aggregate = aggregate.plus(self._scan_unexpected_deletes())
@@ -619,6 +700,58 @@ class Mirror:
         emitters = getattr(observer, "emitters", None)
         return emitters is None or all(emitter.is_alive() for emitter in emitters)
 
+    def check_watching(self, now: float | None = None) -> bool:
+        """Start the observer again when it stopped; ``True`` when it was started.
+
+        An observer stops as a whole when one of its watches ends, and a watch
+        ends when its directory is removed (also when it is recreated right
+        away: the watch belonged to the removed one). Without a watcher a
+        change is found only by the periodic scan, and a deletion is not found
+        at all, because a scan never deletes (HLD 5.3.7).
+
+        The caller runs a full scan after ``True``: the new observer is already
+        running then, so the scan and the events together miss no change that
+        is still on disk. A file that was deleted while no observer ran stays in
+        the backend, like any deletion that was not observed.
+        """
+        now = time.monotonic() if now is None else now
+        if self._observer is not None:
+            if self._observer_healthy(self._observer):
+                self._watch_restart_at = None
+                self._watch_restart_pause = WATCH_RESTART_MIN_S
+                return False
+            log.error(
+                "watchdog observer stopped (a watched directory was removed, or a watch "
+                "failed); starting it again"
+            )
+            self._cleanup_observer(self._observer)
+            self._observer = None
+            self.state.mark_watching(False, all_required_armed=False)
+            self._watch_restart_at = now
+            self._watch_restart_pause = WATCH_RESTART_MIN_S
+        if self._watch_restart_at is None or now < self._watch_restart_at:
+            return False
+        observer = self._arm(self._resolver, self._event_handler)
+        if observer is None:
+            log.error(
+                "watchdog observer could not be started again; next attempt in %.0fs. Until "
+                "then changes are found by the periodic scan and deletions are not found",
+                self._watch_restart_pause,
+            )
+            self._watch_restart_at = now + self._watch_restart_pause
+            self._watch_restart_pause = min(self._watch_restart_pause * 2, WATCH_RESTART_MAX_S)
+            return False
+        self._observer = observer
+        self._watch_restart_at = None
+        self._watch_restart_pause = WATCH_RESTART_MIN_S
+        self.state.mark_watching(True, all_required_armed=True)
+        self.state.inc_watchdog_restarts()
+        log.warning(
+            "watchdog observer started again; a full scan follows. A file that was deleted "
+            "while it was stopped was not seen and stays in the backend"
+        )
+        return True
+
     def start_watching(self) -> bool:
         """Arm every required watchdog watch; return whether strict setup passed."""
         observer = self._arm(self._resolver, self._event_handler)
@@ -758,8 +891,7 @@ class Mirror:
             # until the switch succeeds: the sidecar is not ready before that.
             self._report_claims(result, blocking=True)
             return None
-        self._report_claims(result)
-        return not result.blocking
+        return self._report_claims(result)
 
     def _claim_failed(self, exc: Exception, message: str) -> None:
         reason = _reason(exc)
@@ -803,8 +935,10 @@ class Mirror:
             ", ".join(sorted(names)),
         )
 
-    def _report_claims(self, result: ClaimResult, blocking: bool = False) -> None:
-        """Log and show ``result``. ``blocking`` holds readiness whatever it says."""
+    def _report_claims(self, result: ClaimResult, blocking: bool = False) -> bool:
+        """Record the claims and return whether they permit readiness."""
+        synced = self.state.synced_imports_after_startup()
+        blocking = blocking or result.blocks_readiness(synced)
         new = set(result.rejected) - self._conflicts
         for name in sorted(new):
             log.error(
@@ -815,20 +949,24 @@ class Mirror:
             log.info("ownership claim of export %s is accepted now", name)
         for name in result.displaced:
             log.warning("this claim took over the shared path of %s; its record is rejected", name)
+        sources = {i.name: f"{i.owner.label}/{i.export}" for i in self._declared.imports}
         for name, required in sorted(result.unowned.items()):
             if name not in self.state.imports_unowned or not self.state.imports_unowned[name]:
                 log.warning(
-                    "import %s: no owner has claimed its export%s",
+                    "import %s: no owner has claimed its export%s (deployment %s, expected %s)",
                     name,
-                    " (required: not ready)" if required else "",
+                    " (required: not ready)" if required and name not in synced else "",
+                    self._declared.deployment_id,
+                    sources.get(name, name),
                 )
         self._conflicts = set(result.rejected)
         self.state.set_claims(
             self._conflicts | self._reload_conflicts,
             set(result.unowned),
-            result.blocking or blocking,
+            blocking,
             new_rejections=len(new),
         )
+        return not blocking
 
     def _reload_declared(self, declared: Classifier) -> None:
         """Apply a changed classifier file, after its exports were claimed.
@@ -1040,6 +1178,8 @@ class Mirror:
             self._cleanup_observer(previous)
         elif observer is not None:
             self.state.mark_watching(True, all_required_armed=True)
+        if self._subscriber is not None:
+            self._subscriber.reconfigure(classifier)
         for name in retired:
             self.state.forget_export(name)
         # Every entry of ``classifier`` has a handler again.
@@ -1140,6 +1280,8 @@ class Mirror:
             log.warning("UNSUPPORTED poll-only mode enabled; readiness may pass without watchdog")
         watcher_gate = watchers_ok or self.state.allow_poll_only
         self.state.mark_initial_reconcile(result.succeeded and claims_ok)
+        if result.succeeded and claims_ok:
+            self._write_identity()
         return result.succeeded and watcher_gate and claims_ok
 
     def _startup_waits(self) -> bool:
@@ -1157,6 +1299,26 @@ class Mirror:
     def _nothing_accepted(self) -> bool:
         """The classifier declares exports and the index accepted none of them."""
         return bool(self._declared.exports) and not self._classifier.exports
+
+    def _write_identity(self) -> None:
+        """Record the deployment ID after a successful start (see ``identity``).
+
+        Failing to write it is logged and does not affect readiness: the record
+        only guards a later start against a changed ID.
+        """
+        if self._claims is None or self._declared.identity is None or self._identity_written:
+            return
+        try:
+            identity.write(
+                self.store,
+                self._claims.claimant,
+                self._declared.identity,
+                ufm_version=self._ufm_version,
+                written_by=self._written_by,
+            )
+            self._identity_written = True
+        except Exception:
+            log.exception("could not write the identity record; will retry at the next full scan")
 
     def _start_publisher(self) -> bool:
         """Take the publisher epoch before the first body is written."""
@@ -1224,8 +1386,8 @@ class Mirror:
         scan_interval_s: float = 60.0,
         poll_interval_s: float = 0.5,
         startup_retry_s: float = 2.0,
-    ) -> None:
-        """Run the mirror loop until the process is killed.
+    ) -> bool:
+        """Run until shutdown and report whether the final publication succeeded.
 
         ``scan_interval_s`` (default 60s) is how often the periodic full scan
         reconciles anything the watch events missed. ``poll_interval_s`` (default
@@ -1233,22 +1395,70 @@ class Mirror:
         NOT the per-DB SQLite cadence, which is each entry's ``poll_interval_ms``
         enforced inside :meth:`poll_sqlite`.
         """
-        while not self.startup_once():
+        token = mirror_heartbeat.set(self.state.heartbeat)
+        try:
+            return self._run(scan_interval_s, poll_interval_s, startup_retry_s)
+        finally:
+            mirror_heartbeat.reset(token)
+
+    def _wait(self, seconds: float) -> None:
+        # Event.set() can deadlock if SIGTERM interrupts Event.wait() with
+        # its lock held. Check the flag during long startup retry sleeps.
+        while not self.shutdown.requested:
+            interval = min(0.5, seconds)
+            if self._wakeup.wait(timeout=interval) or seconds <= interval:
+                break
+            seconds -= interval
+        self._wakeup.clear()
+
+    def _final_scan(self) -> bool:
+        try:
+            if self._publisher is not None and not self._publisher.can_flush():
+                log.warning("shutdown: no active publisher epoch, skipping final writes")
+                return False
+            self.drain_once(now=time.monotonic(), rate_limited=False)
+            result = self.full_scan()
+            # A refused conditional write can leave a manifest pending without
+            # a scan failure. At shutdown there is no next cycle to retry it.
+            pending = self._publisher.pending_manifests() if self._publisher is not None else []
+            if pending:
+                log.error(
+                    "shutdown: final publication incomplete (pending manifests: %s), "
+                    "verify the last backup",
+                    ", ".join(pending),
+                )
+                return False
+            if result.succeeded and not self._fenced():
+                log.info("shutdown: final scan and publication complete")
+                return True
+            log.error("shutdown: final publication incomplete, verify the last backup")
+        except Exception:
+            log.exception("shutdown: could not confirm final publication")
+        return False
+
+    def _run(self, scan_interval_s: float, poll_interval_s: float, startup_retry_s: float) -> bool:
+        while not self.shutdown.requested:
+            if self.startup_once():
+                break
             log.error("startup reconcile incomplete; retrying in %.1fs", startup_retry_s)
-            self._wakeup.wait(timeout=startup_retry_s)
-            self._wakeup.clear()
+            self._wait(startup_retry_s)
+        else:
+            log.warning("shutdown during startup, skipping final writes")
+            return False
         log.info("startup reconcile complete; sidecar ready")
         last_scan = time.monotonic()
-        while True:
+        while not self.shutdown.requested:
             try:
-                if self._observer is not None and not self._observer_healthy(self._observer):
-                    log.error("watchdog observer stopped after readiness; running degraded")
-                    self._cleanup_observer(self._observer)
-                    self._observer = None
-                    self.state.mark_watching(False, all_required_armed=False)
-                self._wakeup.wait(timeout=poll_interval_s)
-                self._wakeup.clear()
+                self._wait(poll_interval_s)
+                if self.shutdown.requested:
+                    break
                 now = time.monotonic()
+                if self.check_watching(now=now):
+                    # Whatever changed while no observer ran, and is still on disk.
+                    self.full_scan()
+                    self.apply_claims()
+                    self._write_identity()
+                    last_scan = now
                 self.check_classifier(now=now)
                 self.drain_once(now=now)
                 # poll_sqlite enforces each DB's own poll_interval_ms internally.
@@ -1256,6 +1466,7 @@ class Mirror:
                 if now - last_scan >= scan_interval_s:
                     self.full_scan()
                     self.apply_claims()
+                    self._write_identity()
                     last_scan = now
                 with self._lock:
                     dirty_depth = len(self._dirty)
@@ -1263,6 +1474,59 @@ class Mirror:
                 self.state.tick(dirty_depth=dirty_depth, pending_deletes=pending)
             except Exception:
                 log.exception("mirror loop iteration failed; retrying")
+        return self._final_scan()
+
+
+INVENTORY_RETRY_S = 30.0
+
+
+def _inventory_until_done(
+    state: HealthState,
+    classifier: Classifier,
+    store,
+    *,
+    sleep=time.sleep,
+    stop: Optional[threading.Event] = None,
+) -> None:
+    """Make the inventory of old keys, log it, write its report, set the gauge.
+
+    The same as restore does, so a sidecar restart refreshes a report that
+    restore could not write. A failure (the backend is down) is retried every
+    ``INVENTORY_RETRY_S``, so the gauge does not stay at 0 as if nothing were
+    uncovered. It never fails the sidecar and never holds its readiness.
+    """
+    if not inventory.applies(classifier):
+        return
+    report, configmaps = inventory.report_configmaps_from_env(classifier)
+    while stop is None or not stop.is_set():
+        try:
+            made = inventory.run(classifier, store, report_configmap=report, configmaps=configmaps)
+        except Exception:
+            log.exception(
+                "could not make the inventory of old keys; retrying in %.0f s", INVENTORY_RETRY_S
+            )
+            if stop is None:
+                sleep(INVENTORY_RETRY_S)
+            else:
+                stop.wait(INVENTORY_RETRY_S)
+            continue
+        if made is not None:
+            state.set_legacy_uncovered_keys(made.uncovered)
+        return
+
+
+def _start_inventory(
+    state: HealthState, classifier: Classifier, store, stop: threading.Event
+) -> None:
+    if not inventory.applies(classifier):
+        return
+    threading.Thread(
+        target=_inventory_until_done,
+        args=(state, classifier, store),
+        kwargs={"stop": stop},
+        name="state-mirror-inventory",
+        daemon=True,
+    ).start()
 
 
 def main() -> int:
@@ -1285,11 +1549,16 @@ def main() -> int:
         "on",
     )
     state = HealthState(allow_poll_only=allow_poll_only)
-    HealthServer(state, port=port).start()
+    shutdown = Shutdown()
+    shutdown.install(int(os.environ.get("STATE_MIRROR_SHUTDOWN_SECONDS", "28")))
+    inventory_stop = threading.Event()
+    health_server = HealthServer(state, port=port)
+    health_server.start()
     try:
         classifier_file, classifier = ClassifierFile.load(classifier_path)
         store = build_store(backend_from_env())
         publisher = None
+        _start_inventory(state, classifier, store, inventory_stop)
         claimant = default_claimant(classifier)
         warn_if_default_claimant(classifier)
         claims = Claims.for_classifier(
@@ -1311,6 +1580,14 @@ def main() -> int:
                 on_fenced=lambda _epoch, _pod_uid: state.mark_publisher_fenced(),
                 on_revision=state.set_export_revision,
             )
+        subscriber = None
+        listener = None
+        if classifier.schema_version == SCHEMA_VERSION_SHARING:
+            # Also without imports: a reload can add one.
+            subscriber = subscriber_from_env(
+                classifier, store, on_status=state.set_imports, on_run=state.import_loop_ran
+            )
+            listener = listener_from_env(subscriber, store, on_status=state.set_import_events)
         mirror = Mirror(
             classifier,
             store,
@@ -1320,6 +1597,8 @@ def main() -> int:
             max_queue=max_queue,
             publisher=publisher,
             claims=claims,
+            subscriber=subscriber,
+            shutdown=shutdown,
             classifier_file=classifier_file,
             reload_check_interval_s=float(
                 os.environ.get("STATE_MIRROR_RELOAD_CHECK_SECONDS", DEFAULT_CHECK_INTERVAL_S)
@@ -1328,8 +1607,21 @@ def main() -> int:
     except Exception:
         log.exception("state-mirror sidecar failed to initialize")
         return 1
-    mirror.run_forever()
-    return 0
+    if subscriber is not None:
+        subscriber.start()
+        if listener is not None:
+            listener.start()
+    succeeded = mirror.run_forever()
+    inventory_stop.set()
+    if listener is not None:
+        listener.stop(timeout=0)
+    if subscriber is not None:
+        subscriber.stop(timeout=0)
+    if mirror._observer is not None:
+        mirror._cleanup_observer(mirror._observer)
+    health_server.stop()
+    signal.alarm(0)
+    return 0 if succeeded else 1
 
 
 if __name__ == "__main__":

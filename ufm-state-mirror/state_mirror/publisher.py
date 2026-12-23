@@ -24,6 +24,21 @@ body appearing or disappearing. Order of one publish cycle:
    channel (on ConfigMaps the manifest write is itself what a watch sees);
 4. bodies that the manifest no longer lists are deleted after a grace period.
 
+The manifest a publisher writes when it starts for the first time has revision
+0 and no files: the owner has not scanned them yet. A subscriber does not apply
+it. The first scan without a failure is followed by a manifest write for every
+export that is still at revision 0, also when the export has no files.
+
+Every manifest says whether it is **complete**: whether the last full scan of
+the export published every file without a failure. A file that cannot be read
+locally, or that the backend refuses (too large, for example), is not in the
+manifest, and neither is a file that a failed write left unpublished. The
+manifest is still written, because restore brings back only what it lists, but
+it is marked incomplete. A subscriber then knows that a file missing from the
+list may still exist at the owner: it adds and updates what is listed and
+removes nothing. The mark is decided by full scans only; it changes with the
+manifest write that follows the scan.
+
 Two publishers for one owner can exist for a while (a replacement pod starts
 while the old one is still terminating, or a partitioned node keeps running).
 Each publisher start takes the next **epoch** from the owner's publisher record
@@ -141,6 +156,9 @@ class Manifest:
     # True once the export was published completely under these keys; restore
     # then stops reading the keys of the ``entries`` classifier it came from.
     legacy_migrated: bool = False
+    # Whether the last full scan of the export published every file. In an
+    # incomplete manifest a file that is not listed may still exist at the owner.
+    complete: bool = False
     # The old keys that the mark covers. An old key that a later classifier
     # adds is not in it, and restore still reads that one. ``None`` in a
     # manifest written before the keys were recorded: the mark covers all.
@@ -152,6 +170,9 @@ class Manifest:
     # The ownership claim of the export is rejected: it is not published, and
     # ``files`` is kept only so that restore finds the state of the owner again.
     withheld: bool = False
+    # Export-wide, including members that have no file yet. None indicates
+    # a legacy manifest whose contents cannot be classified by an importer.
+    handlers: Optional[tuple[str, ...]] = None
 
     @property
     def published_files(self) -> dict[str, ManifestFile]:
@@ -179,6 +200,8 @@ class Manifest:
                 item["key"] = entry.key
             files[path] = item
         payload: dict[str, Any] = {}
+        if self.handlers is not None:
+            payload["handlers"] = list(self.handlers)
         if self.deleted:
             payload["deleted"] = sorted(self.deleted)
         if self.withheld:
@@ -195,6 +218,7 @@ class Manifest:
                 "updated_at": self.updated_at,
                 "state_mirror_version": self.state_mirror_version,
                 "key_prefix": self.key_prefix,
+                "complete": self.complete and not self.withheld,
                 "files": files,
                 **({"legacy_migrated": True} if self.legacy_migrated else {}),
                 **(
@@ -249,9 +273,13 @@ class Manifest:
             files=files,
             deleted=tuple(deleted),
             withheld=withheld,
+            handlers=_key_list(data.get("handlers"), key, "handlers"),
             legacy_migrated=data.get("legacy_migrated") is True,
             legacy_keys=_legacy_keys(data.get("legacy_keys"), key),
             restored_keys=_key_list(data.get("restored_keys"), key, "restored_keys"),
+            # Absent in a manifest written before the mark existed: not known
+            # to be complete.
+            complete=data.get("complete") is True,
         )
 
 
@@ -403,6 +431,9 @@ class _ExportState:
     manifest_key: str
     revision: int = 0
     files: dict[str, ManifestFile] = field(default_factory=dict)
+    # Keep the previous classification until a successful scan replaces
+    # the previous publisher's list, including during a handler change.
+    previous_handlers: Optional[tuple[str, ...]] = ()
     # The manifest object as last read or written; what the conditional write expects.
     stored: Optional[tuple[bytes, wire.Meta]] = None
     dirty: bool = False
@@ -435,6 +466,8 @@ class _ExportState:
     restored: Optional[set[str]] = None
     # The old keys the mark covers (``Manifest.legacy_keys``).
     migrated_keys: Optional[set[str]] = None
+    # Whether the last full scan published every file of the export.
+    complete: bool = False
     # The stored manifest carries the mark for every old key of the export.
     # ``legacy_migrated`` alone is the intention: it is set before the
     # manifest write, which can fail.
@@ -465,6 +498,28 @@ def _covered(path: str, members) -> bool:
             if path == member.path:
                 return True
         elif member.path == "." or path.startswith(member.path.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def _scanned_by(path: str, members) -> bool:
+    """Whether a scan of one of ``members`` reaches ``path``.
+
+    Like :func:`_covered`, but a directory member that is not recursive
+    reaches only the files directly in it.
+    """
+    for member in members:
+        if member.handler is not Handler.DIRECTORY:
+            if path == member.path:
+                return True
+            continue
+        if member.path == ".":
+            rest = path
+        elif path.startswith(member.path.rstrip("/") + "/"):
+            rest = path[len(member.path.rstrip("/")) + 1 :]
+        else:
+            continue
+        if member.recursive or "/" not in rest:
             return True
     return False
 
@@ -675,7 +730,10 @@ class Publisher:
         rejected is still in the classifier: it keeps its file list for restore
         and is marked withheld.
         """
-        if not state.files:
+        if not state.files and (state.complete or name in self._rejected):
+            # Nothing is listed and the empty list already says so (or there
+            # is nothing to withhold). An empty list that is not complete
+            # removes nothing at a reader: it is written again as complete.
             return False
         state.retired = True
         if name in self._rejected:
@@ -698,6 +756,8 @@ class Publisher:
         )
         state.files = {}
         state.withheld = False
+        # The export is gone on purpose: its empty list is the whole truth.
+        state.complete = True
         state.dirty = True
         return True
 
@@ -764,10 +824,12 @@ class Publisher:
                     f"publisher; this publisher took epoch {epoch} and does not overwrite it"
                 )
             if manifest is not None:
+                state.previous_handlers = manifest.handlers
                 state.files = dict(manifest.files)
                 state.revision = manifest.revision
                 state.deleted = set(manifest.deleted) & state.member_paths
                 state.take_mark(manifest)
+                state.complete = manifest.complete
             if restored is not None and (replace_restored or state.restored is None):
                 state.restored = set(restored)
             body = self._manifest(state, epoch, state.revision).to_body()
@@ -855,12 +917,13 @@ class Publisher:
         removed = [name for name in self._exports if name not in wanted]
         for name in removed:
             state = self._exports.pop(name)
-            if state.files or state.dirty:
+            if state.files or state.dirty or (not state.complete and name not in self._rejected):
                 if name in self._rejected:
                     state.withheld = True
                 else:
                     state.files = {}
                     state.removed_keys = []
+                    state.complete = True
                 state.dirty = True
                 state.retired = True
                 self._retired[name] = state
@@ -971,6 +1034,11 @@ class Publisher:
         reload; what that scan does not find leaves the list then, and not
         before, so a scan that fails does not take a saved file out of it.
         """
+        old = {member.handler.value for member in state.export.members}
+        if old != {member.handler.value for member in export.members}:
+            if state.previous_handlers is not None:
+                state.previous_handlers = tuple(sorted(old.union(state.previous_handlers)))
+            state.dirty = True
         unchanged = set(state.export.members) & set(export.members)
         if state.export.root != export.root:
             unchanged = set()
@@ -991,6 +1059,11 @@ class Publisher:
         state.stale &= state.files.keys()
         if dropped:
             state.dirty = True
+            if set(export.members) - unchanged:
+                # Files of a member that changed are off the list until the scan
+                # that follows has published them again. Until then the list
+                # must not be read as "these files are gone".
+                state.complete = False
 
     # --- Publication, for the handlers -------------------------------------
 
@@ -1028,8 +1101,13 @@ class Publisher:
         that no longer lists them has been written.
         """
         state = self._exports[export]
-        below = path.rstrip("/") + "/"
-        targets = [p for p in state.files if p == path or p.startswith(below)]
+        if path in state.files:
+            # A file was deleted. Files that are listed below its name were
+            # published after it: a directory took the name. They stay.
+            targets = [path]
+        else:
+            below = path.rstrip("/") + "/"
+            targets = [p for p in state.files if p.startswith(below)]
         for target in targets:
             entry = state.files.pop(target)
             state.stale.discard(target)
@@ -1054,9 +1132,30 @@ class Publisher:
             return
         path = entry.export_path
         below = "" if path == "." else path.rstrip("/") + "/"
-        gone = [
-            p for p in state.stale if (p.startswith(below) if entry.is_directory else p == path)
-        ]
+        gone = []
+        # A path that a scan of another member of the export reaches (a
+        # database below a directory that is not recursive) is that member's
+        # to settle. One that no member's scan reaches is settled here.
+        others = [member for member in state.export.members if member.path != path]
+        for p in state.stale:
+            if not (p.startswith(below) if entry.is_directory else p == path):
+                continue
+            if _scanned_by(p, others):
+                continue
+            rest = p[len(below) :]
+            if entry.is_directory and not entry.recursive and "/" in rest:
+                # The member no longer reaches this path: later scans skip it,
+                # so its listing must go now, whether or not the file exists.
+                gone.append(p)
+                continue
+            local = os.path.join(entry.path, rest) if entry.is_directory else entry.path
+            if not os.path.lexists(local):
+                # Nothing was published for it and its file is not there: a
+                # deletion nobody observed. The listing (and the body it points
+                # at) stays until the file is published again or its deletion
+                # is confirmed, so the next pod still restores it.
+                continue
+            gone.append(p)
         for p in gone:
             state.stale.discard(p)
             if state.files.pop(p, None) is not None:
@@ -1259,6 +1358,59 @@ class Publisher:
             if member.legacy_key in state.restored
         )
 
+    def scan_finished(self, failed_exports: set[str]) -> list[str]:
+        """Record which exports the full scan that just ended published completely.
+
+        ``failed_exports`` are the exports with a file the scan could not
+        publish. The next commit writes the manifest of every export whose mark
+        changed, and the first revision of an export that has none: an export
+        without files would otherwise stay at revision 0, which a subscriber
+        reads as "not published yet". Returns the names of those exports.
+        """
+        changed = []
+        for name, state in sorted(self._exports.items()):
+            self._settle_path_types(state)
+            complete = name not in failed_exports
+            if complete and not state.moved and not state.stale:
+                current = {member.handler.value for member in state.export.members}
+                previous = state.previous_handlers
+                if previous is None or not current.issuperset(previous):
+                    state.dirty = True
+                state.previous_handlers = ()
+            if state.complete != complete or (complete and state.revision == 0):
+                state.complete = complete
+                state.dirty = True
+                changed.append(name)
+        return changed
+
+    @staticmethod
+    def _settle_path_types(state: _ExportState) -> None:
+        """Take a path off the list that a newer entry contradicts.
+
+        A path that changed between a file and a directory while no watcher saw
+        the deletion leaves both names listed: ``tree/x`` and ``tree/x/z``. No
+        reader can apply that list. The entry published later is the one the
+        files hold now; the older one goes, and its body is deleted after the
+        manifest that no longer lists it, as for a deletion that was seen.
+        """
+        for path in sorted(state.files):
+            entry = state.files.get(path)
+            if entry is None:
+                continue
+            parts = path.split("/")
+            for depth in range(1, len(parts)):
+                parent = "/".join(parts[:depth])
+                above = state.files.get(parent)
+                if above is None or above.revision == entry.revision:
+                    continue
+                gone = parent if above.revision < entry.revision else path
+                dropped = state.files.pop(gone)
+                state.stale.discard(gone)
+                state.removed_keys.append(dropped.key or state.export.key_prefix + gone)
+                state.dirty = True
+                if gone == path:
+                    break
+
     # --- commit: write the manifests ---------------------------------------
 
     def commit(self) -> MirrorResult:
@@ -1352,6 +1504,19 @@ class Publisher:
                 # sidecar hold a member that was restored, and never save it.
                 # The record only grows while a pod lives, so the union is safe.
                 state.restored = (state.restored or set()) | set(manifest.restored_keys)
+
+    def pending_manifests(self) -> list[str]:
+        """Exports whose latest manifest still needs a successful write."""
+        return sorted(
+            name
+            for exports in (self._exports, self._retired)
+            for name, state in exports.items()
+            if state.dirty
+        )
+
+    def can_flush(self) -> bool:
+        """Confirm the epoch before writing even the first body on shutdown."""
+        return self.started and not self.fenced and not self._check_fence()
 
     def _check_fence(self) -> bool:
         """Read the publisher record; fence this publisher if a newer one holds it."""
@@ -1481,7 +1646,13 @@ class Publisher:
     # --- internals ----------------------------------------------------------
 
     def _manifest(self, state: _ExportState, epoch: int, revision: int) -> Manifest:
+        handlers = {member.handler.value for member in state.export.members}
+        previous = state.previous_handlers
+        if state.retired and not state.files:
+            previous = ()
+            handlers.clear()
         return Manifest(
+            handlers=None if previous is None else tuple(sorted(handlers.union(previous))),
             deployment_id=self.identity.deployment_id,
             owner=self.identity.owner,
             export=state.export.name,
@@ -1496,6 +1667,7 @@ class Publisher:
             legacy_migrated=state.legacy_migrated,
             legacy_keys=None if state.migrated_keys is None else tuple(sorted(state.migrated_keys)),
             restored_keys=None if state.restored is None else tuple(sorted(state.restored)),
+            complete=state.complete,
         )
 
     def _put_control(

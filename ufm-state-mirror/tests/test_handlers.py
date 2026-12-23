@@ -553,16 +553,23 @@ class TestRestorePreservesIdentity:
         chmod_calls: list = []
         monkeypatch.setattr(base.os, "stat", fake_stat)
         monkeypatch.setattr(base.os, "geteuid", lambda: 0)  # pretend root
+        # Applied to the temporary file, before it takes the name.
         monkeypatch.setattr(
-            base.os, "chown", lambda p, u, g: chown_calls.append((os.fspath(p), u, g))
+            base.os, "fchown", lambda fd, u, g: chown_calls.append((os.path.exists(dest), u, g))
         )
-        monkeypatch.setattr(base.os, "chmod", lambda p, m: chmod_calls.append((os.fspath(p), m)))
+        real_fchmod = os.fchmod
+
+        def fchmod(fd, m):
+            chmod_calls.append((dest.read_bytes(), m))
+            real_fchmod(fd, m)
+
+        monkeypatch.setattr(base.os, "fchmod", fchmod)
 
         BaseHandler._write_file(str(dest), b"new content")
 
         assert dest.read_bytes() == b"new content"
-        assert chown_calls == [(str(dest), 731, 731)]
-        assert chmod_calls == [(str(dest), 0o640)]
+        assert chown_calls == [(True, 731, 731)]
+        assert chmod_calls == [(b"old", 0o640)]
 
     def test_skips_chown_when_not_root(self, tmp_path, monkeypatch):
         dest = tmp_path / "f.conf"

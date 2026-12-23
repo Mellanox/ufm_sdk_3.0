@@ -137,8 +137,238 @@ Each plugin is a map entry keyed by its canonical name (use underscores, e.g. `l
 | `volumes` | Extra volumes for the pod. | No |
 | `volumeMounts` | Extra volumeMounts for the main container. | No |
 | `runInitContainer` | When `false`, the init container is omitted. Default `true`. | No |
-| `strategy` | Deployment strategy: `Recreate` (default) or `RollingUpdate`. `Recreate` terminates the old pod before starting the new one — safer for single-replica plugins that share a PVC or lock resources. Set to `RollingUpdate` if you need zero-downtime upgrades. | No (default: Recreate) |
+| `strategy` | Deployment strategy: `Recreate` (default) or `RollingUpdate`. `Recreate` terminates the old pod before starting the new one — safer for single-replica plugins that share a PVC or lock resources. Publishers and custom classifiers require `Recreate`. | No (default: Recreate) |
 | `watchdog` | Per-plugin watchdog override: `{ enabled, restartThreshold, timeWindowSeconds }`. | No |
+
+## State sharing
+
+A plugin can publish files to the other pods of the deployment and import files
+that UFM or another plugin publishes, through StateMirror (see the
+`ufm-state-mirror` README). It is off unless a plugin sets `publishers`,
+`subscribers` or `stateMirror.classifierConfigMap`; a plugin without them
+renders exactly as before. It needs `ufmFiles.mode: configmap` (the chart stops
+otherwise) and the same `stateMirror.deploymentId` and `stateMirror.backend` as
+the UFM release.
+
+```yaml
+stateMirror:
+  deploymentId: fabric-a          # the deployment ID of the UFM release
+  image: {tag: "1.0.0"}
+
+plugins:
+  entries:
+    ndt:
+      image: ndt
+      tag: "1.2.3"
+      publishers:
+        - name: config              # export name
+          path: /config             # /config, /data, or a path inside one of them
+          recursive: true
+        - name: reports
+          path: /data/reports
+          recursive: true
+      subscribers:
+        - name: opensm              # import name, unique in the plugin
+          owner: ufm                # ufm (default) or plugin:<k8s name>
+          export: opensm            # the export of that owner
+          include: [opensm.conf]    # optional; default: the whole export
+          mountPath: /opt/ufm/files/conf/opensm   # required; read-only directory
+          required: true            # the pod is not ready until it is in sync
+          fileMode: "0444"          # optional; a quoted string
+```
+
+A `required` import holds the start of the plugin container until the import is
+in sync, with no time limit: the owner may not have published yet. The wait is
+an init container, `state-mirror-wait`, that runs after the sidecar. The
+sidecar's startup probe then checks only that it runs (`/healthz`), so its
+liveness probe restarts a sidecar that gets stuck while the plugin waits.
+
+**Upgrade.** Older installations with sharing disabled can keep their values.
+When enabling sharing, merge the new chart defaults with the release overrides,
+including `stateMirror` and the Redis connection settings if applicable.
+Use `helm get values` to save overrides and review a dry run with
+`--reset-values -f overrides.yaml -f sharing.yaml`. An old release upgraded
+with `--reuse-values` alone may lack the new defaults.
+
+Publishers and custom classifiers require `strategy: Recreate`. This introduces
+downtime while the old writer stops and the new pod restores its data.
+Set `plugins.entries.<name>.stateMirror.terminationGracePeriodSeconds` to allow
+time for plugin exit and final publication (default 30 seconds, minimum 3).
+The sidecar reserves two seconds for exit. Kubernetes shares the pod deadline
+across containers, so a slow plugin can leave less time for the final scan.
+
+**Publisher.** `path` must be `/config`, `/data` or inside one: they are the
+only volumes the plugin and the StateMirror containers share. Its place in UFM's
+files tree (the claim) is `conf/plugins/<name>` or `data/plugins/<name>`
+(the real plugin name) plus the rest of the path. `handler` is `directory` unless
+you set `blob`, `atomic_blob` or `sqlite` for a single file.
+
+On a first start with no saved files, a missing publisher directory inherits
+its parent's permissions and ownership. For a `sqlite` publisher, restore
+converts a standalone WAL snapshot to rollback journal mode (`DELETE`) before
+installing it. This lets the read-only sidecar take its first snapshot without
+creating `-wal` and `-shm` files. A plugin that needs WAL can enable it when
+it opens the restored database.
+
+**ConfigMap capacity.** Each published file must fit in one ConfigMap.
+StateMirror limits the encoded object to 1 MiB. Base64 and metadata leave
+slightly less than 768 KiB for file content. An oversized file blocks startup
+with `/ready` at 503. At runtime, check the `toolarge` error counter and sidecar
+logs. Restart can restore only the last successful backup. Narrow the published
+paths or use Redis for larger files.
+
+**Subscriber.** An import is a whole export, narrowed by `include`; it is
+copied into the `state-mirror-views` volume and the plugin container mounts that
+one directory (a `subPath`) read-only at `mountPath`. An export with a `sqlite`
+member cannot be imported, even with an include filter. Upgrade publishers
+first so they publish handler information. Missing handlers also cause a
+`config` refusal. Limit direct backend reads separately with access controls.
+
+**If the plugin waits in init**, check `kubectl logs <pod> -c state-mirror`
+and `kubectl logs <pod> -c state-mirror-wait` in the release namespace.
+Confirm sharing is enabled on UFM, both sides use the same deployment ID and
+backend, and the expected owner publishes the exact export name. Look for
+missing claims and size errors on the publisher. A late publisher unblocks
+the wait after the first successful sync.
+
+**The classifier** is rendered per plugin into the ConfigMap
+`<ufmFullname>-plugin-<k8s name>-state-mirror`: `owner` is `plugin:` followed by
+the Kubernetes name of the plugin (`gnmi_telemetry` becomes
+`plugin:gnmi-telemetry`; a bare `gnmi-telemetry` is rejected) and each import's
+`destination` is `/views/<import name>`. The chart sets
+`STATE_MIRROR_VIEW_ROOTS=/views` in the container environment; `viewRoots` is not
+a classifier field, and the engine rejects a classifier that has it. Set
+`stateMirror.classifierConfigMap` to use your own ConfigMap (key
+`state_mirror.yaml`) instead: give each import a `destination` of
+`/views/<import name>` and leave `viewRoots` out.
+
+**Pod order.** The plugin's init container, `state-mirror-restore` (puts the
+stored files back; it also runs for a plugin with subscribers only), then
+`state-mirror` (a native sidecar: publishes, fills the views). The plugin
+container starts when the sidecar is ready. So after a plugin upgrade the stored
+files win over what the new image's init wrote. `/log` is not kept.
+
+**Reload and restart.** A changed classifier is read by the running sidecar and
+does not replace the pod. The annotation `state-mirror/restart-key` is a hash of
+the schema version, the deployment ID, the owner and the name and path of every
+publisher, so the pod is replaced when the identity changes and when a publisher
+is added, removed or moved. A moved publisher must replace the pod: its stored
+state is kept under its name, and only restore, at the next start, puts that
+state at the new path (the running sidecar refuses the move). Generated single-file publishers use
+a stable member key `file` under each export. Keep the export name to restore a
+directory at a new path or a file under a new name. A rollback between chart
+revisions using this key restores the latest saved content. Custom classifiers
+control their own keys. Reinstall disposable labs that used earlier filename
+keys with fresh state before testing this change. Adding or removing
+a subscriber changes the mounts and so replaces the pod too.
+
+**Monitoring.** The sidecar serves Prometheus metrics at `/metrics` on
+`stateMirror.metricsPort` (default `9180`). The chart does not create a scrape
+configuration or install alerts. The pod carries the labels `plugin-name:
+<k8s name>` and `app.kubernetes.io/instance: <release>`, which a `PodMonitor` can
+select. The alert rules, among them `StateMirrorRequiredImportNotSynced` and
+`StateMirrorImportLagging`, are in
+[`ufm-state-mirror/deploy/state-mirror-prometheusrule.yaml`](../ufm-state-mirror/deploy/state-mirror-prometheusrule.yaml);
+apply that file in the namespace your Prometheus watches, with the labels its
+rule selector expects.
+
+**File owner and mode.** A restored file gets the mode and owner recorded when it
+was published (`STATE_MIRROR_RESTORE_OWNERS` limits the owners); an imported file
+gets the recorded mode, or `fileMode`. Set `fileMode` when the plugin runs as
+another user than the sidecar and the owner's files are not world-readable.
+
+**Access to the cluster (ConfigMap backend).** Each plugin that uses state
+sharing gets its own ServiceAccount, Role and RoleBinding, named like the
+classifier ConfigMap. The Role covers `configmaps` only (no Secrets, no Pods);
+`watch` is added only when the plugin has subscribers. The pod sets
+`automountServiceAccountToken: false` and the token is projected into the
+`state-mirror-restore` and `state-mirror` containers only: the plugin container
+and the plugin's own init container have no token file. **A Role cannot be
+narrowed to the plugin's own objects** (the engine creates ConfigMaps whose names
+are not known at install time), so on this backend the plugins and UFM of one
+namespace can write each other's state objects; the separation between owners is
+by convention (Mode A, decided 2026-12-08). Use the Redis/Valkey backend when
+owners must be kept apart.
+
+**Redis/Valkey backend.** No ServiceAccount and no Role are rendered; the pod
+still sets `automountServiceAccountToken: false`. The account comes from
+`redis.external.username` and `redis.external.existingSecret` (and
+`sentinelUsername` for Sentinel), or per plugin from
+`plugins.entries.<name>.stateMirror.redis.{username,existingSecret,existingSecretPasswordKey}`,
+which win over the chart-wide values. With one ACL user per owner, Redis refuses
+a write outside the owner's prefix. An example for a plugin `ndt` that imports
+the UFM export `opensm` (deployment ID `fabric-a`). **It is built from the
+engine's code and has not been tried on a Redis/Valkey yet**; check it with
+`ACL DRYRUN` before you rely on it:
+
+```
+ACL SETUSER ufm-plugin-ndt on >PASSWORD resetkeys resetchannels -@all \
+  ~ufm:fabric-a:owner:plugin:ndt:* \
+  %RW~ufm:fabric-a:state-mirror:index  %RW~ufm:fabric-a:state-mirror:index:meta \
+  %R~ufm:fabric-a:owner:ufm:state-mirror:manifest:opensm \
+  %R~ufm:fabric-a:owner:ufm:state-mirror:manifest:opensm:meta \
+  %R~ufm:fabric-a:owner:ufm:opensm:* \
+  %RW~ufm:state-mirror:identity:CLAIMANT_HASH* \
+  &ufm:fabric-a:owner:plugin:ndt:state-mirror:events \
+  &ufm:fabric-a:owner:ufm:state-mirror:events \
+  +get +set +del +eval +scan +ping +multi +exec +discard \
+  +subscribe +unsubscribe +publish +auth +hello +client|setinfo
+```
+
+- `CLAIMANT_HASH` is the first 16 hex digits of the SHA-256 of the claimant,
+  `<namespace>/<release>/<ufmFullname>-plugin-<k8s name>` (the value of
+  `STATE_MIRROR_CLAIMANT` in the pod). The record it names is how a changed
+  deployment ID is noticed. The restore container reads it, so without the
+  permission the pod stays in its init phase; the sidecar only logs a refused
+  write.
+- Every object is a body key and its `:meta` key. The body pattern
+  `...:opensm:*` covers both; the index and the manifest are named twice, exactly,
+  so that an export whose name starts with `opensm` is not opened by a wildcard.
+- `-@all` and then a list of commands, never a category: `+@write` would allow
+  `FLUSHDB`. The list is what the engine calls: `GET`, `SET`, `DEL` (inside
+  `MULTI`/`EXEC`), `EVAL` (a conditional write; it also calls `GET`, `SET` and
+  `PUBLISH`, checked against the same user), `SCAN` (never `KEYS`), `PING`, the
+  channel commands, and the connection setup of the client.
+- With Sentinel the Sentinel account is separate (`sentinelUsername`); it needs
+  `+sentinel|masters +ping +auth +hello` for redis-py 5.0.8 discovery.
+- `%R~` and `%RW~` key rules need Redis 7.0 or a Valkey that has them.
+- A user that may `SCAN` sees the key names of every owner: an ACL hides values,
+  not names.
+- UFM's user needs the same for its own prefix (see the UFM chart README).
+
+The ACL, and the refusals it should give (a plugin user writing under
+`ufm:<id>:owner:ufm:`, UFM's user writing under a plugin's prefix, `FLUSHDB`,
+`KEYS`, `CONFIG`), are part of the cluster run of the milestone.
+
+**Validation.** With state sharing the chart stops the render, with a message
+that says what to change, when:
+
+- `stateMirror.deploymentId` is missing or not lowercase letters, digits and `-`
+  (at most 48 characters), or the plugin's Kubernetes name (the owner name) is
+  longer than 48 characters, or two plugin names give the same Kubernetes name;
+- two subscribers have the same `name`;
+- a subscriber has no `mountPath` (also when it is not `required`), the
+  `mountPath` is not absolute or ends with `/`, it equals or lies inside the
+  `mountPath` of another subscriber (or the other way round), or it overlaps
+  `/config`, `/data` or `/log`;
+- a publisher is named `state-mirror`, two publishers have the same `name`, a
+  `path` is not `/config`, `/data` or inside one of them, or two publisher paths
+  are equal or nested;
+- a publisher `handler` is not `directory`, `blob`, `atomic_blob` or `sqlite`
+  (the schema reports this one);
+- `ufmFiles.mode` is `pvc`;
+- `publishers` is set together with `stateMirror.classifierConfigMap` (the
+  exports are in that ConfigMap), or `stateMirror.metricsPort` is a port of the
+  plugin.
+
+The rules also run when the plugin brings its own classifier ConfigMap. They are
+exercised by `tests/validation.sh` (needs only helm), which the workflow runs.
+
+Left to run time, because the chart cannot see it: everything inside a
+classifier ConfigMap that the chart did not render (its deployment ID too),
+whether an imported export exists and is not a `sqlite` export, and a claim
+conflict between two owners. The sidecar reports these in its log and the pod
+stays in its init phase.
 
 ## Incremental upgrades
 
@@ -217,7 +447,7 @@ To disable watchdog for all plugins: `watchdog.enabled: false`. For a single plu
 ## What the chart generates
 
 - **ClusterIP Service per plugin** (when `port` and/or `ports` is set): name `{ufmFullname}-plugin-{k8s-name}`, selector matches the Deployment, ports align with container ports so in-cluster DNS matches `plugins.yaml` defaults.
-- **Deployment per plugin**: One Deployment per enabled entry in `plugins.entries` (sorted alphabetically for stable output), using `Recreate` strategy by default (old pod is terminated before new pod starts)—safer for single-replica plugins that share resources. Override per plugin with `strategy: RollingUpdate` if you need zero-downtime. Each Deployment includes:
+- **Deployment per plugin**: One Deployment per enabled entry in `plugins.entries` (sorted alphabetically for stable output), using `Recreate` strategy by default (old pod is terminated before new pod starts)—safer for single-replica plugins that share resources. Only plugins without publishers or custom classifiers can opt into `RollingUpdate`. Each Deployment includes:
   - Init container that runs `/init.sh -ufm_version ${UFM_VERSION}`; `UFM_VERSION` is read from the ConfigMap `{ufmFullname}-config` (see Prerequisites). In default `configmap` mode, `/config`, `/log`, and `/data` are local writable pod volumes. In explicit `pvc` mode, the chart preserves the legacy shared PVC mounts.
   - Main container with the same mounts, optional `PLUGIN_PORT` and `HEALTH_ENDPOINT`/`HEALTH_PORT` (for the default liveness script), and RDMA resources when configured.
   - Optional placement control via chart-level `affinity` and `tolerations`, plus chart-level or per-plugin `nodeSelector`.

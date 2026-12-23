@@ -61,7 +61,9 @@ class RedisConfig:
     master_name: str = "ufm"
     host: str = "localhost"
     port: int = 6379
+    username: Optional[str] = None
     password: Optional[str] = None
+    sentinel_username: Optional[str] = None
     sentinel_password: Optional[str] = None
     use_tls: bool = False
     ca_cert: Optional[str] = None
@@ -76,7 +78,9 @@ class RedisConfig:
             master_name=os.environ.get("REDIS_MASTER_NAME", "ufm"),
             host=os.environ.get("REDIS_HOST", "localhost"),
             port=int(os.environ.get("REDIS_PORT", "6379")),
+            username=os.environ.get("REDIS_USERNAME") or None,
             password=os.environ.get("REDIS_PASSWORD") or None,
+            sentinel_username=os.environ.get("REDIS_SENTINEL_USERNAME") or None,
             sentinel_password=os.environ.get("REDIS_SENTINEL_PASSWORD") or None,
             use_tls=_env_bool("REDIS_USE_TLS", False),
             ca_cert=os.environ.get("REDIS_CA_CERT") or None,
@@ -89,6 +93,8 @@ class RedisConfig:
             "socket_timeout": self.socket_timeout,
             "socket_connect_timeout": self.socket_connect_timeout,
         }
+        if self.username:
+            kwargs["username"] = self.username
         if self.password:
             kwargs["password"] = self.password
         if self.use_tls:
@@ -112,6 +118,8 @@ def master_client(config: RedisConfig):
         from redis.sentinel import Sentinel
 
         sentinel_kwargs: dict[str, Any] = {}
+        if config.sentinel_username:
+            sentinel_kwargs["username"] = config.sentinel_username
         if config.sentinel_password:
             sentinel_kwargs["password"] = config.sentinel_password
         if config.use_tls:

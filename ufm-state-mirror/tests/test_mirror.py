@@ -14,6 +14,7 @@
 
 import fnmatch
 import sqlite3
+import threading
 
 from conftest import redis_match
 
@@ -109,6 +110,68 @@ class FlakyRedis:
     def ping(self):
         self.ping_calls += 1
         return True
+
+
+def test_slow_directory_outage_only_mirror_calls_keep_loop_alive(tmp_path, monkeypatch):
+    for i in range(20):
+        (tmp_path / str(i)).write_text("file")
+    client = FlakyRedis()
+    mirror = _mirror(_dir_classifier(tmp_path), client)
+    now = 100.0
+    monkeypatch.setattr("state_mirror.health.time.monotonic", lambda: now)
+    alive = []
+
+    def stalled_get(key):
+        nonlocal now
+        now += 5
+        alive.append(mirror.state.is_alive())
+        raise RuntimeError("simulated Redis timeout")
+
+    def exercise_loop(*args):
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "get", stalled_get)
+            assert not mirror.full_scan().succeeded
+        assert len(alive) == 20
+        assert all(alive)
+        assert mirror.full_scan().succeeded
+        # Another thread can still read through this store during a loop stall.
+        nonlocal now
+        now += 31
+        thread = threading.Thread(target=mirror.store.probe)
+        thread.start()
+        thread.join()
+        assert client.ping_calls == 1
+        assert not mirror.state.is_alive()
+
+    monkeypatch.setattr(mirror, "_run", exercise_loop)
+    mirror.run_forever()
+
+
+def test_sigterm_requests_shutdown_and_bounds_stalled_work():
+    import subprocess
+    import sys
+
+    # Isolate the process-wide signal handlers and alarm from pytest.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os, signal, time
+from state_mirror.mirror import Shutdown
+stop = Shutdown()
+stop.install(1)
+os.kill(os.getpid(), signal.SIGTERM)
+assert stop.requested
+time.sleep(5)
+""",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=4,
+    )
+    assert result.returncode == 1
+    assert "shutdown deadline exceeded" in result.stderr
 
 
 class TestQueueBounds:

@@ -28,7 +28,18 @@ from __future__ import annotations
 import logging
 import os
 
+from state_mirror.progress import backend_progress
+
 log = logging.getLogger(__name__)
+
+# Connection timeout for the streaming watch.
+WATCH_CONNECT_TIMEOUT_S = 10.0
+# How much longer than the watch itself its connection may stay silent.
+WATCH_READ_GRACE_S = 15.0
+
+# Keep a single connect + read comfortably below the 30s liveness window.
+# The mirror reports progress between requests, including conflict retries.
+CONFIGMAP_REQUEST_TIMEOUT_S = (5.0, 10.0)
 
 _NAMESPACE_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
@@ -45,11 +56,15 @@ class K8sConfigMapApi:
         self._api = core_v1
         self._ns = namespace
 
+    def _request(self, method, *args, **kwargs):
+        backend_progress()
+        return method(*args, _request_timeout=CONFIGMAP_REQUEST_TIMEOUT_S, **kwargs)
+
     def read_cm(self, name: str):
         from kubernetes.client.exceptions import ApiException
 
         try:
-            cm = self._api.read_namespaced_config_map(name, self._ns)
+            cm = self._request(self._api.read_namespaced_config_map, name, self._ns)
         except ApiException as exc:
             if exc.status == 404:
                 return None
@@ -79,12 +94,12 @@ class K8sConfigMapApi:
         # with the same desired data is safe.
         for attempt in range(3):
             try:
-                current = self._api.read_namespaced_config_map(name, self._ns)
+                current = self._request(self._api.read_namespaced_config_map, name, self._ns)
             except ApiException as exc:
                 if exc.status != 404:
                     raise
                 try:
-                    self._api.create_namespaced_config_map(self._ns, body())
+                    self._request(self._api.create_namespaced_config_map, self._ns, body())
                     return
                 except ApiException as create_exc:
                     if create_exc.status != 409 or attempt == 2:
@@ -93,8 +108,11 @@ class K8sConfigMapApi:
 
             resource_version = current.metadata.resource_version
             try:
-                self._api.replace_namespaced_config_map(
-                    name, self._ns, body(resource_version=resource_version)
+                self._request(
+                    self._api.replace_namespaced_config_map,
+                    name,
+                    self._ns,
+                    body(resource_version=resource_version),
                 )
                 return
             except ApiException as exc:
@@ -105,7 +123,7 @@ class K8sConfigMapApi:
         from kubernetes.client.exceptions import ApiException
 
         try:
-            self._api.delete_namespaced_config_map(name, self._ns)
+            self._request(self._api.delete_namespaced_config_map, name, self._ns)
         except ApiException as exc:
             if exc.status != 404:
                 raise
@@ -137,18 +155,111 @@ class K8sConfigMapApi:
         )
         try:
             if expected_resource_version is None:
-                self._api.create_namespaced_config_map(self._ns, body)
+                self._request(self._api.create_namespaced_config_map, self._ns, body)
             else:
-                self._api.replace_namespaced_config_map(name, self._ns, body)
+                self._request(self._api.replace_namespaced_config_map, name, self._ns, body)
         except ApiException as exc:
             if exc.status == 409:
                 return False
             raise
         return True
 
-    def list_cms(self, label_selector: str) -> list[dict]:
-        resp = self._api.list_namespaced_config_map(self._ns, label_selector=label_selector)
-        return [self._to_dict(cm) for cm in resp.items]
+    def list_cms(self, label_selector: str, *, metadata_only: bool = False) -> list[dict]:
+        """Read one consistent snapshot, dropping payloads page by page for inventory."""
+        from kubernetes.client.exceptions import ApiException
+
+        from state_mirror.store import KEY_ANNOTATION
+
+        result = []
+        token = None
+        restarts = 0
+        while True:
+            try:
+                page = self._request(
+                    self._api.list_namespaced_config_map,
+                    self._ns,
+                    label_selector=label_selector,
+                    limit=8,
+                    _continue=token,
+                )
+            except ApiException as exc:
+                if exc.status != 410 or not token or restarts >= 2:
+                    raise
+                # Continuing with a replacement token would mix two snapshots.
+                result.clear()
+                token = None
+                restarts += 1
+                continue
+            if metadata_only:
+                for cm in page.items:
+                    annotations = cm.metadata.annotations or {}
+                    result.append(
+                        {"annotations": {KEY_ANNOTATION: annotations.get(KEY_ANNOTATION)}}
+                    )
+            else:
+                result.extend(self._to_dict(cm) for cm in page.items)
+            token = page.metadata._continue
+            del page
+            if not token:
+                return result
+
+    def watch_cms(self, label_selector: str, *, timeout_s: float):
+        """List, then watch from the version of the list (see :class:`ConfigMapApi`).
+
+        The list is what makes the start of the watch a known point: a change
+        after it is delivered, whenever the watch request itself is sent. Only
+        its version is used, so one object is asked for.
+
+        ``None`` is yielded only after the API server accepted the watch
+        request. The list and the watch are separate permissions, so a watch
+        that is refused is raised before anything is yielded: the caller never
+        takes a connection that was refused for one that works.
+
+        The API server ends the watch after ``timeout_s``. The read timeout is
+        a little longer, so a connection that died without a word ends as well.
+        A version that is too old for the server (410) is raised as any other
+        failure; the caller starts again with a new list.
+        """
+        import json
+
+        from kubernetes.client.exceptions import ApiException
+        from kubernetes.watch.watch import iter_resp_lines
+
+        listing = self._request(
+            self._api.list_namespaced_config_map,
+            self._ns,
+            label_selector=label_selector,
+            limit=1,
+        )
+        # Returns when the answer has started; a refusal is raised here.
+        response = self._api.list_namespaced_config_map(
+            self._ns,
+            label_selector=label_selector,
+            resource_version=listing.metadata.resource_version,
+            timeout_seconds=int(timeout_s),
+            watch=True,
+            _preload_content=False,
+            _request_timeout=(WATCH_CONNECT_TIMEOUT_S, timeout_s + WATCH_READ_GRACE_S),
+        )
+        try:
+            yield None
+            for line in iter_resp_lines(response):
+                event = json.loads(line)
+                obj = event.get("object") or {}
+                if event.get("type") == "ERROR":
+                    raise ApiException(
+                        status=obj.get("code"),
+                        reason=f"{obj.get('reason')}: {obj.get('message')}",
+                    )
+                meta = obj.get("metadata") or {}
+                yield {
+                    "type": event.get("type"),
+                    "name": meta.get("name"),
+                    "annotations": dict(meta.get("annotations") or {}),
+                }
+        finally:
+            response.close()
+            response.release_conn()
 
     @staticmethod
     def _to_dict(cm) -> dict:
@@ -180,11 +291,14 @@ def detect_namespace() -> str:
         return "default"
 
 
-def configmap_api_from_env() -> K8sConfigMapApi:
-    """Build a :class:`K8sConfigMapApi` using in-cluster config (HLD 5.3.x)."""
+def configmap_api_from_env(namespace: str | None = None) -> K8sConfigMapApi:
+    """Build a dedicated client without urllib3's automatic GET retries."""
     from kubernetes import client, config
 
-    config.load_incluster_config()
-    namespace = detect_namespace()
+    configuration = client.Configuration()
+    config.load_incluster_config(client_configuration=configuration)
+    configuration.retries = 0
+    if namespace is None:
+        namespace = detect_namespace()
     log.info("ConfigMap backend bound to namespace %s", namespace)
-    return K8sConfigMapApi(client.CoreV1Api(), namespace)
+    return K8sConfigMapApi(client.CoreV1Api(client.ApiClient(configuration)), namespace)

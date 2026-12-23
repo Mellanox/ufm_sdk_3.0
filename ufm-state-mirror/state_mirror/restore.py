@@ -164,6 +164,34 @@ def _manifests(classifier: Classifier, store: Store) -> dict:
     }
 
 
+def _sharing_checks(classifier: Classifier, store: Store) -> bool:
+    """The checks that run before anything is restored, also without the preflight.
+
+    The deployment ID must be the one this install last started with, and the old
+    keys that no export takes over are listed, reported and, when the install
+    asks for it, refuse the start. A refusal leaves the pod in its init phase
+    with the state untouched.
+    """
+    from state_mirror import identity, inventory
+    from state_mirror.index import default_claimant
+
+    try:
+        if classifier.identity is not None:
+            identity.check(store, default_claimant(classifier), classifier.identity)
+        report, configmaps = inventory.report_configmaps_from_env(classifier)
+        inventory.run(
+            classifier,
+            store,
+            report_configmap=report,
+            configmaps=configmaps,
+            fail_on_uncovered=inventory.fail_on_uncovered_from_env(),
+        )
+    except (identity.IdentityMismatch, inventory.UncoveredLegacyKeys) as exc:
+        log.error("restore refused: %s", exc)
+        return False
+    return True
+
+
 def main() -> int:
     import os
 
@@ -178,7 +206,13 @@ def main() -> int:
     try:
         classifier = Classifier.load_file(classifier_path)
         store = build_store(backend_from_env())
+        if not _sharing_checks(classifier, store):
+            return 1
         rc = run(classifier, store, ufm_version)
+        if rc == 0:
+            from state_mirror.watcher import prepare_watch_dirs
+
+            prepare_watch_dirs(classifier.entries)
     except Exception:
         log.exception("restore failed; refusing to start UFM on incomplete state")
         return 1

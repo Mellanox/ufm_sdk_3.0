@@ -15,6 +15,7 @@ and the event-driven drain on the mirror loop.
 """
 
 import os
+import stat
 from types import SimpleNamespace
 
 from state_mirror.classifier import Classifier, Entry
@@ -247,3 +248,45 @@ class TestDrain:
             m._dirty.add("/nope")
         assert m.drain_once(now=0.0) == 0
         assert os.path.exists("/nope") is False
+
+
+class TestPrepareWatchDirs:
+    """Restore creates what the read-only sidecar cannot (``/data/db`` of ``/data/db/state.db``)."""
+
+    def test_missing_parents_are_created_like_the_directory_above(self, tmp_path):
+        from state_mirror.watcher import prepare_watch_dirs
+
+        os.chmod(tmp_path, 0o770)
+        entries = [
+            Entry.from_dict(
+                {
+                    "path": str(tmp_path / "db" / "state.db"),
+                    "handler": "sqlite",
+                    "redis_key": "ufm:db",
+                }
+            ),
+            Entry.from_dict(
+                {
+                    "path": str(tmp_path / "a" / "b"),
+                    "handler": "directory",
+                    "redis_key_prefix": "ufm:ab:",
+                }
+            ),
+        ]
+        prepare_watch_dirs(entries)
+
+        for path in (tmp_path / "db", tmp_path / "a", tmp_path / "a" / "b"):
+            assert path.is_dir()
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o770
+        assert not (tmp_path / "db" / "state.db").exists()
+
+    def test_existing_directories_are_left_alone(self, tmp_path):
+        from state_mirror.watcher import prepare_watch_dirs
+
+        (tmp_path / "db").mkdir()
+        os.chmod(tmp_path / "db", 0o700)
+        entry = Entry.from_dict(
+            {"path": str(tmp_path / "db" / "state.db"), "handler": "sqlite", "redis_key": "ufm:db"}
+        )
+        prepare_watch_dirs([entry])
+        assert stat.S_IMODE(os.stat(tmp_path / "db").st_mode) == 0o700

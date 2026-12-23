@@ -22,8 +22,8 @@ import shutil
 import pytest
 import yaml
 
+from state_mirror import identity, keys, restore, wire
 from state_mirror import index as index_mod
-from state_mirror import keys, restore, wire
 from state_mirror.classifier import VIEW_ROOTS_ENV, Classifier
 from state_mirror.health import (
     LIVENESS_TIMEOUT_S,
@@ -42,6 +42,7 @@ from state_mirror.index import (
 from state_mirror.mirror import Mirror
 from state_mirror.publisher import Publisher, PublisherRecord, read_manifest
 from state_mirror.reload import ClassifierFile, ReloadRejected
+from state_mirror.subscriber_loop import Subscriber
 
 UFM_VERSION = "7.0.1"
 WRITTEN_BY = "state-mirror:test"
@@ -203,6 +204,42 @@ class TestOneOwner:
         assert record.manifest_key == keys.manifest_key(DEPLOYMENT, "ufm", "conf")
         assert sidecar.files("conf") == ["a.conf", "tree/x"]
         assert sidecar.ready() == 200
+
+    def test_failed_identity_write_is_retried_after_startup(self, any_store, tree, monkeypatch):
+        sidecar = _ufm(tree, any_store)
+        mirror = sidecar.mirror
+        claimant = sidecar.claims.claimant
+        write = identity.write
+        attempts = []
+
+        def fail_once(*args, **kwargs):
+            attempts.append(claimant)
+            if len(attempts) == 1:
+                raise OSError("temporary backend failure")
+            return write(*args, **kwargs)
+
+        class StopLoop(BaseException):
+            pass
+
+        passes = []
+
+        def wait(timeout):
+            passes.append(sidecar.ready())
+            if len(passes) == 1:
+                assert identity.read(any_store, claimant) is None
+            if len(passes) == 3:
+                raise StopLoop
+
+        monkeypatch.setattr(identity, "write", fail_once)
+        monkeypatch.setattr(mirror._wakeup, "wait", wait)
+        with pytest.raises(StopLoop):
+            mirror.run_forever(scan_interval_s=0)
+
+        assert passes == [200, 200, 200]
+        assert len(attempts) == 2
+        assert identity.read(any_store, claimant).deployment_id == DEPLOYMENT
+        with pytest.raises(identity.IdentityMismatch):
+            identity.check(any_store, claimant, wire.Identity("other", UFM))
 
     def test_index_body_is_canonical_json_without_an_owner(self, any_store, tree):
         _ufm(tree, any_store).start()
@@ -912,6 +949,50 @@ class TestSubscriptions:
 
         assert sidecar.ready() == 200
         assert 'state_mirror_import_unowned{import="ufm-conf"} 0' in sidecar.metrics()
+
+    def test_releasing_a_synced_owner_preserves_readiness_until_restart(
+        self, any_store, tree, monkeypatch, caplog
+    ):
+        views = tree / "views"
+        views.mkdir()
+        monkeypatch.setenv(VIEW_ROOTS_ENV, str(views))
+        imported = _import("ufm-conf", UFM, "conf", required=True)
+        imported["destination"] = str(views / "conf")
+
+        def importer():
+            pod = _plugin(tree, any_store, exports=[], imports=[imported])
+            subscriber = Subscriber(
+                pod.mirror._classifier, any_store, on_status=pod.state.set_imports
+            )
+            return pod, subscriber
+
+        pod, subscriber = importer()
+        assert not pod.start()
+        assert pod.ready() == 503
+        owner = _ufm(tree, any_store)
+        assert owner.start()
+        assert pod.start()
+        assert pod.ready() == 503
+        subscriber.run_once(now=0)
+        assert pod.ready() == 200
+        assert (views / "conf" / "a.conf").read_bytes() == b"conf"
+
+        caplog.clear()
+        assert owner.claims.release(UFM) == 1
+        assert pod.mirror.apply_claims()
+        assert pod.ready() == 200
+        assert "no owner has claimed its export" in caplog.text
+        assert "deployment fabric-a, expected ufm/conf" in caplog.text
+        assert "not ready" not in caplog.text
+        assert 'state_mirror_import_unowned{import="ufm-conf"} 1' in pod.metrics()
+        assert (views / "conf" / "a.conf").read_bytes() == b"conf"
+
+        # Even a complete retained manifest cannot replace a claim on restart.
+        restarted, new_subscriber = importer()
+        new_subscriber.run_once(now=0)
+        assert new_subscriber.status()["ufm-conf"].synced
+        assert not restarted.start()
+        assert restarted.ready() == 503
 
     def test_rejected_export_does_not_count_as_an_owner(self, any_store, tree):
         _plugin(tree, any_store, TFS).start()

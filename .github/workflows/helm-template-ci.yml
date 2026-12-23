@@ -37,7 +37,8 @@ jobs:
             ci-values-empty-plugins.yaml \
             ci-values-comprehensive.yaml \
             ci-values-pvc.yaml \
-            ci-values-service.yaml; do
+            ci-values-service.yaml \
+            ci-values-state-sharing.yaml; do
             echo "--- lint + template: ${f} ---"
             helm lint "${CHART}" -f "${CHART}/${f}"
             helm template ufm-plugin-test "${CHART}" -f "${CHART}/${f}" -n "${NS}" --debug > /dev/null
@@ -218,6 +219,112 @@ jobs:
           assert_contains "existing DRA claim" "$OUT" 'resourceClaimName: "ci-existing-fabric"'
           assert_count "existing claim is registered and mapped" "$OUT" "name: fabric" 2
 
+          # --- State sharing ---
+          echo "--- ci-values-state-sharing.yaml: state sharing assertions ---"
+          OUT=$(render ci-values-state-sharing.yaml)
+          assert_count    "3 Deployments"                 "$OUT" "kind: Deployment" 3
+          assert_count    "restore + sidecar in the 2 sharing plugins" "$OUT" "name: state-mirror-restore" 2
+          assert_count    "mirror sidecar in the 2 sharing plugins" "$OUT" "state_mirror.mirror" 2
+          assert_count    "native sidecar restartPolicy"  "$OUT" "restartPolicy: Always" 2
+          assert_count    "2 classifier ConfigMaps"       "$OUT" "state_mirror.yaml: |" 2
+          assert_contains "owner is the k8s name"         "$OUT" "name: plugin-both"
+          assert_contains "export claims the real plugin path" "$OUT" "sharedRoot: /opt/ufm/files/conf/plugins/plugin_both"
+          assert_contains "export inside /data"           "$OUT" "sharedRoot: /opt/ufm/files/data/plugins/plugin_both/reports"
+          assert_contains "view destination"              "$OUT" "destination: /views/opensm"
+          assert_contains "subscriber mount is a subPath" "$OUT" "subPath: opensm"
+          assert_contains "subscriber mount is read-only" "$OUT" "mountPath: /opt/ufm/files/conf/opensm"
+          assert_contains "claimant"                      "$OUT" "value: \"ufm-enterprise/test/ufm-ufm-enterprise-plugin-plugin-both\""
+          assert_contains "restart key"                   "$OUT" "state-mirror/restart-key:"
+          PLAIN_BLOCK="$(echo "$OUT" | awk 'BEGIN{RS="---\n"} /kind: Deployment/ && /name: ufm-ufm-enterprise-plugin-plugin-plain\n/')"
+          assert_not_contains "plain plugin has no state-mirror" "$PLAIN_BLOCK" "state-mirror"
+
+          # restart_key <plugin k8s name> [helm --set args...]: the restart key of one Deployment
+          restart_key() {
+            local plugin="$1"; shift
+            helm template test "${CHART}" -f "${CHART}/ci-values-state-sharing.yaml" -n "${NS}" "$@" \
+              | awk -v want="name: ufm-ufm-enterprise-plugin-${plugin}" 'BEGIN{RS="---\n"} /kind: Deployment/ && index($0, "\n  " want "\n") {print}' \
+              | grep 'state-mirror/restart-key' || true
+          }
+          KEY_BEFORE=$(restart_key plugin-subs)
+          KEY_AFTER=$(restart_key plugin-subs \
+            --set 'plugins.entries.plugin_subs.publishers[0].name=config' \
+            --set 'plugins.entries.plugin_subs.publishers[0].path=/config')
+          if [ -n "$KEY_BEFORE" ] && [ "$KEY_BEFORE" != "$KEY_AFTER" ]; then
+            echo "  PASS: the first publisher changes the restart key"; PASS=$((PASS + 1))
+          else
+            echo "  FAIL: restart key unchanged by the first publisher"; FAIL=$((FAIL + 1))
+          fi
+          # The key holds the name and path of every publisher: adding, removing
+          # or moving one replaces the pod (a reload refuses a moved stored key).
+          # The publishers of plugin_both are given in full, as in the CI values.
+          PUBS_BOTH='plugins.entries.plugin_both.publishers'
+          KEY_BOTH=$(restart_key plugin-both)
+          KEY_SAME=$(restart_key plugin-both --set-json "${PUBS_BOTH}=[{\"name\":\"config\",\"path\":\"/config\",\"recursive\":true},{\"name\":\"data\",\"path\":\"/data/reports\",\"recursive\":true}]")
+          KEY_MORE=$(restart_key plugin-both --set-json "${PUBS_BOTH}=[{\"name\":\"config\",\"path\":\"/config\",\"recursive\":true},{\"name\":\"data\",\"path\":\"/data/reports\",\"recursive\":true},{\"name\":\"extra\",\"path\":\"/data/extra\"}]")
+          KEY_MOVED=$(restart_key plugin-both --set-json "${PUBS_BOTH}=[{\"name\":\"config\",\"path\":\"/config\",\"recursive\":true},{\"name\":\"data\",\"path\":\"/data/moved\",\"recursive\":true}]")
+          if [ -n "$KEY_BOTH" ] && [ "$KEY_SAME" = "$KEY_BOTH" ]; then
+            echo "  PASS: unchanged publishers keep the restart key"; PASS=$((PASS + 1))
+          else
+            echo "  FAIL: restart key changed with unchanged publishers"; FAIL=$((FAIL + 1))
+          fi
+          if [ -n "$KEY_MORE" ] && [ "$KEY_MORE" != "$KEY_BOTH" ]; then
+            echo "  PASS: another publisher changes the restart key"; PASS=$((PASS + 1))
+          else
+            echo "  FAIL: restart key unchanged by another publisher"; FAIL=$((FAIL + 1))
+          fi
+          if [ -n "$KEY_MOVED" ] && [ "$KEY_MOVED" != "$KEY_BOTH" ]; then
+            echo "  PASS: a moved publisher changes the restart key"; PASS=$((PASS + 1))
+          else
+            echo "  FAIL: restart key unchanged by a moved publisher"; FAIL=$((FAIL + 1))
+          fi
+
+          if helm template test "${CHART}" -f "${CHART}/ci-values-state-sharing.yaml" \
+            --set ufmFiles.mode=pvc -n "${NS}" >/dev/null 2>&1; then
+            echo "  FAIL: state sharing rendered in PVC mode"; FAIL=$((FAIL + 1))
+          else
+            echo "  PASS: state sharing is refused in PVC mode"; PASS=$((PASS + 1))
+          fi
+
+          # --- State sharing: access to the cluster and to Redis ---
+          echo "--- ci-values-state-sharing.yaml: RBAC and Redis assertions ---"
+          OUT=$(render ci-values-state-sharing.yaml)
+          assert_count    "one ServiceAccount per sharing plugin" "$OUT" "^kind: ServiceAccount" 2
+          assert_count    "one RoleBinding per sharing plugin"    "$OUT" "kind: RoleBinding" 2
+          assert_count    "one Role per sharing plugin (ConfigMaps)" "$OUT" '"configmaps"' 2
+          assert_not_contains "no Role on Secrets or Pods" "$OUT" '"secrets"'
+          assert_count    "the pod has no automatic token"        "$OUT" "automountServiceAccountToken: false" 2
+          assert_count    "token mounted in 2 containers per sharing plugin" "$OUT" "mountPath: /var/run/secrets/kubernetes.io/serviceaccount" 4
+          assert_contains "own ServiceAccount"            "$OUT" "serviceAccountName: ufm-ufm-enterprise-plugin-plugin-both-state-mirror"
+          # The plugin container itself gets no token.
+          APP_BLOCK="$(echo "$OUT" | awk 'BEGIN{RS="---\n"} /kind: Deployment/ && /name: ufm-ufm-enterprise-plugin-plugin-both\n/' | awk '/^      containers:/{f=1} /^      volumes:/{f=0} f')"
+          assert_not_contains "plugin container has no token" "$APP_BLOCK" "state-mirror-sa-token"
+          # Only a plugin that imports may watch.
+          SUBS_ROLE="$(echo "$OUT" | awk 'BEGIN{RS="---\n"} /kind: Role\n/ && /name: ufm-ufm-enterprise-plugin-plugin-subs-state-mirror\n/')"
+          BOTH_ROLE="$(echo "$OUT" | awk 'BEGIN{RS="---\n"} /kind: Role\n/ && /name: ufm-ufm-enterprise-plugin-plugin-both-state-mirror\n/')"
+          assert_contains "an importing plugin may watch"  "$SUBS_ROLE" '"watch"'
+          assert_contains "its Role is for the right plugin" "$BOTH_ROLE" "plugin-name: plugin-both"
+
+          echo "--- ci-values-state-sharing.yaml + Redis: no cluster access ---"
+          OUT=$(helm template test "${CHART}" -f "${CHART}/ci-values-state-sharing.yaml" -n "${NS}" \
+            --set stateMirror.backend=redis --set redis.external.host=redis.example \
+            --set redis.external.username=chart-user --set redis.external.existingSecret=chart-secret \
+            --set plugins.entries.plugin_both.stateMirror.redis.username=own-user \
+            --set plugins.entries.plugin_both.stateMirror.redis.existingSecret=own-secret)
+          assert_not_contains "no ServiceAccount with Redis" "$OUT" "kind: ServiceAccount"
+          assert_not_contains "no Role with Redis"           "$OUT" "kind: Role"
+          assert_not_contains "no token mount with Redis"    "$OUT" "mountPath: /var/run/secrets"
+          assert_count    "the pod still has no automatic token" "$OUT" "automountServiceAccountToken: false" 2
+          assert_count    "own Redis user (2 containers)"    "$OUT" 'value: "own-user"' 2
+          assert_count    "chart-wide Redis user for the other plugin" "$OUT" 'value: "chart-user"' 2
+          assert_contains "own secret"                       "$OUT" "name: own-secret"
+          assert_contains "chart-wide secret"                "$OUT" "name: chart-secret"
+
+          # Plugins that do not use state sharing render nothing of it.
+          for f in ci-values.yaml ci-values-comprehensive.yaml ci-values-pvc.yaml ci-values-service.yaml; do
+            OUT=$(render "$f")
+            assert_not_contains "${f}: no state-mirror" "$OUT" "state-mirror"
+          done
+
           # --- ClusterIP Service + plugins.yaml host (ci-values-service.yaml) ---
           echo "Validating ClusterIP Service + plugins.yaml host (ci-values-service.yaml)..."
           helm template ufm-plugin-test "${CHART}" \
@@ -236,3 +343,6 @@ jobs:
           echo "Rendered output checks: ${PASS} passed, ${FAIL} failed"
           echo "========================================="
           [ "$FAIL" -eq 0 ] || exit 1
+
+      - name: State sharing validation rules
+        run: bash ufm-plugin-helm-template/tests/validation.sh

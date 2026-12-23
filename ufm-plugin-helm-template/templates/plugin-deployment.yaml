@@ -13,6 +13,14 @@
 {{- if and $plugin.watchdog (hasKey $plugin.watchdog "enabled") }}
   {{- $watchdogEnabled = $plugin.watchdog.enabled }}
 {{- end }}
+{{- $sharing := include "ufm-plugin.usesStateSharing" $plugin }}
+{{- $sm := $.Values.stateMirror | default dict }}
+{{- if and $sharing $useUfmFilesPvc }}
+  {{- fail (printf "plugin %s: state sharing needs ufmFiles.mode=configmap" $name) }}
+{{- end }}
+{{- if $sharing }}
+  {{- include "ufm-plugin.stateMirror.validate" (dict "root" $ "name" $name "k8sName" $k8sName "plugin" $plugin) }}
+{{- end }}
 {{- $restartThreshold := $.Values.watchdog.restartThreshold | default 3 }}
 {{- if and $plugin.watchdog $plugin.watchdog.restartThreshold }}
   {{- $restartThreshold = $plugin.watchdog.restartThreshold }}
@@ -44,8 +52,11 @@ spec:
         {{- if $watchdogEnabled }}
         ufm.nvidia.com/watchdog-scope: plugin
         {{- end }}
-      {{- if or $watchdogEnabled $plugin.mountHealthScripts }}
+      {{- if or $watchdogEnabled $plugin.mountHealthScripts $sharing }}
       annotations:
+        {{- if $sharing }}
+        state-mirror/restart-key: {{ include "ufm-plugin.stateMirror.restartKey" (dict "root" $ "k8sName" $k8sName "plugin" $plugin) }}
+        {{- end }}
         {{- if $watchdogEnabled }}
         ufm.nvidia.com/watchdog-restart-threshold: "{{ $restartThreshold }}"
         ufm.nvidia.com/watchdog-time-window-seconds: "{{ $timeWindowSeconds }}"
@@ -55,6 +66,15 @@ spec:
         {{- end }}
       {{- end }}
     spec:
+      {{- if $sharing }}
+      terminationGracePeriodSeconds: {{ ($plugin.stateMirror | default dict).terminationGracePeriodSeconds | default 30 }}
+      {{- if eq $sm.backend "configmap" }}
+      serviceAccountName: {{ include "ufm-plugin.stateMirror.serviceAccountName" (dict "root" $ "k8sName" $k8sName) }}
+      {{- end }}
+      # No token in the plugin container or in its init. The two state-mirror
+      # containers get one through the projected volume below (ConfigMap backend).
+      automountServiceAccountToken: false
+      {{- end }}
       {{- with $plugin.dra }}
       {{- if and .resourceClaimTemplateName .resourceClaimName }}
       {{- fail (printf "plugin %s: set only one of dra.resourceClaimTemplateName or dra.resourceClaimName" $name) }}
@@ -109,8 +129,9 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if not (eq $plugin.runInitContainer false) }}
+      {{- if or $sharing (not (eq $plugin.runInitContainer false)) }}
       initContainers:
+        {{- if not (eq $plugin.runInitContainer false) }}
         - name: {{ $k8sName }}-init
           image: "{{ $plugin.image }}:{{ $plugin.tag }}"
           imagePullPolicy: {{ $plugin.imagePullPolicy | default "IfNotPresent" }}
@@ -159,6 +180,10 @@ spec:
             - name: plugin-data
               mountPath: /data
             {{- end }}
+        {{- end }}
+        {{- if $sharing }}
+        {{- include "ufm-plugin.stateMirror.containers" (dict "root" $ "name" $name "k8sName" $k8sName "plugin" $plugin) | nindent 8 }}
+        {{- end }}
       {{- end }}
       containers:
         - name: {{ $k8sName }}
@@ -231,6 +256,12 @@ spec:
             {{- if $plugin.mountHealthScripts }}
             - name: health-scripts
               mountPath: /health-scripts
+              readOnly: true
+            {{- end }}
+            {{- range $plugin.subscribers }}
+            - name: state-mirror-views
+              mountPath: {{ .mountPath }}
+              subPath: {{ .name }}
               readOnly: true
             {{- end }}
             {{- with $plugin.volumeMounts }}
@@ -313,6 +344,37 @@ spec:
           configMap:
             name: {{ $ufmFullname }}-plugin-health-scripts
             defaultMode: 0755
+        {{- end }}
+        {{- if $sharing }}
+        - name: state-mirror-classifier
+          configMap:
+            name: {{ include "ufm-plugin.stateMirror.classifierName" (dict "root" $ "k8sName" $k8sName "plugin" $plugin) }}
+        - name: state-mirror-views
+          emptyDir:
+            sizeLimit: {{ $sm.viewSizeLimit | quote }}
+        {{- if eq $sm.backend "configmap" }}
+        - name: state-mirror-sa-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3607
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        {{- end }}
+        {{- if and (eq $sm.backend "redis") (($.Values.redis | default dict).tls | default dict).enabled }}
+        - name: redis-tls
+          secret:
+            secretName: {{ required "redis.tls.existingSecret is required when redis.tls.enabled" $.Values.redis.tls.existingSecret }}
+        {{- end }}
         {{- end }}
         {{- with $plugin.volumes }}
         {{- toYaml . | nindent 8 }}
