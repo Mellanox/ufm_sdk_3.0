@@ -329,6 +329,8 @@ class TestImport:
         _rewrite_body(any_store, "tree/x", path="tree/x/deep")
         result = _run(any_store, views)
         assert result.created == ("tree/x/deep",)
+        # The file that was in the way is removed, and counted as such.
+        assert result.removed == ("tree/x",)
         assert (views / "conf" / "tree" / "x" / "deep").read_bytes() == b"xx"
 
         # And back: "tree/x" is a file again.
@@ -341,6 +343,8 @@ class TestImport:
         _rewrite_body(any_store, "tree/x", path="tree/x")
         result = _run(any_store, views)
         assert result.created == ("tree/x",)
+        # The files below the directory that the file replaces are counted too.
+        assert result.removed == ("tree/x/deep",)
         assert (views / "conf" / "tree" / "x").read_bytes() == b"xx"
 
 

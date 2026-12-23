@@ -124,8 +124,16 @@ class ImportStatus:
     # Failed checks since the last successful one.
     consecutive_failures: int = 0
     failures_total: dict[str, int] = field(default_factory=dict)
+    # Checks that ran the pass, and checks that did not need to: the manifest
+    # was the one applied last.
     passes_total: int = 0
     unchanged_checks_total: int = 0
+    # What the passes did, file by file. ``unchanged``: the file already had the
+    # content the manifest lists, so it was not written again (its mode is set
+    # right without writing it). ``written``: created or replaced.
+    files_unchanged_total: int = 0
+    files_written_total: int = 0
+    files_removed_total: int = 0
 
 
 @dataclass
@@ -426,6 +434,9 @@ class Subscriber:
                 status.unchanged_checks_total += 1
             else:
                 status.passes_total += 1
+                status.files_unchanged_total += result.unchanged
+                status.files_written_total += len(result.created) + len(result.updated)
+                status.files_removed_total += len(result.removed)
             state.warned_in_flight = False
         if recovered is not None:
             log.info(
@@ -475,6 +486,9 @@ class Subscriber:
                     failures_total=dict(state.status.failures_total),
                     passes_total=state.status.passes_total,
                     unchanged_checks_total=state.status.unchanged_checks_total,
+                    files_unchanged_total=state.status.files_unchanged_total,
+                    files_written_total=state.status.files_written_total,
+                    files_removed_total=state.status.files_removed_total,
                 )
                 for name, state in self._states.items()
             }
