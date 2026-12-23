@@ -593,3 +593,32 @@ class TestRestorePreservesIdentity:
 
         assert dest.read_bytes() == b"hello"
         assert chown_calls == []  # first-install file -> consumer owns it
+
+
+def test_unreadable_child_is_reported_once_and_remains_a_failure(
+    fake_redis, tmp_path, monkeypatch, caplog
+):
+    (tmp_path / "private").write_bytes(b"secret")
+    entry = Entry.from_dict(
+        {
+            "path": str(tmp_path),
+            "handler": "directory",
+            "redis_key_prefix": "files:",
+        }
+    )
+    handler = _handler(entry, fake_redis)
+    real_read = handler._read_file_nofollow
+
+    def denied(path):
+        raise PermissionError(13, "Permission denied", path)
+
+    monkeypatch.setattr(handler, "_read_file_nofollow", denied)
+    assert not handler.mirror().succeeded
+    assert not handler.mirror().succeeded
+    assert len([record for record in caplog.records if "cannot publish" in record.message]) == 1
+    assert all(record.exc_info is None for record in caplog.records)
+    monkeypatch.setattr(handler, "_read_file_nofollow", real_read)
+    assert handler.mirror().succeeded
+    monkeypatch.setattr(handler, "_read_file_nofollow", denied)
+    assert not handler.mirror().succeeded
+    assert len([record for record in caplog.records if "cannot publish" in record.message]) == 2

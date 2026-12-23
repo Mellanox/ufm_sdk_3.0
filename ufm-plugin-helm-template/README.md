@@ -513,6 +513,71 @@ helm install ufm-plugins ./ufm-plugin-helm-template -f examples/two-plugins.yaml
 helm upgrade ufm-plugins ./ufm-plugin-helm-template --reuse-values -f examples/upgrade-one-plugin.yaml -n ufm-enterprise
 ```
 
+## StateMirror uninstall, replacement and recovery
+
+Use StateMirror **2.0.0-2 or later** with this chart: the lifecycle hooks need
+the `state_mirror.lifecycle` and `index release-claimants` commands. When state
+sharing is configured, uninstall first scales this release's plugin Deployments
+to zero and waits for their pods to disappear. The application stops before the
+native StateMirror sidecar's final save, while the release's ServiceAccounts and
+Roles still exist. A stop timeout fails the pre-delete hook and leaves the
+release's access in place; inspect the hook logs before retrying. Set
+`stateMirror.lifecycleTimeoutSeconds` above the longest plugin termination grace
+and use a Helm `--timeout` that also allows the hook to schedule and complete.
+
+On upgrade, the pre-upgrade hook first stops removed or disabled entries before
+their ordinary resources are deleted. It then releases claims for entries absent
+from `plugins.entries`. Entries with `enabled: false` keep their claims. Keep
+`stateMirror.deploymentId`, `stateMirror.image.tag` and backend connection settings
+configured through the upgrade that removes the last entry, so cleanup still
+runs. The hook does not implement migration between deployment IDs or backends.
+
+On uninstall, the post-delete hook releases claims belonging to this exact
+`<namespace>/<Helm-release>/` claimant prefix. Stored file bodies and manifests
+are retained, so reinstalling the same owner can restore its state. Hook
+ServiceAccounts, Roles and RoleBindings are separate from the ordinary release
+resources. Redis/Valkey hooks use the **chart-wide** `redis.external` account;
+it must have read/write access to the deployment's shared ownership index.
+Per-plugin credentials are not used for cleanup of removed entries. Redis auth,
+Sentinel auth and TLS Secrets must be externally managed and must remain after
+the plugin release is removed.
+
+If the backend is unavailable, post-delete claim cleanup reports a warning in
+its logs without failing uninstall. The post-delete Job and its logs are retained
+for one day (until the Job TTL controller removes them); find it with
+`kubectl get jobs -n <namespace>` and inspect `kubectl logs job/<job-name>`.
+To retry cleanup manually, run the matching
+StateMirror image with the same backend environment, namespace token for the
+ConfigMap backend, and external Redis/TLS credentials as this release. After
+confirming the old workload has stopped, release one owner's records with an
+**exact claimant** (underscores in plugin keys become hyphens):
+
+```bash
+python -m state_mirror.index --deployment-id <deployment-id> release \
+  --owner plugin:<plugin-name> \
+  --claimant <namespace>/<helm-release>/<ufm-fullname>-plugin-<plugin-name>
+```
+
+Or, after uninstalling the entire plugin release, retry its cleanup:
+
+```bash
+python -m state_mirror.index --deployment-id <deployment-id> release-claimants \
+  --claimant-prefix <namespace>/<helm-release>/
+```
+
+The trailing slash scopes the command to one Helm release. Do not release an
+active workload's claims, or omit the claimant when another release might use
+the same owner name. These commands keep stored data; they are not a purge or
+clean-start procedure. For a clean deployment, stop both UFM and its plugins,
+back up the backend, and follow the deployment-scoped clean-start procedure in
+the UFM chart README. Uninstall alone intentionally preserves state.
+
+Removing a publisher from the classifier does not automatically retire its
+existing export. To intentionally retire it, remove the publisher and list its
+export name in `plugins.entries.<plugin>.stateMirror.retiredExports`. Retirement
+empties subscriber views; coordinate it with the consumers first. With a custom
+classifier ConfigMap, put `retiredExports` in that classifier instead.
+
 ## Validation and CI
 
 ```bash
@@ -521,6 +586,9 @@ helm template my-ufm-plugin . -f my-values.yaml -n ufm-enterprise
 
 # Lint the chart
 helm lint . -f ci-values.yaml
+
+# Render lifecycle hooks and verify shutdown/claim-cleanup wiring
+python -m pytest -q tests/test_lifecycle.py
 ```
 
 CI runs `helm lint` and `helm template` with the chart CI values and example files.
@@ -544,3 +612,9 @@ helm upgrade ufm-plugins ufm-plugins-<version>.tgz --reuse-values -f upgrade-one
 3. **Upgrade one plugin** with `helm upgrade ufm-plugins <chart> --reuse-values -f <single-plugin-file> -n <namespace>`.
 4. **Disable a plugin** with `enabled: false` and `--reuse-values`.
 5. **Full reconcile** with `--reset-values` and all plugin files.
+
+If a pre-upgrade cleanup hook fails after stopping removed or disabled workloads,
+Helm aborts the upgrade and those previous Deployments remain scaled to zero.
+Restore backend availability and retry the intended upgrade. To abandon that
+change, inspect the failed hook logs and deliberately restore the previous
+Deployment replica counts after confirming its claims still belong to it.

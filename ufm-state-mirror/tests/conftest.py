@@ -32,12 +32,22 @@ class _Pipe:
     def delete(self, key):
         self._ops.append(("del", key))
 
+    def get(self, key):
+        self._ops.append(("get", key))
+        return self
+
     def execute(self):
+        results = []
         for op in self._ops:
             if op[0] == "set":
                 self._store[op[1]] = op[2]
-            else:
+                results.append(True)
+            elif op[0] == "del":
                 self._store.pop(op[1], None)
+                results.append(1)
+            else:
+                results.append(self._store.get(op[1]))
+        return results
 
 
 def redis_match(key, pattern):

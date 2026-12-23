@@ -12,6 +12,9 @@
 
 """The init container that holds a plugin until its sidecar is ready."""
 
+import io
+import urllib.error
+
 from state_mirror import wait_ready
 from state_mirror.health import HealthServer, HealthState
 
@@ -45,3 +48,19 @@ def test_reads_the_ready_endpoint_of_the_sidecar():
 
 def test_nothing_listening_is_not_ready():
     assert wait_ready.ready("http://127.0.0.1:1/ready", timeout_s=0.5) is False
+
+
+def test_reads_incomplete_import_reason_from_http_503(monkeypatch):
+    def unavailable(url, timeout):
+        raise urllib.error.HTTPError(
+            url,
+            503,
+            "not ready",
+            {},
+            io.BytesIO(b"not ready\nrequired import config: incomplete at the owner\n"),
+        )
+
+    monkeypatch.setattr(wait_ready.urllib.request, "urlopen", unavailable)
+    assert "required import config: incomplete at the owner" in wait_ready.readiness_details(
+        "http://x/ready"
+    )

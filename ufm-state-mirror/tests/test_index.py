@@ -771,7 +771,7 @@ class TestUfmPriority:
         plugin = _plugin(tree, any_store, PDR, exports=exports)
         assert plugin.start()
 
-        assert plugin.reload(_doc(PDR, exports[1:]))
+        assert plugin.reload(dict(_doc(PDR, exports[1:]), retiredExports=["pdr"]))
         plugin.mirror.full_scan()
 
         manifest = plugin.manifest("pdr")
@@ -1063,7 +1063,9 @@ class TestReload:
         sidecar = _plugin(tree, any_store, TFS, exports=[other])
         sidecar.start()
 
-        assert sidecar.reload(_doc(TFS, [_export(tree, "tfs", SHARED)]))
+        assert sidecar.reload(
+            dict(_doc(TFS, [_export(tree, "tfs", SHARED)]), retiredExports=["other"])
+        )
 
         index = _index(any_store)
         assert sorted(index.exports) == ["plugin:tfs/tfs"]
@@ -1092,7 +1094,9 @@ class TestFailedReloadRollback:
 
         sidecar.mirror.reload = reload_fails
         caplog.clear()
-        assert not sidecar.reload(_doc(TFS, [_export(tree, "tfs", SHARED)]))
+        assert not sidecar.reload(
+            dict(_doc(TFS, [_export(tree, "tfs", SHARED)]), retiredExports=["other"])
+        )
         return sidecar
 
     def test_lost_claim_is_logged_and_shown(self, any_store, tree, caplog):
@@ -1313,3 +1317,19 @@ class TestCommand:
         monkeypatch.delenv("CLASSIFIER_PATH", raising=False)
         assert index_mod.main(["show"]) == 2
         assert "no deployment ID" in capsys.readouterr().err
+
+
+class TestExplicitRetirementGuard:
+    def test_missing_export_does_not_release_claims(self, any_store, tree):
+        exports = [
+            _export(tree, "pdr", SHARED),
+            _export(tree, "other", "/opt/ufm/files/conf/pdr-only"),
+        ]
+        plugin = _plugin(tree, any_store, PDR, exports=exports)
+        assert plugin.start()
+        before = any_store.get(INDEX_KEY)
+        record = any_store.get(keys.publisher_key(DEPLOYMENT, PDR))
+        assert not plugin.reload(_doc(PDR, exports[1:]))
+        assert any_store.get(INDEX_KEY) == before
+        assert any_store.get(keys.publisher_key(DEPLOYMENT, PDR)) == record
+        assert plugin.files("pdr") == ["a.conf"]

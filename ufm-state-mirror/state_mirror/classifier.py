@@ -291,6 +291,19 @@ class Classifier:
     view_roots: tuple[str, ...] = ()
     exports: tuple[Export, ...] = ()
     imports: tuple[Import, ...] = ()
+    # Explicit authorization to remove exports published by an earlier classifier.
+    retired_exports: tuple[str, ...] = ()
+
+    def require_retirement(self, names: Iterable[str]) -> None:
+        """Refuse accidental export loss before changing claims or publication."""
+        missing = sorted(set(names) - set(self.retired_exports))
+        if missing:
+            raise ClassifierError(
+                "export(s) "
+                + ", ".join(missing)
+                + " are absent from this classifier; preserve them or explicitly name them "
+                "in retiredExports to retire them and empty subscriber views"
+            )
 
     @property
     def owner_prefix(self) -> Optional[str]:
@@ -511,7 +524,7 @@ def _filesystem_path_overlap(a: Entry, b: Entry) -> bool:
 
 # --- schema version 2: owner, exports and imports ----------------------------
 
-_TOP_FIELDS = ("schemaVersion", "deploymentId", "owner", "exports", "imports")
+_TOP_FIELDS = ("schemaVersion", "deploymentId", "owner", "exports", "imports", "retiredExports")
 _MEMBER_FIELDS = (
     "path",
     "handler",
@@ -611,7 +624,23 @@ class _SharingParser:
         view_roots = self._view_roots(self._view_roots_setting)
         exports = self._exports(doc.get("exports"), deployment_id, owner)
         imports = self._imports(doc.get("imports"), owner, view_roots)
-        if not exports and not imports and self._is_list_or_absent("exports", "imports"):
+        retired = []
+        for item in self._list(doc.get("retiredExports"), "retiredExports"):
+            name = self._name(item, "name", "retiredExports")
+            if name:
+                if name == RESERVED_EXPORT_NAME:
+                    self._errors.append("retiredExports: reserved export name")
+                if name in retired:
+                    self._errors.append("retiredExports: duplicate export name")
+                if any(export.name == name for export in exports):
+                    self._errors.append(f"retiredExports: {name!r} is still an active export")
+                retired.append(name)
+        if (
+            not exports
+            and not imports
+            and not retired
+            and self._is_list_or_absent("exports", "imports")
+        ):
             self._errors.append("classifier must define at least one export or one import")
 
         classifier = Classifier(
@@ -622,6 +651,7 @@ class _SharingParser:
             view_roots=tuple(view_roots),
             exports=tuple(exports),
             imports=tuple(imports),
+            retired_exports=tuple(retired),
         )
         for entry in classifier.entries:
             self._collect(entry.validate)

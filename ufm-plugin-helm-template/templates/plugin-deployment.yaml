@@ -35,6 +35,12 @@ kind: Deployment
 metadata:
   name: {{ $ufmFullname }}-plugin-{{ $k8sName }}
   namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/component: plugin
+    {{- if $sharing }}
+    state-mirror.nvidia.com/sharing: "true"
+    {{- end }}
 spec:
   replicas: 1
   strategy:
@@ -49,6 +55,9 @@ spec:
         plugin-name: {{ $k8sName }}
         app.kubernetes.io/instance: {{ $.Release.Name }}
         app.kubernetes.io/component: plugin
+        {{- if $sharing }}
+        state-mirror.nvidia.com/sharing: "true"
+        {{- end }}
         {{- if $watchdogEnabled }}
         ufm.nvidia.com/watchdog-scope: plugin
         {{- end }}

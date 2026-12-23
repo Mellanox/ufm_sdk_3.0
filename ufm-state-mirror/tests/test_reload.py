@@ -316,7 +316,9 @@ class TestRemovedTogetherWithAPodRestart:
         )
         any_store.delete(RECORD_KEY)
 
-        Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        Sidecar(
+            tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])], retiredExports=["certs"])
+        ).start()
 
         assert read_manifest(any_store, UFM, "certs").files == {}
         assert _epoch(any_store, "certs") > 3
@@ -324,7 +326,9 @@ class TestRemovedTogetherWithAPodRestart:
     def test_last_export_removed_is_emptied_by_a_sidecar_that_only_imports(self, any_store, tree):
         Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A, TREE])])).start()
 
-        new = Sidecar(tree, any_store, _doc(tree, [], imports=[IMPORT])).start()
+        new = Sidecar(
+            tree, any_store, _doc(tree, [], imports=[IMPORT], retiredExports=["conf"])
+        ).start()
 
         assert read_manifest(any_store, UFM, "conf").files == {}
         assert any_store.get(PREFIX + "conf:a.conf")[0] == b"one"
@@ -347,8 +351,10 @@ class TestRemovedTogetherWithAPodRestart:
 
     def test_two_sidecars_that_only_import_do_not_fence_each_other(self, any_store, tree):
         """Both start while the manifest of the removed export still lists files."""
-        Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
-        doc = _doc(tree, [], imports=[IMPORT])
+        Sidecar(
+            tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])], retiredExports=["certs"])
+        ).start()
+        doc = _doc(tree, [], imports=[IMPORT], retiredExports=["conf"])
         first = Sidecar(tree, any_store, doc)
         second = Sidecar(tree, any_store, doc)
         assert first.mirror._start_publisher()
@@ -371,7 +377,9 @@ class TestRemovedTogetherWithAPodRestart:
         assert old.mirror._start_publisher()
         assert read_manifest(any_store, UFM, "certs").files == {}
 
-        Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        Sidecar(
+            tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])], retiredExports=["certs"])
+        ).start()
         old.mirror.full_scan()
 
         assert old.publisher.fenced
@@ -381,11 +389,15 @@ class TestRemovedTogetherWithAPodRestart:
     def test_pod_being_replaced_cannot_fill_an_empty_manifest_after_the_last_export_went(
         self, any_store, tree
     ):
-        old = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])]))
+        old = Sidecar(
+            tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])], retiredExports=["certs"])
+        )
         assert old.mirror._start_publisher()
         assert read_manifest(any_store, UFM, "conf").files == {}
 
-        new = Sidecar(tree, any_store, _doc(tree, [], imports=[IMPORT])).start()
+        new = Sidecar(
+            tree, any_store, _doc(tree, [], imports=[IMPORT], retiredExports=["conf"])
+        ).start()
         old.mirror.full_scan()
 
         assert old.publisher.fenced
@@ -416,13 +428,13 @@ class TestExportAddedWhileThePodIsReplaced:
         assert any_store.get(PREFIX + "certs:web.crt") is None
 
     def test_export_added_just_before_the_replacement_is_not_committed(self, any_store, tree):
-        doc = _doc(tree, [_export(tree, "conf", [BLOB_A])])
-        old = Sidecar(tree, any_store, doc).start()
+        doc = _doc(tree, [_export(tree, "conf", [BLOB_A])], retiredExports=["certs"])
+        old = Sidecar(tree, any_store, dict(doc, retiredExports=["certs"])).start()
         with_certs = Classifier.from_dict(
             _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [CERT])])
         )
         old.mirror.reload(with_certs)
-        Sidecar(tree, any_store, doc).start()
+        Sidecar(tree, any_store, dict(doc, retiredExports=["certs"])).start()
 
         old.mirror.full_scan()
 
@@ -539,7 +551,9 @@ class TestRemove:
             _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [CERT])]),
         ).start()
 
-        assert sidecar.reload(_doc(tree, [_export(tree, "conf", [BLOB_A])]))
+        assert sidecar.reload(
+            _doc(tree, [_export(tree, "conf", [BLOB_A])], retiredExports=["certs"])
+        )
 
         assert sidecar.files("certs") == []
         assert sidecar.files("conf") == ["a.conf"]
@@ -559,14 +573,14 @@ class TestRemove:
             return write(key, *args, **kwargs)
 
         monkeypatch.setattr(any_store, "put_if_unchanged", refuse_retirement)
-        assert sidecar.reload(_doc(tree, [conf]))
+        assert sidecar.reload(_doc(tree, [conf], retiredExports=["certs"]))
         assert not sidecar.mirror._final_scan()
         assert sidecar.files("certs") == ["web.crt"]
 
     def test_export_added_again_is_published_again(self, any_store, tree):
         both = _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [CERT])])
         sidecar = Sidecar(tree, any_store, both).start()
-        sidecar.reload(_doc(tree, [_export(tree, "conf", [BLOB_A])]))
+        sidecar.reload(_doc(tree, [_export(tree, "conf", [BLOB_A])], retiredExports=["certs"]))
 
         assert sidecar.reload(both)
 
@@ -579,7 +593,9 @@ class TestRemove:
             _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [CERT])]),
         ).start()
 
-        restarted = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        restarted = Sidecar(
+            tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])], retiredExports=["certs"])
+        ).start()
 
         manifest = read_manifest(any_store, UFM, "certs")
         assert manifest.files == {}
@@ -955,3 +971,89 @@ class TestObserver:
 
         assert sidecar.files("conf") == ["a.conf", "b.conf"]
         assert sidecar.metric("state_mirror_classifier_reload_failed") == 0
+
+
+class TestExplicitRetirement:
+    def test_smaller_pod_cannot_take_epoch_or_empty_views(self, any_store, tree):
+        both = _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [CERT])])
+        original = Sidecar(tree, any_store, both).start()
+        before = any_store.get(RECORD_KEY)
+        manifest = read_manifest(any_store, UFM, "certs")
+        smaller = Sidecar(
+            tree,
+            any_store,
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [_export(tree, "conf", [BLOB_A])],
+            },
+        )
+        assert not smaller.mirror._start_publisher()
+        assert any_store.get(RECORD_KEY) == before
+        assert read_manifest(any_store, UFM, "certs") == manifest
+        assert not original.publisher.fenced
+        assert original.files("certs") == ["web.crt"]
+
+    def test_reload_without_retirement_keeps_classifier_and_manifest(self, any_store, tree):
+        both = _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [CERT])])
+        sidecar = Sidecar(tree, any_store, both).start()
+        before = read_manifest(any_store, UFM, "certs")
+        assert not sidecar.reload(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [_export(tree, "conf", [BLOB_A])],
+            }
+        )
+        assert read_manifest(any_store, UFM, "certs") == before
+        assert {export.name for export in sidecar.mirror._classifier.exports} == {"conf", "certs"}
+
+    def test_last_export_can_be_explicitly_retired_without_imports(self, any_store, tree):
+        original = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        assert original.reload(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "retiredExports": ["conf"],
+            }
+        )
+        assert original.files("conf") == []
+        assert any_store.get(PREFIX + "conf:a.conf")[0] == b"one"
+
+    def test_imports_only_pod_cannot_retire_existing_exports_implicitly(
+        self, any_store, tree, monkeypatch
+    ):
+        monkeypatch.setenv(VIEW_ROOTS_ENV, "/opt/ufm/shared")
+        original = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        before = any_store.get(RECORD_KEY)
+        importing = Sidecar(
+            tree,
+            any_store,
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "imports": [IMPORT],
+            },
+        )
+        assert not importing.mirror._start_publisher()
+        assert any_store.get(RECORD_KEY) == before
+        assert original.files("conf") == ["a.conf"]
+
+    def test_retirement_only_pod_can_retire_last_export_on_start(self, any_store, tree):
+        Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        retiring = Sidecar(
+            tree,
+            any_store,
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "retiredExports": ["conf"],
+            },
+        ).start()
+        assert retiring.files("conf") == []
+        assert any_store.get(PREFIX + "conf:a.conf")[0] == b"one"

@@ -210,6 +210,16 @@
                   "classifierConfigMap": {
                     "type": "string"
                   },
+                  "retiredExports": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+                      "maxLength": 48
+                    },
+                    "description": "Exports intentionally removed from this owner's classifier. Explicit retirement empties subscriber views."
+                  },
                   "redis": {
                     "type": "object",
                     "description": "Per-plugin Redis/Valkey account. Falls back to the chart-wide redis.external values.",
@@ -292,6 +302,11 @@
         },
         "viewSizeLimit": {
           "type": "string"
+        },
+        "lifecycleTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 3,
+          "description": "Maximum wait for removed plugin pods to stop before Helm removes their access. Must exceed their termination grace."
         }
       }
     },

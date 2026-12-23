@@ -1,0 +1,240 @@
+#
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# This software product is a proprietary product of Nvidia Corporation and its affiliates
+# (the "Company") and all right, title, and interest in and to the software
+# product, including all associated intellectual property rights, are and
+# shall remain exclusively with the Company.
+#
+# This software product is governed by the End User License Agreement
+# provided with the software product.
+#
+
+"""Lifecycle hooks preserve writer access until native sidecars have ended."""
+
+from types import SimpleNamespace as NS
+
+import pytest
+from kubernetes.client.exceptions import ApiException
+
+from state_mirror.lifecycle import (
+    LifecycleError,
+    cleanup_handoff,
+    ensure_report,
+    stop_workloads,
+)
+
+
+def deployment(name, release="release", **labels):
+    labels.update({"instance": release, "component": "plugin"})
+    return NS(
+        metadata=NS(name=name, labels={}, resource_version="42", generation=2),
+        status=NS(observed_generation=2, replicas=0),
+        spec=NS(
+            replicas=0,
+            template=NS(metadata=NS(labels=labels)),
+            selector=NS(match_labels={"app": name}, match_expressions=[]),
+        ),
+    )
+
+
+class Apps:
+    def __init__(self, *deployments):
+        self.deployments = deployments
+        self.scaled = []
+
+    def list_namespaced_deployment(self, namespace, **kwargs):
+        assert kwargs["_request_timeout"]
+        return NS(items=self.deployments, metadata=NS(_continue=None))
+
+    def read_namespaced_deployment(self, name, namespace, **kwargs):
+        return next(d for d in self.deployments if d.metadata.name == name)
+
+    def patch_namespaced_deployment_scale(self, name, namespace, body, **kwargs):
+        assert body == {"metadata": {"resourceVersion": "42"}, "spec": {"replicas": 0}}
+        assert kwargs["_request_timeout"]
+        self.scaled.append(name)
+
+
+class Core:
+    def __init__(self, *pages):
+        self.pages = iter(pages)
+        self.reads = []
+        self.cm = None
+        self.created = []
+        self.deleted = []
+
+    def list_namespaced_pod(self, namespace, **kwargs):
+        self.reads.append(kwargs)
+        return NS(items=next(self.pages))
+
+    def read_namespaced_config_map(self, name, namespace, **kwargs):
+        if self.cm is None:
+            raise ApiException(status=404)
+        return self.cm
+
+    def create_namespaced_config_map(self, namespace, body, **kwargs):
+        self.created.append(body)
+        self.cm = body
+
+    def delete_namespaced_config_map(self, name, namespace, **kwargs):
+        self.deleted.append(kwargs["body"])
+        self.cm = None
+
+
+def test_stop_finds_old_unlabelled_deployment_and_waits_for_sidecar():
+    apps = Apps(deployment("removed"), deployment("disabled"), deployment("foreign", "other"))
+    core = Core([NS(status="Running")], [NS(status="Succeeded")], [])
+    sleeps = []
+    stop_workloads(
+        apps,
+        core,
+        "ns",
+        selector="instance=release,component=plugin",
+        keep=("disabled",),
+        sleep=sleeps.append,
+    )
+    assert apps.scaled == ["removed"]
+    assert len(sleeps) == 2
+    assert len(core.reads) == 3
+    assert all(r["label_selector"] == "app=removed" for r in core.reads)
+
+
+def test_stop_timeout_fails_before_access_can_be_removed():
+    apps = Apps(deployment("a"))
+    core = Core(*[[NS()]] * 5)
+    clock = [0.0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    with pytest.raises(LifecycleError, match="timed out"):
+        stop_workloads(
+            apps,
+            core,
+            "ns",
+            deployments=("a",),
+            timeout=2,
+            sleep=sleep,
+            monotonic=lambda: clock[0],
+        )
+    assert apps.scaled == ["a"]
+
+
+def test_bad_selector_never_scales_workloads():
+    apps = Apps(deployment("a"))
+    with pytest.raises(ValueError, match="selector"):
+        stop_workloads(apps, Core(), "ns", selector="component in (plugin)")
+    assert not apps.scaled
+
+
+def test_failed_scale_stops_uninstall_instead_of_ignoring_failure():
+    apps = Apps(deployment("a"))
+
+    def forbidden(*args, **kwargs):
+        raise ApiException(status=403)
+
+    apps.patch_namespaced_deployment_scale = forbidden
+    with pytest.raises(ApiException):
+        stop_workloads(apps, Core(), "ns", deployments=("a",))
+
+
+def test_report_bootstrap_preserves_existing_report():
+    core = Core()
+    ensure_report(core, "ns", "report")
+    core.cm.data = {"report": "important existing inventory"}
+    ensure_report(core, "ns", "report")
+    assert len(core.created) == 1
+    assert core.cm.data == {"report": "important existing inventory"}
+
+
+def test_report_bootstrap_refuses_unrelated_configmap():
+    core = Core()
+    core.cm = NS(metadata=NS(labels={}))
+    with pytest.raises(LifecycleError, match="not a StateMirror migration report"):
+        ensure_report(core, "ns", "report")
+    assert not core.created
+
+
+def test_handoff_cleanup_is_scoped_and_guarded():
+    core = Core()
+    core.cm = NS(
+        metadata=NS(
+            labels={"state-mirror.nvidia.com/upgrade-handoff": "true"},
+            uid="original",
+            resource_version="12",
+        )
+    )
+    cleanup_handoff(core, "ns", "handoff")
+    assert core.deleted[0].preconditions.uid == "original"
+    assert core.deleted[0].preconditions.resource_version == "12"
+    cleanup_handoff(core, "ns", "handoff")  # idempotent missing handoff
+    assert len(core.deleted) == 1
+
+
+def test_handoff_cleanup_refuses_unrelated_configmap():
+    core = Core()
+    core.cm = NS(metadata=NS(labels={}))
+    with pytest.raises(LifecycleError, match="not a StateMirror upgrade handoff"):
+        cleanup_handoff(core, "ns", "other")
+    assert not core.deleted
+
+
+def test_stop_waits_for_controller_even_when_no_pods_exist():
+    item = deployment("a")
+    item.status.observed_generation = 1
+    apps = Apps(item)
+    core = Core([])
+    waits = []
+
+    def observe(seconds):
+        waits.append(seconds)
+        item.status.observed_generation = 2
+
+    stop_workloads(apps, core, "ns", deployments=("a",), sleep=observe)
+    assert len(waits) == 1
+    assert len(core.reads) == 1
+
+
+def test_cli_stop_executes_with_independent_client_and_closes_it(monkeypatch):
+    from kubernetes import client, config
+
+    from state_mirror import lifecycle
+
+    apps = Apps(deployment("a"))
+    core = Core([])
+    closed = []
+
+    class Session:
+        def __init__(self, configuration):
+            assert configuration.retries == 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            closed.append(True)
+
+    monkeypatch.setattr(config, "load_incluster_config", lambda **kwargs: None)
+    monkeypatch.setattr(client, "ApiClient", Session)
+    monkeypatch.setattr(client, "AppsV1Api", lambda api: apps)
+    monkeypatch.setattr(client, "CoreV1Api", lambda api: core)
+    assert lifecycle.main(["stop", "--namespace", "ns", "--deployment", "a"]) == 0
+    assert apps.scaled == ["a"]
+    assert closed == [True]
+
+
+def test_stop_waits_until_deployment_has_status():
+    item = deployment("a")
+    item.status = None
+    apps = Apps(item)
+    core = Core([])
+    waits = []
+
+    def observe(seconds):
+        waits.append(seconds)
+        item.status = NS(observed_generation=2, replicas=0)
+
+    stop_workloads(apps, core, "ns", deployments=("a",), sleep=observe)
+    assert len(waits) == 1
+    assert len(core.reads) == 1

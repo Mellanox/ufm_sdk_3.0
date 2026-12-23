@@ -60,6 +60,7 @@ HANDOFF_LABEL = "state-mirror.nvidia.com/upgrade-handoff"
 HANDOFF_LABEL_VALUE = "true"
 HANDOFF_SELECTOR = f"{HANDOFF_LABEL}={HANDOFF_LABEL_VALUE}"
 HANDOFF_DIR_ENV = "STATE_MIRROR_UPGRADE_HANDOFF_DIR"
+HANDOFF_NAME_ENV = "STATE_MIRROR_HANDOFF_CONFIGMAP"
 DEFAULT_HANDOFF_DIR = "/var/run/state-mirror-upgrade"
 TARGET_VERSION_ENV = "STATE_MIRROR_TARGET_VERSION"
 
@@ -489,6 +490,25 @@ def _read_source_gv(api: ConfigMapApi, name: str, key: str) -> str:
     raise UpgradeError(f"source ConfigMap {name!r} is missing text key {key!r}")
 
 
+def _handoffs(api: ConfigMapApi, expected_name: Optional[str] = None) -> list[dict]:
+    """Redis charts supply the one handoff name, avoiding namespace-wide reads.
+
+    Older charts keep the global conflict check until they supply a name.
+    ConfigMap-backed state already requires namespace-wide inventory access.
+    """
+    name = os.environ.get(HANDOFF_NAME_ENV)
+    if not name:
+        return api.list_cms(HANDOFF_SELECTOR)
+    if expected_name is not None and name != expected_name:
+        raise UpgradeError(f"{HANDOFF_NAME_ENV} conflicts with requested handoff {expected_name!r}")
+    cm = api.read_cm(name)
+    if cm is None:
+        return []
+    if (cm.get("labels") or {}).get(HANDOFF_LABEL) != HANDOFF_LABEL_VALUE:
+        raise UpgradeError(f"ConfigMap {name!r} is not a StateMirror upgrade handoff")
+    return [cm]
+
+
 def _operation_for_preflight(
     api: ConfigMapApi,
     handoff_name: str,
@@ -501,7 +521,7 @@ def _operation_for_preflight(
 ) -> tuple[str, Optional[str]]:
     """Reuse an identical retry and reject any globally active conflict."""
     named_handoff = None
-    for existing in api.list_cms(HANDOFF_SELECTOR):
+    for existing in _handoffs(api, handoff_name):
         if existing.get("name") == handoff_name:
             named_handoff = existing
         values = _validate_handoff_payload(existing.get("data"))
@@ -611,14 +631,19 @@ def _validate_committed_authority(
     handoff_name: str,
     manifest: Optional[UpgradeManifest],
 ) -> None:
-    for handoff in api.list_cms(HANDOFF_SELECTOR):
+    for handoff in _handoffs(api, handoff_name):
         if handoff.get("name") != handoff_name:
             continue
         values = _validate_handoff_payload(handoff.get("data"))
         if values.get("STATE_MIRROR_UPGRADE_MODE") != "committed":
             return
         if manifest is None:
-            raise UpgradeError("committed handoff has no durable upgrade manifest")
+            raise UpgradeError(
+                f"committed handoff has no durable upgrade manifest: ConfigMap {handoff_name!r}. "
+                "If this belongs to an earlier, uninstalled deployment, follow the "
+                "documented stale-handoff recovery procedure; do not remove upgrade "
+                "metadata from a live deployment"
+            )
         transaction = UpgradeTransaction(
             manifest.source_version,
             manifest.target_version,
@@ -789,7 +814,7 @@ def _read_handoff_dir(path: str) -> tuple[dict[str, str], dict[str, str]]:
 
 def _find_handoff(api: ConfigMapApi, operation_id: str) -> dict:
     matches: list[dict] = []
-    for cm in api.list_cms(HANDOFF_SELECTOR):
+    for cm in _handoffs(api):
         values = _validate_handoff_payload(cm.get("data"))
         if values.get("STATE_MIRROR_OPERATION_ID") == operation_id:
             matches.append(cm)
