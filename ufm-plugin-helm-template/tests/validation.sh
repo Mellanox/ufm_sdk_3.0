@@ -169,6 +169,24 @@ same_key() { # same_key <description> <yes|no> <helm args...>
   fi
 }
 
+echo "--- upgrade, publication and shutdown"
+bad "rolling publisher" "require strategy Recreate" --set plugins.entries.plugin_both.strategy=RollingUpdate
+bad "rolling custom classifier" "require strategy Recreate" --set plugins.entries.plugin_subs.strategy=RollingUpdate --set plugins.entries.plugin_subs.stateMirror.classifierConfigMap=custom
+good "subscriber rolling upgrade" --set plugins.entries.plugin_subs.strategy=RollingUpdate
+good "unrelated rolling upgrade" --set plugins.entries.plugin_plain.strategy=RollingUpdate
+good "legacy chart without sharing maps" --set stateMirror=null --set redis=null --set plugins.entries.plugin_both.enabled=false --set plugins.entries.plugin_subs.enabled=false
+good "ConfigMaps without Redis settings" --set redis=null
+bad "missing sharing map" "stateMirror.deploymentId is required" --set stateMirror=null
+bad "missing image settings" "stateMirror settings are incomplete" --set stateMirror.image=null
+bad "missing Redis host" "redis.external.host is required" --set stateMirror.backend=redis --set redis=null
+renders "custom termination grace" "terminationGracePeriodSeconds: 75$" --set plugins.entries.plugin_both.stateMirror.terminationGracePeriodSeconds=75
+renders "sidecar reserves exit time" 'value: "73"$' --set plugins.entries.plugin_both.stateMirror.terminationGracePeriodSeconds=75
+bad "zero grace" "terminationGracePeriodSeconds" --set plugins.entries.plugin_both.stateMirror.terminationGracePeriodSeconds=0
+for kind in blob atomic_blob sqlite; do
+  renders "stable file key for ${kind}" "key: file$" -s templates/plugin-state-mirror-classifier.yaml \
+    --set-json "${PUBS}=[{\"name\":\"s\",\"path\":\"/config/settings.ini\",\"handler\":\"${kind}\"}]"
+done
+
 echo "--- the restart key"
 same_key "an unchanged publisher keeps the key" yes --set-json "${PUBS}=[$(pub x /data/a)]"
 same_key "a moved publisher replaces the pod" no --set-json "${PUBS}=[$(pub x /data/b)]"

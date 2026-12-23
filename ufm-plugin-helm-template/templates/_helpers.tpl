@@ -98,8 +98,15 @@ values). Arguments: root, name, k8sName, plugin.
 {{- $own := $plugin.stateMirror | default dict -}}
 {{- $nameRule := "^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$" -}}
 {{- /* 1: the deployment ID, and the owner name that comes from the plugin name */ -}}
-{{- if not (regexMatch $nameRule (toString ($root.Values.stateMirror.deploymentId | default ""))) -}}
-{{- fail (printf "plugin %s: stateMirror.deploymentId is required when a plugin uses state sharing: lowercase letters, digits and \"-\", at most 48 characters, got %q" $name ($root.Values.stateMirror.deploymentId | default "")) -}}
+{{- if not (regexMatch $nameRule (toString (($root.Values.stateMirror | default dict).deploymentId | default ""))) -}}
+{{- fail (printf "plugin %s: stateMirror.deploymentId is required when a plugin uses state sharing: lowercase letters, digits and \"-\", at most 48 characters, got %q" $name (($root.Values.stateMirror | default dict).deploymentId | default "")) -}}
+{{- end -}}
+{{- $sm := $root.Values.stateMirror | default dict -}}
+{{- if not (and $sm.backend $sm.metricsPort $sm.viewSizeLimit $sm.image $sm.image.repository $sm.startupProbe $sm.livenessProbe) -}}
+{{- fail "stateMirror settings are incomplete. Supply the current chart defaults and installation overrides when enabling sharing on an older release." -}}
+{{- end -}}
+{{- if and (or $plugin.publishers $own.classifierConfigMap) (ne ($plugin.strategy | default "Recreate") "Recreate") -}}
+{{- fail (printf "plugin %s: publishers and custom classifiers require strategy Recreate to prevent overlapping writers" $name) -}}
 {{- end -}}
 {{- if not (regexMatch $nameRule $k8sName) -}}
 {{- fail (printf "plugin %s: the Kubernetes name %q is the owner name of its state, so it must be lowercase letters, digits and \"-\", at most 48 characters" $name $k8sName) -}}
@@ -186,7 +193,7 @@ directory given to the engine in STATE_MIRROR_VIEW_ROOTS. Arguments: root, name,
 k8sName, plugin.
 */}}
 {{- define "ufm-plugin.stateMirror.classifier" -}}
-{{- $id := required "stateMirror.deploymentId is required when a plugin uses state sharing" .root.Values.stateMirror.deploymentId -}}
+{{- $id := required "stateMirror.deploymentId is required when a plugin uses state sharing" (.root.Values.stateMirror | default dict).deploymentId -}}
 {{- $doc := dict "schemaVersion" 2 "deploymentId" $id "owner" (printf "plugin:%s" .k8sName) -}}
 {{- $name := .name -}}
 {{- if .plugin.publishers -}}
@@ -197,6 +204,7 @@ k8sName, plugin.
        directory of a single file (the engine appends the file name). */ -}}
 {{- $rootPath := ternary (clean .path) (dir (clean .path)) (eq $handler "directory") -}}
 {{- $export := dict "name" .name "source" (clean .path) "sharedRoot" (include "ufm-plugin.stateMirror.sharedRoot" (dict "path" $rootPath "name" $name)) "handler" $handler -}}
+{{- if ne $handler "directory" -}}{{- $_ := set $export "key" "file" -}}{{- end -}}
 {{- if .recursive -}}{{- $_ := set $export "recursive" true -}}{{- end -}}
 {{- $exports = append $exports $export -}}
 {{- end -}}
@@ -221,9 +229,8 @@ schema version, the deployment ID, the owner, whether there is a publisher at
 all, and the path of each publisher). It replaces the pod for those changes.
 A publisher's stored state is kept under its name, so a new path under the same
 name moves the state, which only a restore can do: the sidecar refuses it.
-That holds for a moved directory and for a file moved with the same file name.
-A renamed file gets a new stored key, so a restart does not bring its saved
-content back; the content has to be migrated before the rename.
+Directory keys are relative to the directory. Single-file publishers use
+the stable member key "file" within their export, including across renames.
 Adding or removing a publisher also replaces the pod. Arguments: root,
 k8sName, plugin.
 */}}
@@ -232,7 +239,7 @@ k8sName, plugin.
 {{- range .plugin.publishers -}}
 {{- $paths = append $paths (printf "%s=%s" .name (clean .path)) -}}
 {{- end -}}
-{{- printf "3|%s|%s|%t|%s" (.root.Values.stateMirror.deploymentId | default "") .k8sName (not (empty .plugin.publishers)) (sortAlpha $paths | join ",") | sha256sum -}}
+{{- printf "3|%s|%s|%t|%s" ((.root.Values.stateMirror | default dict).deploymentId | default "") .k8sName (not (empty .plugin.publishers)) (sortAlpha $paths | join ",") | sha256sum -}}
 {{- end }}
 
 {{/*
@@ -244,7 +251,7 @@ chart-wide redis.external values.
 {{- $root := .root -}}
 {{- $sm := $root.Values.stateMirror -}}
 {{- $own := (.plugin.stateMirror | default dict).redis | default dict -}}
-{{- $ext := $root.Values.redis.external -}}
+{{- $ext := ($root.Values.redis | default dict).external | default dict -}}
 {{- $username := $own.username | default $ext.username -}}
 {{- $secret := $own.existingSecret | default $ext.existingSecret -}}
 {{- $secretKey := $ext.existingSecretPasswordKey | default "redis-password" -}}
@@ -268,7 +275,7 @@ chart-wide redis.external values.
 - name: REDIS_HOST
   value: {{ required "redis.external.host is required when stateMirror.backend=redis and no redis.external.sentinelHosts are given" $ext.host | quote }}
 - name: REDIS_PORT
-  value: {{ $ext.port | quote }}
+  value: {{ $ext.port | default 6379 | quote }}
 {{- end }}
 {{- if $username }}
 - name: REDIS_USERNAME
@@ -292,7 +299,7 @@ chart-wide redis.external values.
       name: {{ $ext.existingSentinelSecret }}
       key: {{ $ext.existingSentinelSecretPasswordKey | default "redis-password" }}
 {{- end }}
-{{- if $root.Values.redis.tls.enabled }}
+{{- if ((($root.Values.redis | default dict).tls | default dict).enabled) }}
 - name: REDIS_USE_TLS
   value: "true"
 - name: REDIS_CA_CERT
@@ -345,7 +352,7 @@ backend, the Kubernetes API token. Argument: root.
   mountPath: /var/run/secrets/kubernetes.io/serviceaccount
   readOnly: true
 {{- end }}
-{{- if and (eq .Values.stateMirror.backend "redis") .Values.redis.tls.enabled }}
+{{- if and (eq .Values.stateMirror.backend "redis") ((.Values.redis | default dict).tls | default dict).enabled }}
 - name: redis-tls
   mountPath: /opt/ufm/redis-tls
   readOnly: true
@@ -395,6 +402,8 @@ name, k8sName, plugin.
     {{- include "ufm-plugin.stateMirror.env" . | nindent 4 }}
     - name: STATE_MIRROR_METRICS_PORT
       value: {{ $sm.metricsPort | quote }}
+    - name: STATE_MIRROR_SHUTDOWN_SECONDS
+      value: {{ sub ((.plugin.stateMirror | default dict).terminationGracePeriodSeconds | default 30) 2 | quote }}
     - name: POD_UID
       valueFrom:
         fieldRef:

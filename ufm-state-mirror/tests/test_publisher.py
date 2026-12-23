@@ -838,6 +838,69 @@ class TestSqliteSnapshotOfAReplacedPod:
         assert self._value(any_store.get(key)[0], tmp_path) == "new"
 
 
+@pytest.mark.skipif(not shutil.which("helm"), reason="requires Helm to render the plugin chart")
+def test_chart_rename_and_rollback_keep_the_latest_body(tmp_path, any_store):
+    import subprocess
+    from pathlib import Path
+
+    import yaml
+
+    chart = Path(__file__).resolve().parents[2] / "ufm-plugin-helm-template"
+    for index, filename in enumerate(["old.ini", "new.ini", "old.ini"]):
+        entry = {
+            "image": "busybox",
+            "tag": "1.36",
+            "publishers": [{"name": "settings", "path": f"/config/{filename}", "handler": "blob"}],
+        }
+        rendered = subprocess.check_output(
+            [
+                "helm",
+                "template",
+                "test",
+                str(chart),
+                "-s",
+                "templates/plugin-state-mirror-classifier.yaml",
+                "--set",
+                "stateMirror.deploymentId=fabric-a,stateMirror.image.tag=test",
+                "--set-json",
+                "plugins.entries.ndt=" + json.dumps(entry),
+            ]
+        )
+        doc = yaml.safe_load(yaml.safe_load(rendered)["data"]["state_mirror.yaml"])
+        volume = tmp_path / str(index)
+        volume.mkdir()
+        export = doc["exports"][0]
+        assert export["source"] == f"/config/{filename}"
+        target = volume / filename
+        export["source"] = str(target)
+        classifier = Classifier.from_dict(doc)
+        key = "ufm:fabric-a:owner:plugin:ndt:settings:file"
+        assert classifier.entries[0].redis_key == key
+        if index:
+            assert restore.run(classifier, any_store, UFM_VERSION) == 0
+            assert target.read_bytes() == (b"initial" if index == 1 else b"latest")
+            assert target.stat().st_mode & 0o777 == 0o640
+        if index < 2:
+            target.write_bytes(b"initial" if index == 0 else b"latest")
+            target.chmod(0o640)
+        clock = Clock()
+        publisher = Publisher(
+            classifier,
+            any_store,
+            ufm_version=UFM_VERSION,
+            written_by="test",
+            monotonic=clock,
+            delete_grace_s=10,
+        )
+        mirror = Mirror(classifier, any_store, UFM_VERSION, "test", publisher=publisher)
+        assert mirror._start_publisher()
+        assert mirror.full_scan().succeeded
+        assert mirror._sweep_unlisted().succeeded
+        clock.now += 11
+        assert mirror.full_scan().succeeded
+        assert any_store.get(key)[0] == target.read_bytes()
+
+
 class TestRestoreOfAMemberThatMovedAndKeptItsKey:
     """An upgrade moves a member to another path and keeps its ``key``."""
 

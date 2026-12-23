@@ -7,7 +7,7 @@ separating one owner from another on this backend is not possible (design
 Mode A). The Redis/Valkey backend needs none of this: it is separated by ACL
 users.
 */ -}}
-{{- if eq .Values.stateMirror.backend "configmap" }}
+{{- if and (include "ufm-plugin.anyStateSharing" .) (eq (.Values.stateMirror | default dict).backend "configmap") }}
 {{- $ufmFullname := .Values.ufmFullname }}
 {{- $namespace := include "ufm-plugin.namespace" . }}
 {{- range $name := .Values.plugins.entries | keys | sortAlpha }}
