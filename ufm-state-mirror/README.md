@@ -912,8 +912,10 @@ isolated (that needs per-owner Redis ACL users).
 On SIGTERM the running sidecar checks its publisher epoch, drains queued events
 without rate limiting, scans the filesystem once more and commits the manifests.
 Check the sidecar log for `final scan and publication complete`. A fenced writer
-skips publication. If startup has not completed, the backend is down, or time
-runs out, the sidecar exits unsuccessfully and the last write may be absent.
+skips publication. If any manifest write is still pending after the final scan,
+the sidecar logs the affected exports and exits unsuccessfully. This includes
+manifests that should clear the file list of a removed export. An incomplete
+startup, backend outage or timeout can also leave the last write unpublished.
 Allow enough pod termination time for both the application and the sidecar.
 Only writes visible before the final scan and successfully published are
 expected to survive replacement.

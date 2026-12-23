@@ -547,6 +547,22 @@ class TestRemove:
         assert 'export="certs"' not in render_metrics(sidecar.state)
         assert sidecar.publisher._retired == {}
 
+    def test_shutdown_fails_if_removed_export_still_lists_files(self, any_store, tree, monkeypatch):
+        conf = _export(tree, "conf", [BLOB_A])
+        certs = _export(tree, "certs", [CERT])
+        sidecar = Sidecar(tree, any_store, _doc(tree, [conf, certs])).start()
+        write = any_store.put_if_unchanged
+
+        def refuse_retirement(key, *args, **kwargs):
+            if key == keys.manifest_key("fabric-a", "ufm", "certs"):
+                return False
+            return write(key, *args, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", refuse_retirement)
+        assert sidecar.reload(_doc(tree, [conf]))
+        assert not sidecar.mirror._final_scan()
+        assert sidecar.files("certs") == ["web.crt"]
+
     def test_export_added_again_is_published_again(self, any_store, tree):
         both = _doc(tree, [_export(tree, "conf", [BLOB_A]), _export(tree, "certs", [CERT])])
         sidecar = Sidecar(tree, any_store, both).start()

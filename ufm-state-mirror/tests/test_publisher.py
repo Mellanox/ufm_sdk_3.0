@@ -426,7 +426,42 @@ class TestEpoch:
         assert sidecar.publisher.epoch == 1
 
 
+def _advance_manifest(store):
+    """Change the stored manifest without taking the publisher's epoch."""
+    body, _ = store.get(MANIFEST_KEY)
+    manifest = Manifest.from_body(body, MANIFEST_KEY)
+    manifest.revision = 5
+    body = manifest.to_body()
+    meta = wire.build_meta(body, "export_manifest", UFM_VERSION, "t", identity=UFM)
+    store.put(MANIFEST_KEY, body, meta)
+
+
 class TestShutdown:
+    def test_refused_final_manifest_fails_shutdown(self, any_store, tree, caplog):
+        pod = Sidecar(tree, any_store).start()
+        _advance_manifest(any_store)
+        # Only the final scan sees this change. There is no next cycle to retry.
+        (tree / "a.conf").write_bytes(b"two")
+
+        caplog.set_level("INFO")
+        assert not pod.mirror._final_scan()
+        assert not pod.publisher.fenced
+        assert pod.manifest().revision == 5
+        assert pod.manifest().files["a.conf"].hash == wire.content_hash(b"one")
+        assert "final publication incomplete (pending manifests: conf)" in caplog.text
+        assert "final scan and publication complete" not in caplog.text
+
+    def test_final_scan_retries_a_manifest_refused_during_drain(self, any_store, tree):
+        pod = Sidecar(tree, any_store).start()
+        _advance_manifest(any_store)
+        (tree / "a.conf").write_bytes(b"two")
+        pod.mirror._mark_dirty(pod.classifier.entries[0])
+
+        assert pod.mirror._final_scan()
+        manifest = pod.manifest()
+        assert manifest.revision == 6
+        assert manifest.files["a.conf"].hash == wire.content_hash(b"two")
+
     def test_final_scan_publishes_a_last_write_and_an_observed_delete(
         self, any_store, tree, monkeypatch
     ):
@@ -546,13 +581,7 @@ class TestStalePublisher:
 
     def test_refused_write_with_the_current_epoch_is_retried(self, any_store, tree):
         sidecar = Sidecar(tree, any_store).start()
-        # The stored manifest is not the one the publisher last saw, while it
-        # still holds the newest epoch.
-        body, meta = any_store.get(MANIFEST_KEY)
-        other = Manifest.from_body(body, MANIFEST_KEY)
-        other.revision = 5
-        again = wire.build_meta(other.to_body(), "export_manifest", UFM_VERSION, "t", identity=UFM)
-        any_store.put(MANIFEST_KEY, other.to_body(), again)
+        _advance_manifest(any_store)
 
         (tree / "a.conf").write_bytes(b"two")
         sidecar.mirror._mark_dirty(sidecar.classifier.entries[0])

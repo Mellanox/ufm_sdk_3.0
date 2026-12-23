@@ -1418,6 +1418,16 @@ class Mirror:
                 return False
             self.drain_once(now=time.monotonic(), rate_limited=False)
             result = self.full_scan()
+            # A refused conditional write can leave a manifest pending without
+            # a scan failure. At shutdown there is no next cycle to retry it.
+            pending = self._publisher.pending_manifests() if self._publisher is not None else []
+            if pending:
+                log.error(
+                    "shutdown: final publication incomplete (pending manifests: %s), "
+                    "verify the last backup",
+                    ", ".join(pending),
+                )
+                return False
             if result.succeeded and not self._fenced():
                 log.info("shutdown: final scan and publication complete")
                 return True

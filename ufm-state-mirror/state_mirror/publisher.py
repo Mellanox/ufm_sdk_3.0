@@ -1505,6 +1505,15 @@ class Publisher:
                 # The record only grows while a pod lives, so the union is safe.
                 state.restored = (state.restored or set()) | set(manifest.restored_keys)
 
+    def pending_manifests(self) -> list[str]:
+        """Exports whose latest manifest still needs a successful write."""
+        return sorted(
+            name
+            for exports in (self._exports, self._retired)
+            for name, state in exports.items()
+            if state.dirty
+        )
+
     def can_flush(self) -> bool:
         """Confirm the epoch before writing even the first body on shutdown."""
         return self.started and not self.fenced and not self._check_fence()
