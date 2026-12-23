@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import sqlite3
 import threading
 import time
@@ -88,6 +89,30 @@ def _reason(exc: BaseException) -> str:
     return getattr(exc, "reason", None) or classify_redis_error(exc)
 
 
+class Shutdown:
+    """Request a final reconcile without taking locks from a signal handler."""
+
+    def __init__(self):
+        self.requested = False
+
+    def install(self, seconds: int) -> None:
+        if seconds < 1:
+            raise ValueError("STATE_MIRROR_SHUTDOWN_SECONDS must be positive")
+
+        def request(signum, frame):
+            if not self.requested:
+                self.requested = True
+                # Bound even an in-flight backend call. Repeated SIGTERM must
+                # never extend the budget or initiate a second final scan.
+                signal.alarm(seconds)
+
+        def expired(signum, frame):
+            raise SystemExit("StateMirror shutdown deadline exceeded, final backup unconfirmed")
+
+        signal.signal(signal.SIGALRM, expired)
+        signal.signal(signal.SIGTERM, request)
+
+
 class Mirror:
     def __init__(
         self,
@@ -102,7 +127,9 @@ class Mirror:
         reload_check_interval_s: float = DEFAULT_CHECK_INTERVAL_S,
         claims: Claims | None = None,
         subscriber: Subscriber | None = None,
+        shutdown: Shutdown | None = None,
     ):
+        self.shutdown = shutdown or Shutdown()
         self.store = store
         # Set for a version 2 classifier: keeps the views of its imports up to
         # date in its own thread. The mirror only tells it about a reload.
@@ -1359,8 +1386,8 @@ class Mirror:
         scan_interval_s: float = 60.0,
         poll_interval_s: float = 0.5,
         startup_retry_s: float = 2.0,
-    ) -> None:
-        """Run the mirror loop until the process is killed.
+    ) -> bool:
+        """Run until shutdown and report whether the final publication succeeded.
 
         ``scan_interval_s`` (default 60s) is how often the periodic full scan
         reconciles anything the watch events missed. ``poll_interval_s`` (default
@@ -1370,21 +1397,51 @@ class Mirror:
         """
         token = mirror_heartbeat.set(self.state.heartbeat)
         try:
-            self._run(scan_interval_s, poll_interval_s, startup_retry_s)
+            return self._run(scan_interval_s, poll_interval_s, startup_retry_s)
         finally:
             mirror_heartbeat.reset(token)
 
-    def _run(self, scan_interval_s: float, poll_interval_s: float, startup_retry_s: float) -> None:
-        while not self.startup_once():
+    def _wait(self, seconds: float) -> None:
+        # Event.set() can deadlock if SIGTERM interrupts Event.wait() with
+        # its lock held. Check the flag during long startup retry sleeps.
+        while not self.shutdown.requested:
+            interval = min(0.5, seconds)
+            if self._wakeup.wait(timeout=interval) or seconds <= interval:
+                break
+            seconds -= interval
+        self._wakeup.clear()
+
+    def _final_scan(self) -> bool:
+        try:
+            if self._publisher is not None and not self._publisher.can_flush():
+                log.warning("shutdown: no active publisher epoch, skipping final writes")
+                return False
+            self.drain_once(now=time.monotonic(), rate_limited=False)
+            result = self.full_scan()
+            if result.succeeded and not self._fenced():
+                log.info("shutdown: final scan and publication complete")
+                return True
+            log.error("shutdown: final publication incomplete, verify the last backup")
+        except Exception:
+            log.exception("shutdown: could not confirm final publication")
+        return False
+
+    def _run(self, scan_interval_s: float, poll_interval_s: float, startup_retry_s: float) -> bool:
+        while not self.shutdown.requested:
+            if self.startup_once():
+                break
             log.error("startup reconcile incomplete; retrying in %.1fs", startup_retry_s)
-            self._wakeup.wait(timeout=startup_retry_s)
-            self._wakeup.clear()
+            self._wait(startup_retry_s)
+        else:
+            log.warning("shutdown during startup, skipping final writes")
+            return False
         log.info("startup reconcile complete; sidecar ready")
         last_scan = time.monotonic()
-        while True:
+        while not self.shutdown.requested:
             try:
-                self._wakeup.wait(timeout=poll_interval_s)
-                self._wakeup.clear()
+                self._wait(poll_interval_s)
+                if self.shutdown.requested:
+                    break
                 now = time.monotonic()
                 if self.check_watching(now=now):
                     # Whatever changed while no observer ran, and is still on disk.
@@ -1407,6 +1464,7 @@ class Mirror:
                 self.state.tick(dirty_depth=dirty_depth, pending_deletes=pending)
             except Exception:
                 log.exception("mirror loop iteration failed; retrying")
+        return self._final_scan()
 
 
 INVENTORY_RETRY_S = 30.0
@@ -1437,19 +1495,25 @@ def _inventory_until_done(
             log.exception(
                 "could not make the inventory of old keys; retrying in %.0f s", INVENTORY_RETRY_S
             )
-            sleep(INVENTORY_RETRY_S)
+            if stop is None:
+                sleep(INVENTORY_RETRY_S)
+            else:
+                stop.wait(INVENTORY_RETRY_S)
             continue
         if made is not None:
             state.set_legacy_uncovered_keys(made.uncovered)
         return
 
 
-def _start_inventory(state: HealthState, classifier: Classifier, store) -> None:
+def _start_inventory(
+    state: HealthState, classifier: Classifier, store, stop: threading.Event
+) -> None:
     if not inventory.applies(classifier):
         return
     threading.Thread(
         target=_inventory_until_done,
         args=(state, classifier, store),
+        kwargs={"stop": stop},
         name="state-mirror-inventory",
         daemon=True,
     ).start()
@@ -1475,12 +1539,16 @@ def main() -> int:
         "on",
     )
     state = HealthState(allow_poll_only=allow_poll_only)
-    HealthServer(state, port=port).start()
+    shutdown = Shutdown()
+    shutdown.install(int(os.environ.get("STATE_MIRROR_SHUTDOWN_SECONDS", "28")))
+    inventory_stop = threading.Event()
+    health_server = HealthServer(state, port=port)
+    health_server.start()
     try:
         classifier_file, classifier = ClassifierFile.load(classifier_path)
         store = build_store(backend_from_env())
         publisher = None
-        _start_inventory(state, classifier, store)
+        _start_inventory(state, classifier, store, inventory_stop)
         claimant = default_claimant(classifier)
         warn_if_default_claimant(classifier)
         claims = Claims.for_classifier(
@@ -1520,6 +1588,7 @@ def main() -> int:
             publisher=publisher,
             claims=claims,
             subscriber=subscriber,
+            shutdown=shutdown,
             classifier_file=classifier_file,
             reload_check_interval_s=float(
                 os.environ.get("STATE_MIRROR_RELOAD_CHECK_SECONDS", DEFAULT_CHECK_INTERVAL_S)
@@ -1532,8 +1601,17 @@ def main() -> int:
         subscriber.start()
         if listener is not None:
             listener.start()
-    mirror.run_forever()
-    return 0
+    succeeded = mirror.run_forever()
+    inventory_stop.set()
+    if listener is not None:
+        listener.stop(timeout=0)
+    if subscriber is not None:
+        subscriber.stop(timeout=0)
+    if mirror._observer is not None:
+        mirror._cleanup_observer(mirror._observer)
+    health_server.stop()
+    signal.alarm(0)
+    return 0 if succeeded else 1
 
 
 if __name__ == "__main__":

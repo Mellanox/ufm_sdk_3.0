@@ -767,6 +767,7 @@ exports:
 | `STATE_MIRROR_ALLOW_POLL_ONLY` | `false` | Internal unsupported escape hatch: permit readiness without watchdog after a clean reconcile; emits warnings and metrics. |
 | `STATE_MIRROR_RELOAD_CHECK_SECONDS` | `5` | How often the classifier file is read to find a change. |
 | `STATE_MIRROR_CLAIMANT` | `unset/<owner>` | Who holds this sidecar's ownership claims: `<namespace>/<Helm release>/<workload>`. Must be the same after a pod restart and different for a second install. |
+| `STATE_MIRROR_SHUTDOWN_SECONDS` | `28` | Positive timeout in seconds from SIGTERM through final publication and cleanup. The plugin chart sets it to the pod grace period minus two seconds. |
 | `STATE_MIRROR_DELETE_GRACE_SECONDS` | `10` | Time between a file leaving its export manifest and the delete of its stored body. |
 | `STATE_MIRROR_IMPORT_POLL_SECONDS` | `2` | How often the manifest of each import is read to find a change. |
 | `STATE_MIRROR_IMPORT_RECONCILE_SECONDS` | `60` | How often every file of each view is compared with its manifest. |
@@ -905,6 +906,17 @@ value would not have been applied.
 rewrite the body. The checks keep a root restore from being the way to plant a
 setuid file or to hand a file to another user; they do not make owners
 isolated (that needs per-owner Redis ACL users).
+
+## Shutdown
+
+On SIGTERM the running sidecar checks its publisher epoch, drains queued events
+without rate limiting, scans the filesystem once more and commits the manifests.
+Check the sidecar log for `final scan and publication complete`. A fenced writer
+skips publication. If startup has not completed, the backend is down, or time
+runs out, the sidecar exits unsuccessfully and the last write may be absent.
+Allow enough pod termination time for both the application and the sidecar.
+Only writes visible before the final scan and successfully published are
+expected to survive replacement.
 
 ## Development
 

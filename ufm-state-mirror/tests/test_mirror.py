@@ -147,6 +147,33 @@ def test_slow_directory_outage_only_mirror_calls_keep_loop_alive(tmp_path, monke
     mirror.run_forever()
 
 
+def test_sigterm_requests_shutdown_and_bounds_stalled_work():
+    import subprocess
+    import sys
+
+    # Isolate the process-wide signal handlers and alarm from pytest.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os, signal, time
+from state_mirror.mirror import Shutdown
+stop = Shutdown()
+stop.install(1)
+os.kill(os.getpid(), signal.SIGTERM)
+assert stop.requested
+time.sleep(5)
+""",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=4,
+    )
+    assert result.returncode == 1
+    assert "shutdown deadline exceeded" in result.stderr
+
+
 class TestQueueBounds:
     def test_dirty_queue_is_bounded_by_entries(self, fake_redis, tmp_path):
         m = _mirror(_blob_classifier(tmp_path / "o.conf"), fake_redis)

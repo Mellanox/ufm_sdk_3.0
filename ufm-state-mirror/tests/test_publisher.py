@@ -426,6 +426,57 @@ class TestEpoch:
         assert sidecar.publisher.epoch == 1
 
 
+class TestShutdown:
+    def test_final_scan_publishes_a_last_write_and_an_observed_delete(
+        self, any_store, tree, monkeypatch
+    ):
+        pod = Sidecar(tree, any_store).start()
+        mirror = pod.mirror
+        monkeypatch.setattr(mirror, "startup_once", lambda: True)
+
+        def terminate(timeout):
+            (tree / "a.conf").write_bytes(b"last")
+            pod.delete("tree/x")
+            mirror.shutdown.requested = True
+
+        monkeypatch.setattr(mirror._wakeup, "wait", terminate)
+        assert mirror.run_forever()
+        assert "tree/x" not in pod.manifest().files
+        (tree / "a.conf").unlink()
+        assert restore.run(pod.classifier, any_store, UFM_VERSION) == 0
+        assert (tree / "a.conf").read_bytes() == b"last"
+
+    def test_replacement_fences_the_final_scan(self, any_store, tree):
+        old = Sidecar(tree, any_store).start()
+        (tree / "a.conf").write_bytes(b"new")
+        Sidecar(tree, any_store, pod_uid="replacement").start()
+        (tree / "a.conf").write_bytes(b"stale")
+        assert not old.mirror._final_scan()
+        assert old.publisher.fenced
+        assert any_store.get(PREFIX + "conf:a.conf")[0] == b"new"
+
+    def test_unreachable_backend_fails_final_scan(self, any_store, tree, monkeypatch, caplog):
+        pod = Sidecar(tree, any_store).start()
+
+        def unavailable(key):
+            raise ConnectionError("unavailable")
+
+        monkeypatch.setattr(any_store, "get", unavailable)
+        assert not pod.mirror._final_scan()
+        assert "could not confirm final publication" in caplog.text
+
+    def test_shutdown_during_startup_does_not_start_a_writer(self, any_store, tree, monkeypatch):
+        pod = Sidecar(tree, any_store)
+
+        def failed_start():
+            pod.mirror.shutdown.requested = True
+            return False
+
+        monkeypatch.setattr(pod.mirror, "startup_once", failed_start)
+        assert not pod.mirror.run_forever()
+        assert any_store.get(RECORD_KEY) is None
+
+
 class TestStalePublisher:
     def test_first_publisher_is_fenced_by_a_second_one(self, any_store, tree, tmp_path):
         old = Sidecar(tree, any_store, pod_uid="pod-old").start()
