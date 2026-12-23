@@ -36,9 +36,10 @@ import uuid
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
-from state_mirror import keys, wire
+from state_mirror import identity, inventory, keys, wire
 from state_mirror.backends import Backend, backend_from_env, build_store
 from state_mirror.classifier import Classifier, Entry
+from state_mirror.index import default_claimant
 from state_mirror.k8s_client import configmap_api_from_env, detect_namespace
 from state_mirror.logconfig import setup_logging
 from state_mirror.store import Store
@@ -628,6 +629,30 @@ def _validate_committed_authority(
         return
 
 
+def _check_sharing(
+    classifier: Classifier,
+    store: Store,
+    configmaps: ConfigMapApi,
+    report_configmap: Optional[str],
+    fail_on_uncovered: bool,
+    claimant: str,
+) -> None:
+    """The two checks of a version 2 classifier, before anything is changed.
+
+    A different deployment ID than the sidecar last started with, and the old
+    keys that no export takes over. Both raise, and the running pod is untouched.
+    """
+    if classifier.identity is not None:
+        identity.check(store, claimant, classifier.identity)
+    inventory.run(
+        classifier,
+        store,
+        report_configmap=report_configmap,
+        configmaps=configmaps,
+        fail_on_uncovered=fail_on_uncovered,
+    )
+
+
 def preflight(
     *,
     classifier: Classifier,
@@ -638,6 +663,9 @@ def preflight(
     store: Store,
     configmaps: ConfigMapApi,
     operation_id: Optional[str] = None,
+    report_configmap: Optional[str] = None,
+    fail_on_uncovered: bool = False,
+    claimant: str = "",
 ) -> Optional[UpgradeTransaction]:
     target_version = _validated_version(target_version, "target")
     if handoff_configmap == source_gv_configmap:
@@ -645,6 +673,7 @@ def preflight(
     store.probe()
     validate_path_ownership(classifier)
     paths = preserve_paths(classifier)
+    _check_sharing(classifier, store, configmaps, report_configmap, fail_on_uncovered, claimant)
 
     manifest = load_manifest(store)
     _validate_committed_authority(configmaps, handoff_configmap, manifest)
@@ -945,6 +974,17 @@ def _parser() -> argparse.ArgumentParser:
     pre.add_argument("--handoff-configmap", required=True)
     pre.add_argument("--source-gv-configmap", required=True)
     pre.add_argument("--source-gv-key", required=True)
+    pre.add_argument(
+        "--migration-report-configmap",
+        default=os.environ.get(inventory.REPORT_CONFIGMAP_ENV),
+        help="ConfigMap that receives the inventory of old keys",
+    )
+    pre.add_argument(
+        "--fail-on-uncovered",
+        action="store_true",
+        default=inventory.fail_on_uncovered_from_env(),
+        help="fail when an old key is taken over by no export",
+    )
     subparsers.add_parser("commit")
     return parser
 
@@ -964,6 +1004,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 source_gv_key=args.source_gv_key,
                 store=store,
                 configmaps=api,
+                report_configmap=args.migration_report_configmap,
+                fail_on_uncovered=args.fail_on_uncovered,
+                claimant=default_claimant(classifier),
             )
         else:
             namespace = detect_namespace()
