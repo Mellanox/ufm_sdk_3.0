@@ -213,10 +213,71 @@ was published (`STATE_MIRROR_RESTORE_OWNERS` limits the owners); an imported fil
 gets the recorded mode, or `fileMode`. Set `fileMode` when the plugin runs as
 another user than the sidecar and the owner's files are not world-readable.
 
-**Not in this chart yet.** The ServiceAccount, Role and Redis user for the
-backend are added by the RBAC step; until then the ConfigMap backend needs a
-Role granted by the cluster admin. Strict validation (overlapping paths, an
-unknown import) comes with the validation step.
+**Access to the cluster (ConfigMap backend).** Each plugin that uses state
+sharing gets its own ServiceAccount, Role and RoleBinding, named like the
+classifier ConfigMap. The Role covers `configmaps` only (no Secrets, no Pods);
+`watch` is added only when the plugin has subscribers. The pod sets
+`automountServiceAccountToken: false` and the token is projected into the
+`state-mirror-restore` and `state-mirror` containers only: the plugin container
+and the plugin's own init container have no token file. **A Role cannot be
+narrowed to the plugin's own objects** (the engine creates ConfigMaps whose names
+are not known at install time), so on this backend the plugins and UFM of one
+namespace can write each other's state objects; the separation between owners is
+by convention (Mode A, decided 2026-12-08). Use the Redis/Valkey backend when
+owners must be kept apart.
+
+**Redis/Valkey backend.** No ServiceAccount and no Role are rendered; the pod
+still sets `automountServiceAccountToken: false`. The account comes from
+`redis.external.username` and `redis.external.existingSecret` (and
+`sentinelUsername` for Sentinel), or per plugin from
+`plugins.entries.<name>.stateMirror.redis.{username,existingSecret,existingSecretPasswordKey}`,
+which win over the chart-wide values. With one ACL user per owner, Redis refuses
+a write outside the owner's prefix. An example for a plugin `ndt` that imports
+the UFM export `opensm` (deployment ID `fabric-a`). **It is built from the
+engine's code and has not been tried on a Redis/Valkey yet**; check it with
+`ACL DRYRUN` before you rely on it:
+
+```
+ACL SETUSER ufm-plugin-ndt on >PASSWORD resetkeys resetchannels -@all \
+  ~ufm:fabric-a:owner:plugin:ndt:* \
+  %RW~ufm:fabric-a:state-mirror:index  %RW~ufm:fabric-a:state-mirror:index:meta \
+  %R~ufm:fabric-a:owner:ufm:state-mirror:manifest:opensm \
+  %R~ufm:fabric-a:owner:ufm:state-mirror:manifest:opensm:meta \
+  %R~ufm:fabric-a:owner:ufm:opensm:* \
+  %RW~ufm:state-mirror:identity:CLAIMANT_HASH* \
+  &ufm:fabric-a:owner:plugin:ndt:state-mirror:events \
+  &ufm:fabric-a:owner:ufm:state-mirror:events \
+  +get +set +del +eval +scan +ping +multi +exec +discard \
+  +subscribe +unsubscribe +publish +auth +hello +client|setinfo
+```
+
+- `CLAIMANT_HASH` is the first 16 hex digits of the SHA-256 of the claimant,
+  `<namespace>/<release>/<ufmFullname>-plugin-<k8s name>` (the value of
+  `STATE_MIRROR_CLAIMANT` in the pod). The record it names is how a changed
+  deployment ID is noticed. The restore container reads it, so without the
+  permission the pod stays in its init phase; the sidecar only logs a refused
+  write.
+- Every object is a body key and its `:meta` key. The body pattern
+  `...:opensm:*` covers both; the index and the manifest are named twice, exactly,
+  so that an export whose name starts with `opensm` is not opened by a wildcard.
+- `-@all` and then a list of commands, never a category: `+@write` would allow
+  `FLUSHDB`. The list is what the engine calls: `GET`, `SET`, `DEL` (inside
+  `MULTI`/`EXEC`), `EVAL` (a conditional write; it also calls `GET`, `SET` and
+  `PUBLISH`, checked against the same user), `SCAN` (never `KEYS`), `PING`, the
+  channel commands, and the connection setup of the client.
+- With Sentinel the Sentinel account is separate (`sentinelUsername`); it needs
+  `+sentinel|get-master-addr-by-name +ping +auth +hello`.
+- `%R~` and `%RW~` key rules need Redis 7.0 or a Valkey that has them.
+- A user that may `SCAN` sees the key names of every owner: an ACL hides values,
+  not names.
+- UFM's user needs the same for its own prefix (see the UFM chart README).
+
+The ACL, and the refusals it should give (a plugin user writing under
+`ufm:<id>:owner:ufm:`, UFM's user writing under a plugin's prefix, `FLUSHDB`,
+`KEYS`, `CONFIG`), are part of the cluster run of the milestone.
+
+**Validation.** Strict checks of the values (overlapping paths, an unknown
+import) come with the validation step.
 
 ## Incremental upgrades
 
