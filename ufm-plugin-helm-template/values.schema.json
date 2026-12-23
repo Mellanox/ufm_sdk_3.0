@@ -161,8 +161,7 @@
                   "additionalProperties": false,
                   "required": [
                     "name",
-                    "export",
-                    "mountPath"
+                    "export"
                   ],
                   "properties": {
                     "name": {
@@ -187,8 +186,7 @@
                       }
                     },
                     "mountPath": {
-                      "type": "string",
-                      "pattern": "^/[^\\s]*$"
+                      "type": "string"
                     },
                     "required": {
                       "type": "boolean"
@@ -204,6 +202,11 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                  "terminationGracePeriodSeconds": {
+                    "type": "integer",
+                    "minimum": 3,
+                    "description": "Pod shutdown grace in seconds. StateMirror reserves two seconds for exit."
+                  },
                   "classifierConfigMap": {
                     "type": "string"
                   },

@@ -306,8 +306,8 @@ class BaseHandler:
         if not path_exists(self.entry.path):
             log.debug("mirror: %s does not exist yet, skipping", self.entry.path)
             return MirrorResult()
-        body, mode = self._read_file_and_mode(self.entry.path)
-        sent = self._ship(self.entry.redis_key, body, self.entry.path, mode=mode)
+        body, status = self._read_file_and_status(self.entry.path)
+        sent = self._ship(self.entry.redis_key, body, self.entry.path, status=status)
         if sent:
             log.info(
                 "mirror: shipped %s (%d bytes) -> %s",
@@ -361,25 +361,29 @@ class BaseHandler:
         body: bytes,
         fs_path: str,
         child: Optional[str] = None,
-        mode: Optional[int] = None,
+        status: Optional[os.stat_result] = None,
     ) -> bool:
         """Write ``body`` if it changed and report the file to the publisher.
 
-        ``child`` is the path below a directory entry. ``mode`` is the
-        permission bits of the file ``body`` was read from, when the caller
-        took them from the descriptor it read. Returns whether a body was
+        ``child`` is the path below a directory entry. ``status`` is the
+        ``fstat`` of the descriptor ``body`` was read from, so the mode and
+        owner describe the same file as the body even when the path is
+        removed or replaced after the read. Returns whether a body was
         written. The file is reported whether or not it changed, so the export
         manifest lists every file that is in the backend.
         """
         if self.publication is None:
             return self._push_if_changed(key, body)
-        # A single file is read through a symlink, so its mode and owner are
-        # taken through the symlink too: the link's own say nothing about the
-        # file. A directory child is never a symlink.
-        status = os.stat(fs_path) if child is None else os.lstat(fs_path)
-        if mode is None:
-            # No descriptor to ask (a SQLite snapshot is taken by path).
-            mode = stat.S_IMODE(status.st_mode)
+        if status is None:
+            # No descriptor to ask (a SQLite snapshot is taken by path). A
+            # single file is read through a symlink, so its mode and owner are
+            # taken through the symlink too: the link's own say nothing about
+            # the file.
+            status = os.stat(fs_path)
+        mode = stat.S_IMODE(status.st_mode)
+        if mode & ~restore_owner.MAX_MODE:
+            log.warning("publishing %s without special permission bits (mode %#o)", fs_path, mode)
+            mode &= restore_owner.MAX_MODE
         file = PublishedFile(
             export=self.entry.export,
             path=self.export_path_of(child),
@@ -400,16 +404,16 @@ class BaseHandler:
         if not child:
             return ()
         parts = os.path.dirname(child).split(os.sep)
+        # "." is the member directory itself: restore creates it too.
+        rels = ["."] + [os.sep.join(parts[:i]) for i in range(1, len(parts) + 1) if parts[i - 1]]
         found = []
-        for i in range(1, len(parts) + 1):
-            rel = os.sep.join(parts[:i])
-            if not rel:
-                continue
-            try:
-                info = os.lstat(os.path.join(self.entry.path, rel))
-            except OSError:
-                return ()
-            found.append((rel, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid))
+        for rel in rels:
+            # An error fails the publication of the child, so the modes and
+            # owners already stored are not replaced by none.
+            info = os.lstat(os.path.join(self.entry.path, rel))
+            # Only the permission bits: a volume with fsGroup has setgid
+            # directories, and restore refuses any bit above 0o777.
+            found.append((rel, stat.S_IMODE(info.st_mode) & 0o777, info.st_uid, info.st_gid))
         return tuple(found)
 
     def export_path_of(self, child: Optional[str] = None) -> str:
@@ -526,6 +530,8 @@ class BaseHandler:
         or a chown, or after a member was renamed and kept its key) is written
         again, so the two never disagree.
         """
+        if meta.handler != self.entry.handler.value:
+            return False
         return (meta.identity, meta.export, meta.path, meta.mode, meta.uid, meta.gid) == (
             self.identity,
             file.export,
@@ -563,16 +569,16 @@ class BaseHandler:
         self.store.put(key, body, meta)
 
     @staticmethod
-    def _read_file_and_mode(path: str) -> tuple[bytes, int]:
-        """Content and permission bits of ``path``, from one open descriptor.
+    def _read_file_and_status(path: str) -> tuple[bytes, os.stat_result]:
+        """Content and ``fstat`` of ``path``, from one open descriptor.
 
         Both describe the same file even when ``path`` is a symlink, or is
-        replaced while it is read.
+        replaced or removed while it is read.
         """
         try:
             with open(path, "rb") as f:
-                mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
-                return f.read(), mode
+                status = os.fstat(f.fileno())
+                return f.read(), status
         except OSError as exc:
             log.error("read of %s failed: %s", path, exc)
             raise
@@ -593,7 +599,10 @@ class BaseHandler:
         """
         directory = os.path.dirname(path)
         if directory:
-            os.makedirs(directory, exist_ok=True)
+            if meta and meta.identity and meta.identity.owner.startswith("plugin:"):
+                restore_owner.ensure_directory(directory)
+            else:
+                os.makedirs(directory, exist_ok=True)
         prev = BaseHandler._stat_or_none(path)
         recorded = restore_owner.NOTHING
         if meta is not None:
@@ -605,29 +614,32 @@ class BaseHandler:
         # The name does not contain the file's name, so a file whose name is
         # close to the filesystem's limit can still be written.
         tmp = os.path.join(directory, f".{secrets.token_hex(8)}.statemirror.tmp")
+        # The body is private until its mode and owner are set, and they are set
+        # on the temporary file, before the rename: an interrupted write never
+        # leaves a private body readable under ``path``. Without anything to
+        # apply, the file gets the default mode of the process, as before.
+        private = prev is not None or recorded is not restore_owner.NOTHING
         try:
             fd = os.open(
-                tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o666
+                tmp,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600 if private else 0o666,
             )
             with os.fdopen(fd, "wb") as f:
                 f.write(body)
                 f.flush()
                 os.fsync(f.fileno())
+                if prev is not None:
+                    # One that exists keeps the mode and owner on disk.
+                    BaseHandler._reapply_identity(f.fileno(), path, prev)
+                elif private:
+                    restore_owner.apply(f.fileno(), recorded, path, default_mode=0o644)
             os.replace(tmp, path)
         except OSError as exc:
             log.error("atomic write of %s failed: %s", path, exc)
             if os.path.lexists(tmp):
                 os.remove(tmp)
             raise
-        if prev is not None:
-            BaseHandler._reapply_identity(path, prev)
-        elif recorded is not restore_owner.NOTHING:
-            # A new file only; one that exists keeps the mode and owner on disk.
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            try:
-                restore_owner.apply(fd, recorded, path, default_mode=0o644)
-            finally:
-                os.close(fd)
 
     @staticmethod
     def _stat_or_none(path: str) -> Optional[os.stat_result]:
@@ -640,7 +652,7 @@ class BaseHandler:
             return None
 
     @staticmethod
-    def _reapply_identity(path: str, prev: os.stat_result) -> None:
+    def _reapply_identity(fd: int, path: str, prev: os.stat_result) -> None:
         """Restore the pre-existing owner/group/mode onto the freshly written file.
 
         Best-effort and guarded: ``chown`` needs root, so when not effectively
@@ -651,7 +663,7 @@ class BaseHandler:
         """
         mode = stat.S_IMODE(prev.st_mode)
         try:
-            os.chmod(path, mode)
+            os.fchmod(fd, mode)
         except OSError as exc:
             log.debug("chmod of %s to %o failed: %s", path, mode, exc)
         euid = os.geteuid() if hasattr(os, "geteuid") else -1
@@ -665,7 +677,7 @@ class BaseHandler:
             )
             return
         try:
-            os.chown(path, prev.st_uid, prev.st_gid)
+            os.fchown(fd, prev.st_uid, prev.st_gid)
         except OSError as exc:
             log.warning("chown of %s to %d:%d failed: %s", path, prev.st_uid, prev.st_gid, exc)
 

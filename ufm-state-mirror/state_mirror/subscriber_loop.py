@@ -37,10 +37,13 @@ recovers from it without a restart.
 kept per import in ``<view root>/.state-mirror/checkpoint/<import>.json``. It is
 on the volume of the view it describes: a restarted sidecar container finds
 both, and a new pod starts with neither. A manifest with a lower (epoch,
-revision) than the checkpoint is not applied. It is what an owner writes whose
-state in the backend was lost and started again; the view keeps the last good
-copy and the import reports ``stale_manifest`` until the view volume is
-replaced (a new pod).
+revision) than the checkpoint is not applied at once: it may come from an old
+copy of the owner that has not stopped yet. The view keeps the last good copy
+and the import reports ``stale_manifest``. When the manifest is still older
+after ``stale_reset_after_s`` (default 5 minutes), the owner's state in the
+backend was lost and it started again (the backend was flushed, or the owner
+was installed again): the import starts over from that manifest, as on its
+first check, and the checkpoint moves back to it.
 
 **Publication in flight.** The owner writes bodies first and the manifest after
 them, so a check can find a body that is newer than the manifest it read. The
@@ -88,6 +91,9 @@ log = logging.getLogger(__name__)
 
 DEFAULT_POLL_INTERVAL_S = 2.0
 DEFAULT_RECONCILE_INTERVAL_S = 60.0
+# How long a manifest older than the one applied is refused before the owner is
+# taken to have started again with an empty backend.
+DEFAULT_STALE_RESET_AFTER_S = 300.0
 
 CHECKPOINT_DIR = "checkpoint"
 CHECKPOINT_SCHEMA_VERSION = 1
@@ -192,6 +198,9 @@ class _State:
     # A full check was asked for (see wake); cleared when one starts.
     force_full: bool = False
     warned_in_flight: bool = False
+    # Monotonic time of the first of the checks in a row that found a manifest
+    # older than the one applied; None when the last check did not.
+    stale_since: Optional[float] = None
     # The import was removed or changed by a reload: its pass must not change
     # the view any more. ``changing`` is held while a pass changes the view.
     retired: bool = False
@@ -208,6 +217,7 @@ class Subscriber:
         *,
         poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
         reconcile_interval_s: float = DEFAULT_RECONCILE_INTERVAL_S,
+        stale_reset_after_s: float = DEFAULT_STALE_RESET_AFTER_S,
         monotonic: Callable[[], float] = time.monotonic,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
@@ -216,9 +226,12 @@ class Subscriber:
     ):
         if poll_interval_s <= 0 or reconcile_interval_s <= 0:
             raise ValueError("the poll and the reconcile interval must be positive")
+        if stale_reset_after_s < 0:
+            raise ValueError("the stale reset time cannot be negative")
         self._store = store
         self.poll_interval_s = poll_interval_s
         self.reconcile_interval_s = reconcile_interval_s
+        self.stale_reset_after_s = stale_reset_after_s
         self._monotonic = monotonic
         self._clock = clock
         self._sleep = sleep
@@ -431,13 +444,31 @@ class Subscriber:
             found = (manifest.epoch, manifest.revision)
             applied = state.status.applied
             if applied is not None and found < applied:
-                raise ImportFailed(
+                now = self._monotonic()
+                if state.stale_since is None:
+                    state.stale_since = now
+                if now - state.stale_since < self.stale_reset_after_s:
+                    raise ImportFailed(
+                        imported.name,
+                        REASON_STALE_MANIFEST,
+                        f"the manifest has revision {manifest.revision} "
+                        f"(epoch {manifest.epoch}), older than revision {applied[1]} "
+                        f"(epoch {applied[0]}) that was applied; it is not applied",
+                    )
+                log.warning(
+                    "import %s: the manifest has stayed older than the one applied for "
+                    "%.0f seconds (revision %d epoch %d, applied revision %d epoch %d); "
+                    "the owner started again with an empty backend, the import starts over",
                     imported.name,
-                    REASON_STALE_MANIFEST,
-                    f"the manifest has revision {manifest.revision} (epoch {manifest.epoch}), "
-                    f"older than revision {applied[1]} (epoch {applied[0]}) that was applied; "
-                    f"it is not applied",
+                    now - state.stale_since,
+                    manifest.revision,
+                    manifest.epoch,
+                    applied[1],
+                    applied[0],
                 )
+                applied = None
+            else:
+                state.stale_since = None
             if found == applied and not full:
                 if state.checkpoint_owed:
                     self._persist_checkpoint(state, classifier, imported)
@@ -705,5 +736,8 @@ def subscriber_from_env(
         ),
         reconcile_interval_s=float(
             os.environ.get("STATE_MIRROR_IMPORT_RECONCILE_SECONDS", DEFAULT_RECONCILE_INTERVAL_S)
+        ),
+        stale_reset_after_s=float(
+            os.environ.get("STATE_MIRROR_IMPORT_STALE_RESET_SECONDS", DEFAULT_STALE_RESET_AFTER_S)
         ),
     )

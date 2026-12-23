@@ -70,6 +70,7 @@ class _ApiServer:
 
     def __init__(self):
         self.requests = []
+        self.pages = []
         self.stalled = []
         self.resume = threading.Event()
         self.resume.set()
@@ -86,7 +87,9 @@ class _ApiServer:
                 url = urlparse(self.path)
                 query = {name: values[0] for name, values in parse_qs(url.query).items()}
                 server.requests.append((url.path, query))
-                if query.get("watch", "").lower() != "true":
+                if server.pages:
+                    self._send(*server.pages.pop(0))
+                elif query.get("watch", "").lower() != "true":
                     self._send(
                         200,
                         {
@@ -172,6 +175,39 @@ def test_stalled_requests_time_out_once_then_recover(server, api, monkeypatch):
     server.resume.set()
     assert api.list_cms(SELECTOR) == []
     assert list(api.watch_cms(SELECTOR, timeout_s=30)) == [None]
+
+
+def _page(key, token=None):
+    item = _event("ADDED", "example", 100, key)["object"]
+    item["data"] = {"upgrade.env": "preserved"}
+    return 200, {"metadata": {"continue": token}, "items": [item]}
+
+
+def test_inventory_restarts_expired_snapshot_and_discards_payloads(server, api):
+    server.pages = [
+        _page("stale", "expired"),
+        (410, EXPIRED["object"]),
+        _page("first", "next"),
+        _page("second"),
+    ]
+    assert api.list_cms(SELECTOR, metadata_only=True) == [
+        {"annotations": {"state-mirror.nvidia.com/key": key}} for key in ("first", "second")
+    ]
+    queries = [q for _, q in server.requests]
+    assert [q.get("continue") for q in queries] == [None, "expired", None, "next"]
+    assert all(q["limit"] == "8" and q["labelSelector"] == SELECTOR for q in queries)
+    server.pages = [_page("handoff")]
+    assert api.list_cms(SELECTOR)[0]["data"]["upgrade.env"] == "preserved"
+
+
+def test_inventory_never_returns_a_partial_list(server, api):
+    server.pages = [_page("first", "next"), (503, {"code": 503})]
+    with pytest.raises(kubernetes.client.exceptions.ApiException):
+        api.list_cms(SELECTOR, metadata_only=True)
+    server.pages = [_page("first", "old"), (410, EXPIRED["object"])] * 3
+    with pytest.raises(kubernetes.client.exceptions.ApiException):
+        api.list_cms(SELECTOR, metadata_only=True)
+    assert not server.pages
 
 
 def test_watch_starts_at_the_version_of_a_list(server, api):

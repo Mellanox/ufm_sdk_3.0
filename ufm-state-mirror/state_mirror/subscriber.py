@@ -282,6 +282,8 @@ class _Pass:
         view_root, parts = self._layout()
         if manifest is None:
             manifest = self._read_manifest()
+        else:
+            self._check_handlers(manifest)
         files = self._select(manifest)
         try:
             root_fd = os.open(view_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -439,8 +441,13 @@ class _Pass:
         return fd
 
     def _mode(self, entry: ManifestFile) -> int:
+        """Permission bits of an imported file: never setuid, setgid or sticky.
+
+        The sidecar can run as root, and on the ConfigMap backend any StateMirror
+        account in the namespace can rewrite another owner's manifest.
+        """
         mode = self.imported.file_mode
-        return stat.S_IMODE(entry.mode if mode is None else mode)
+        return (entry.mode if mode is None else mode) & 0o777
 
     # --- backend ---------------------------------------------------------
 
@@ -472,7 +479,19 @@ class _Pass:
                 f"{self.source.owner} withholds export {export!r}: "
                 "its ownership claim is rejected",
             )
+        # Also covers the loop's unchanged-revision and checkpoint shortcuts.
+        self._check_handlers(manifest)
         return manifest
+
+    def _check_handlers(self, manifest: Manifest) -> None:
+        if manifest.handlers is None or (not manifest.handlers and manifest.files):
+            raise self._fail(
+                REASON_CONFIG, "missing export handlers; republish with an updated owner"
+            )
+        if "sqlite" in manifest.handlers:
+            raise self._fail(REASON_CONFIG, "an export containing SQLite cannot be imported")
+        if set(manifest.handlers) - {"blob", "atomic_blob", "directory"}:
+            raise self._fail(REASON_CONFIG, "unknown export handler")
 
     def _select(self, manifest: Manifest) -> dict[str, ManifestFile]:
         """The files of the manifest this import copies, after checking every path."""
@@ -525,6 +544,8 @@ class _Pass:
                 REASON_BODY_MISSING, f"{path} is listed in the manifest but {key} is not stored"
             )
         body, meta = stored
+        if meta.handler == "sqlite":
+            raise self._fail(REASON_CONFIG, "a SQLite body cannot be imported")
         problem = self._not_this_file(meta, key, path, body)
         if problem:
             raise self._fail(REASON_BODY_MISMATCH, f"{path} ({key}): {problem}")

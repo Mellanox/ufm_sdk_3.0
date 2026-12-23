@@ -164,11 +164,44 @@ class K8sConfigMapApi:
             raise
         return True
 
-    def list_cms(self, label_selector: str) -> list[dict]:
-        resp = self._request(
-            self._api.list_namespaced_config_map, self._ns, label_selector=label_selector
-        )
-        return [self._to_dict(cm) for cm in resp.items]
+    def list_cms(self, label_selector: str, *, metadata_only: bool = False) -> list[dict]:
+        """Read one consistent snapshot, dropping payloads page by page for inventory."""
+        from kubernetes.client.exceptions import ApiException
+
+        from state_mirror.store import KEY_ANNOTATION
+
+        result = []
+        token = None
+        restarts = 0
+        while True:
+            try:
+                page = self._request(
+                    self._api.list_namespaced_config_map,
+                    self._ns,
+                    label_selector=label_selector,
+                    limit=8,
+                    _continue=token,
+                )
+            except ApiException as exc:
+                if exc.status != 410 or not token or restarts >= 2:
+                    raise
+                # Continuing with a replacement token would mix two snapshots.
+                result.clear()
+                token = None
+                restarts += 1
+                continue
+            if metadata_only:
+                for cm in page.items:
+                    annotations = cm.metadata.annotations or {}
+                    result.append(
+                        {"annotations": {KEY_ANNOTATION: annotations.get(KEY_ANNOTATION)}}
+                    )
+            else:
+                result.extend(self._to_dict(cm) for cm in page.items)
+            token = page.metadata._continue
+            del page
+            if not token:
+                return result
 
     def watch_cms(self, label_selector: str, *, timeout_s: float):
         """List, then watch from the version of the list (see :class:`ConfigMapApi`).

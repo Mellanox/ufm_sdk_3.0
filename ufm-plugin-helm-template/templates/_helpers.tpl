@@ -85,19 +85,126 @@ Arguments: path, name.
 {{- end }}
 
 {{/*
+Rules for the state sharing values of one plugin. They are fail calls, and the
+helper is called from the Deployment template, so they also run when the plugin
+brings its own classifier ConfigMap (the schema checks only the shape of the
+values). Arguments: root, name, k8sName, plugin.
+*/}}
+{{- define "ufm-plugin.stateMirror.validate" -}}
+{{- $root := .root -}}
+{{- $name := .name -}}
+{{- $k8sName := .k8sName -}}
+{{- $plugin := .plugin -}}
+{{- $own := $plugin.stateMirror | default dict -}}
+{{- $nameRule := "^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$" -}}
+{{- /* 1: the deployment ID, and the owner name that comes from the plugin name */ -}}
+{{- if not (regexMatch $nameRule (toString (($root.Values.stateMirror | default dict).deploymentId | default ""))) -}}
+{{- fail (printf "plugin %s: stateMirror.deploymentId is required when a plugin uses state sharing: lowercase letters, digits and \"-\", at most 48 characters, got %q" $name (($root.Values.stateMirror | default dict).deploymentId | default "")) -}}
+{{- end -}}
+{{- $sm := $root.Values.stateMirror | default dict -}}
+{{- if not (and $sm.backend $sm.metricsPort $sm.viewSizeLimit $sm.image $sm.image.repository $sm.startupProbe $sm.livenessProbe) -}}
+{{- fail "stateMirror settings are incomplete. Supply the current chart defaults and installation overrides when enabling sharing on an older release." -}}
+{{- end -}}
+{{- if and (or $plugin.publishers $own.classifierConfigMap) (ne ($plugin.strategy | default "Recreate") "Recreate") -}}
+{{- fail (printf "plugin %s: publishers and custom classifiers require strategy Recreate to prevent overlapping writers" $name) -}}
+{{- end -}}
+{{- if not (regexMatch $nameRule $k8sName) -}}
+{{- fail (printf "plugin %s: the Kubernetes name %q is the owner name of its state, so it must be lowercase letters, digits and \"-\", at most 48 characters" $name $k8sName) -}}
+{{- end -}}
+{{- /* 14: two plugin names that give one Kubernetes name would share one owner */ -}}
+{{- range $other, $otherPlugin := $root.Values.plugins.entries -}}
+{{- /* Only an entry that gets a workload, as in the Deployment template. */ -}}
+{{- $otherEnabled := true -}}{{- if hasKey $otherPlugin "enabled" -}}{{- $otherEnabled = $otherPlugin.enabled -}}{{- end -}}
+{{- if and $otherEnabled $otherPlugin.image $otherPlugin.tag (ne $other $name) (eq ($other | replace "_" "-") $k8sName) -}}
+{{- fail (printf "plugin %s: the plugin names %q and %q give the same Kubernetes name %q" $name $name $other $k8sName) -}}
+{{- end -}}
+{{- end -}}
+{{- /* 14: the sidecar shares the pod network with the plugin */ -}}
+{{- $ports := list -}}
+{{- if $plugin.port -}}{{- $ports = append $ports (toString $plugin.port) -}}{{- end -}}
+{{- if $plugin.healthPort -}}{{- $ports = append $ports (toString $plugin.healthPort) -}}{{- end -}}
+{{- range $plugin.ports | default list -}}{{- $ports = append $ports (toString .) -}}{{- end -}}
+{{- if has (toString $root.Values.stateMirror.metricsPort) $ports -}}
+{{- fail (printf "plugin %s: stateMirror.metricsPort %v is also a port of the plugin; they share the pod network" $name $root.Values.stateMirror.metricsPort) -}}
+{{- end -}}
+{{- /* 14: the chart renders the exports; an own classifier would ignore them */ -}}
+{{- if and $own.classifierConfigMap $plugin.publishers -}}
+{{- fail (printf "plugin %s: publishers cannot be used with stateMirror.classifierConfigMap; put the exports in that ConfigMap" $name) -}}
+{{- end -}}
+{{- /* 7, 8, 9, 10: publishers */ -}}
+{{- $pubNames := list -}}
+{{- $pubPaths := list -}}
+{{- range $i, $pub := $plugin.publishers -}}
+{{- if eq $pub.name "state-mirror" -}}
+{{- fail (printf "plugin %s: publishers[%d]: the name \"state-mirror\" is reserved for the control objects" $name $i) -}}
+{{- end -}}
+{{- if has $pub.name $pubNames -}}
+{{- fail (printf "plugin %s: publishers[%d]: the name %q is used twice" $name $i $pub.name) -}}
+{{- end -}}
+{{- $pubNames = append $pubNames $pub.name -}}
+{{- $path := clean $pub.path -}}
+{{- if not (or (eq $path "/config") (hasPrefix "/config/" $path) (eq $path "/data") (hasPrefix "/data/" $path)) -}}
+{{- fail (printf "plugin %s: publishers[%d] (%s): path %q must be /config, /data or inside one of them (the only volumes the plugin and the state-mirror containers share)" $name $i $pub.name $pub.path) -}}
+{{- end -}}
+{{- range $other := $pubPaths -}}
+{{- if or (eq $path $other) (hasPrefix (printf "%s/" $other) $path) (hasPrefix (printf "%s/" $path) $other) -}}
+{{- fail (printf "plugin %s: publishers[%d] (%s): path %q overlaps the path %q of another publisher" $name $i $pub.name $path $other) -}}
+{{- end -}}
+{{- end -}}
+{{- $pubPaths = append $pubPaths $path -}}
+{{- end -}}
+{{- /* 2, 3, 4, 5, 6: subscribers */ -}}
+{{- $subNames := list -}}
+{{- $mounts := list -}}
+{{- range $i, $sub := $plugin.subscribers -}}
+{{- if not $sub.mountPath -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s) needs a mountPath, also when it is not required: the directory the plugin reads the import from" $name $i $sub.name) -}}
+{{- end -}}
+{{- if has $sub.name $subNames -}}
+{{- fail (printf "plugin %s: subscribers[%d]: the name %q is used twice" $name $i $sub.name) -}}
+{{- end -}}
+{{- $subNames = append $subNames $sub.name -}}
+{{- $mount := toString $sub.mountPath -}}
+{{- if not (regexMatch "^/[^\\s]*[^/\\s]$" $mount) -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s): mountPath %q must be an absolute path without a trailing \"/\"" $name $i $sub.name $mount) -}}
+{{- end -}}
+{{- /* The overlap checks compare strings: "/opt/../config" is /config. */ -}}
+{{- if ne (clean $mount) $mount -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s): mountPath %q must be a clean path, without \".\", \"..\" or \"//\" (it is %q)" $name $i $sub.name $mount (clean $mount)) -}}
+{{- end -}}
+{{- range $volume := list "/config" "/data" "/log" -}}
+{{- if or (eq $mount $volume) (hasPrefix (printf "%s/" $volume) $mount) (hasPrefix (printf "%s/" $mount) $volume) -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s): mountPath %q overlaps %s, a volume of the plugin" $name $i $sub.name $mount $volume) -}}
+{{- end -}}
+{{- end -}}
+{{- range $other := $mounts -}}
+{{- if or (eq $mount $other) (hasPrefix (printf "%s/" $other) $mount) (hasPrefix (printf "%s/" $mount) $other) -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s): mountPath %q overlaps the mountPath %q of another subscriber" $name $i $sub.name $mount $other) -}}
+{{- end -}}
+{{- end -}}
+{{- $mounts = append $mounts $mount -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 The classifier of one plugin (schemaVersion 2). The owner is plugin:<Kubernetes
 name of the plugin>. An import's view is /views/<import name>; /views is the
 directory given to the engine in STATE_MIRROR_VIEW_ROOTS. Arguments: root, name,
 k8sName, plugin.
 */}}
 {{- define "ufm-plugin.stateMirror.classifier" -}}
-{{- $id := required "stateMirror.deploymentId is required when a plugin uses state sharing" .root.Values.stateMirror.deploymentId -}}
+{{- $id := required "stateMirror.deploymentId is required when a plugin uses state sharing" (.root.Values.stateMirror | default dict).deploymentId -}}
 {{- $doc := dict "schemaVersion" 2 "deploymentId" $id "owner" (printf "plugin:%s" .k8sName) -}}
 {{- $name := .name -}}
 {{- if .plugin.publishers -}}
 {{- $exports := list -}}
 {{- range .plugin.publishers -}}
-{{- $export := dict "name" .name "source" (clean .path) "sharedRoot" (include "ufm-plugin.stateMirror.sharedRoot" (dict "path" .path "name" $name)) "handler" (.handler | default "directory") -}}
+{{- $handler := .handler | default "directory" -}}
+{{- /* sharedRoot stands for the export root: the directory itself, or the
+       directory of a single file (the engine appends the file name). */ -}}
+{{- $rootPath := ternary (clean .path) (dir (clean .path)) (eq $handler "directory") -}}
+{{- $export := dict "name" .name "source" (clean .path) "sharedRoot" (include "ufm-plugin.stateMirror.sharedRoot" (dict "path" $rootPath "name" $name)) "handler" $handler -}}
+{{- if ne $handler "directory" -}}{{- $_ := set $export "key" "file" -}}{{- end -}}
 {{- if .recursive -}}{{- $_ := set $export "recursive" true -}}{{- end -}}
 {{- $exports = append $exports $export -}}
 {{- end -}}
@@ -118,11 +225,21 @@ k8sName, plugin.
 
 {{/*
 Hash that changes when a classifier change would be refused at reload (the
-schema version, the deployment ID, the owner, and whether there is a publisher
-at all). It replaces the pod for exactly those changes. Arguments: root, k8sName, plugin.
+schema version, the deployment ID, the owner, whether there is a publisher at
+all, and the path of each publisher). It replaces the pod for those changes.
+A publisher's stored state is kept under its name, so a new path under the same
+name moves the state, which only a restore can do: the sidecar refuses it.
+Directory keys are relative to the directory. Single-file publishers use
+the stable member key "file" within their export, including across renames.
+Adding or removing a publisher also replaces the pod. Arguments: root,
+k8sName, plugin.
 */}}
 {{- define "ufm-plugin.stateMirror.restartKey" -}}
-{{- printf "2|%s|%s|%t" (.root.Values.stateMirror.deploymentId | default "") .k8sName (not (empty .plugin.publishers)) | sha256sum -}}
+{{- $paths := list -}}
+{{- range .plugin.publishers -}}
+{{- $paths = append $paths (printf "%s=%s" .name (clean .path)) -}}
+{{- end -}}
+{{- printf "3|%s|%s|%t|%s" ((.root.Values.stateMirror | default dict).deploymentId | default "") .k8sName (not (empty .plugin.publishers)) (sortAlpha $paths | join ",") | sha256sum -}}
 {{- end }}
 
 {{/*
@@ -134,11 +251,13 @@ chart-wide redis.external values.
 {{- $root := .root -}}
 {{- $sm := $root.Values.stateMirror -}}
 {{- $own := (.plugin.stateMirror | default dict).redis | default dict -}}
-{{- $ext := $root.Values.redis.external -}}
+{{- $ext := ($root.Values.redis | default dict).external | default dict -}}
 {{- $username := $own.username | default $ext.username -}}
 {{- $secret := $own.existingSecret | default $ext.existingSecret -}}
 {{- $secretKey := $ext.existingSecretPasswordKey | default "redis-password" -}}
-{{- if $own.existingSecret }}{{- $secretKey = $own.existingSecretPasswordKey | default "redis-password" }}{{- end -}}
+{{- /* A plugin's own key also applies to the chart-wide Secret, which can hold
+       one password per Redis user. */ -}}
+{{- if $own.existingSecret }}{{- $secretKey = $own.existingSecretPasswordKey | default "redis-password" }}{{- else }}{{- $secretKey = $own.existingSecretPasswordKey | default $secretKey }}{{- end -}}
 - name: STATE_MIRROR_BACKEND
   value: {{ $sm.backend | quote }}
 {{- if eq $sm.backend "configmap" }}
@@ -156,7 +275,7 @@ chart-wide redis.external values.
 - name: REDIS_HOST
   value: {{ required "redis.external.host is required when stateMirror.backend=redis and no redis.external.sentinelHosts are given" $ext.host | quote }}
 - name: REDIS_PORT
-  value: {{ $ext.port | quote }}
+  value: {{ $ext.port | default 6379 | quote }}
 {{- end }}
 {{- if $username }}
 - name: REDIS_USERNAME
@@ -180,7 +299,7 @@ chart-wide redis.external values.
       name: {{ $ext.existingSentinelSecret }}
       key: {{ $ext.existingSentinelSecretPasswordKey | default "redis-password" }}
 {{- end }}
-{{- if $root.Values.redis.tls.enabled }}
+{{- if ((($root.Values.redis | default dict).tls | default dict).enabled) }}
 - name: REDIS_USE_TLS
   value: "true"
 - name: REDIS_CA_CERT
@@ -233,7 +352,7 @@ backend, the Kubernetes API token. Argument: root.
   mountPath: /var/run/secrets/kubernetes.io/serviceaccount
   readOnly: true
 {{- end }}
-{{- if and (eq .Values.stateMirror.backend "redis") .Values.redis.tls.enabled }}
+{{- if and (eq .Values.stateMirror.backend "redis") ((.Values.redis | default dict).tls | default dict).enabled }}
 - name: redis-tls
   mountPath: /opt/ufm/redis-tls
   readOnly: true
@@ -268,8 +387,10 @@ name, k8sName, plugin.
   securityContext:
     privileged: false
     allowPrivilegeEscalation: false
-    # root, so that a restored file gets the owner it was published with
+    # root, so that a restored file gets the owner it was published with; it
+    # overrides a pod-level runAsNonRoot, which would refuse to start it
     runAsUser: 0
+    runAsNonRoot: false
   resources:
     {{- toYaml $sm.resources | nindent 4 }}
 - name: state-mirror
@@ -281,6 +402,8 @@ name, k8sName, plugin.
     {{- include "ufm-plugin.stateMirror.env" . | nindent 4 }}
     - name: STATE_MIRROR_METRICS_PORT
       value: {{ $sm.metricsPort | quote }}
+    - name: STATE_MIRROR_SHUTDOWN_SECONDS
+      value: {{ sub ((.plugin.stateMirror | default dict).terminationGracePeriodSeconds | default 30) 2 | quote }}
     - name: POD_UID
       valueFrom:
         fieldRef:
@@ -288,9 +411,18 @@ name, k8sName, plugin.
   ports:
     - name: state-mirror
       containerPort: {{ $sm.metricsPort }}
+  {{- /* /ready waits for every required import, and the owner may not have
+         published yet. With a required import the startup probe checks only
+         that the sidecar runs, so its liveness probe guards it from then on,
+         and the wait for /ready is the state-mirror-wait init container's,
+         which has no time limit. */}}
+  {{- $requiredImport := false -}}
+  {{- range .plugin.subscribers -}}
+  {{- if .required -}}{{- $requiredImport = true -}}{{- end -}}
+  {{- end }}
   startupProbe:
     httpGet:
-      path: /ready
+      path: {{ ternary "/healthz" "/ready" $requiredImport }}
       port: {{ $sm.metricsPort }}
     {{- toYaml $sm.startupProbe | nindent 4 }}
   livenessProbe:
@@ -317,6 +449,25 @@ name, k8sName, plugin.
     privileged: false
     allowPrivilegeEscalation: false
     runAsUser: {{ $sm.runAsUser | int }}
+    {{- if eq ($sm.runAsUser | int) 0 }}
+    runAsNonRoot: false
+    {{- end }}
   resources:
     {{- toYaml $sm.resources | nindent 4 }}
+{{- if $requiredImport }}
+- name: state-mirror-wait
+  image: {{ $image | quote }}
+  imagePullPolicy: {{ $sm.image.pullPolicy }}
+  command: ["python", "-m", "state_mirror.wait_ready"]
+  env:
+    - name: STATE_MIRROR_METRICS_PORT
+      value: {{ $sm.metricsPort | quote }}
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    runAsUser: 65534
+    runAsNonRoot: true
+  resources:
+    {{- toYaml $sm.resources | nindent 4 }}
+{{- end }}
 {{- end }}

@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from state_mirror.classifier import Entry
+from state_mirror.restore_owner import ensure_directory
 
 log = logging.getLogger(__name__)
 
@@ -143,6 +144,22 @@ class MirrorEventHandler:
         if entry is not None:
             log.debug("watchdog change %s -> entry %s", path, entry.path)
             self._mark_dirty(entry)
+
+
+def prepare_watch_dirs(entries: list[Entry]) -> None:
+    """Create the missing directories the sidecar will watch.
+
+    Run by restore, which has the volumes writable: the sidecar mounts them
+    read-only and could not create one, and the plugin that would create it
+    does not start before the sidecar is ready. A new directory gets the mode
+    and owner of the directory it is created in, so the application can use
+    it as if it had made it. A failure is logged; the sidecar reports it.
+    """
+    for directory, _recursive in PathResolver(entries).watch_dirs():
+        try:
+            ensure_directory(directory)
+        except OSError as exc:
+            log.error("cannot create the watch directory %s: %s", directory, exc)
 
 
 def build_observer(resolver: PathResolver, handler: MirrorEventHandler) -> ObserverSetup:

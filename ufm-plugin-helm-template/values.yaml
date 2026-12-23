@@ -54,6 +54,9 @@ stateMirror:
   # the UFM release: plugins and UFM share state only within one deployment ID.
   deploymentId: ""
   # configmap | redis. Must match the UFM release.
+  # ConfigMaps allow 1 MiB encoded per object. Keep raw files below about
+  # 768 KiB with room for metadata. Use Redis for larger files. Oversize files
+  # block startup or leave the last backup stale after a runtime write.
   backend: configmap
   image:
     repository: ufm-state-mirror

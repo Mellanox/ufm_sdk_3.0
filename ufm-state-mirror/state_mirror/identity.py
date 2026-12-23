@@ -114,8 +114,33 @@ def check(store: Store, claimant: str, identity: wire.Identity) -> None:
 def write(
     store: Store, claimant: str, identity: wire.Identity, *, ufm_version: str, written_by: str
 ) -> bool:
-    """Store the record; return whether it was written (it is not if unchanged)."""
+    """Store the record; return whether it was written (it is not if unchanged).
+
+    A record with another deployment ID or owner is kept, and the mismatch is
+    logged: only restore may decide about it, and an operator resets it on
+    purpose (``identity --reset``). Otherwise a sidecar that restarts with a
+    changed classifier, without a restore before it, would erase the record
+    the next restore must refuse the change by.
+    """
     if not usable(claimant):
+        return False
+    try:
+        current = read(store, claimant)
+    except wire.WireError:
+        current = None  # a malformed record is replaced
+    if current is not None and (
+        current.deployment_id != identity.deployment_id or current.owner != identity.owner
+    ):
+        log.error(
+            "deployment ID %r (owner %s) differs from %r (owner %s) that %s last started "
+            "with; the identity record is kept and the next restore refuses the start. If "
+            "the change is intended, run 'python -m state_mirror.index identity --reset'",
+            identity.deployment_id,
+            identity.owner,
+            current.deployment_id,
+            current.owner,
+            claimant,
+        )
         return False
     record = Record(claimant, identity.owner, identity.deployment_id)
     body = record.to_body()

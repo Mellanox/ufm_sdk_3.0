@@ -28,9 +28,16 @@ The same image runs in two roles inside the UFM pod:
   `sqlite`. SQLite DBs are made durable with consistent online-backup snapshots
   (snapshot-only — the whole DB is shipped when it changes, no WAL-shipping),
   polled by a WAL-aware change fingerprint so live writes are detected whether
-  the DB is in rollback-journal or WAL mode. The handler never changes a DB's
-  journal mode; restore `PRAGMA integrity_check`s the DB, failing closed on
-  corruption.
+  the DB is in rollback-journal or WAL mode. Publishing leaves the live DB's
+  journal mode unchanged. When restoring a plugin's WAL snapshot, restore
+  switches the temporary copy to rollback journal mode (`DELETE`) so the
+  read-only sidecar can open it before the plugin starts. Restore runs
+  `PRAGMA integrity_check` before installing the database.
+  If a writer closes between polls and removes the WAL files, a read-only
+  sidecar may be unable to open the database. It then takes a temporary
+  copy under a shared file lock and checks its integrity before backing it
+  up. A journal appearing or a database change during capture aborts the
+  attempt. The next poll retries and the previous backup stays available.
 - **Wire format**: each file is two Redis keys — `<key>` (raw bytes) and
   `<key>:meta` (JSON: content hash, size, versions) — written in one
   transaction and verified on restore (hash/size/format), failing closed.
@@ -427,7 +434,12 @@ equal to the export of the other owner. It does so by repeating one pass,
 `state_mirror.subscriber.import_once`, as described under "The import loop"
 below. One pass:
 
-1. Read the owner's export manifest and verify it.
+1. Verify the export manifest and its list of member handlers. A SQLite member
+   blocks the entire import with reason `config`, including filtered views and
+   cached revisions. An older manifest without handler information also blocks
+   import. Upgrade publishers first and wait for a successful full scan before
+   upgrading subscribers. Restrict backend credentials separately to control
+   direct reads.
 2. Fetch every file whose content differs from the local copy and verify it.
    Accepted bodies are written to a staging directory.
 3. Rename the staged files into the destination, with the mode the owner
@@ -442,7 +454,7 @@ fails with one of these reasons:
 
 | Reason | Meaning |
 | --- | --- |
-| `config` | The import cannot run as configured (no `deploymentId`, wrong destination). |
+| `config` | The import cannot run as configured (missing deployment ID, wrong destination, missing or disallowed export handlers). |
 | `not_published` | The owner has no manifest for the export, or only the one of its first start (revision 0, see below). |
 | `manifest` | The manifest is corrupt, of a newer schema, of another owner or export, or points at a key of another owner. |
 | `path` | The manifest lists a path that is absolute, contains `.` or `..`, or is both a file and a directory. Checked for every path, also one `include` leaves out, before anything is written. |
@@ -678,11 +690,15 @@ the view and its checkpoint; a new pod starts with neither. A checkpoint that
 cannot be read, or that belongs to another owner, export or destination,
 counts as none: the next pass compares every file, which is always safe.
 
-A manifest with a lower (epoch, revision) than the checkpoint is not applied,
-not by a full check either. The import reports `stale_manifest` and the view
-keeps its last good copy. This is what happens when the owner's state in the
-backend was lost and the owner started again from a low number; the view
-follows the owner again after its volume is replaced (a new pod).
+A manifest with a lower (epoch, revision) than the checkpoint is not applied
+at once, not by a full check either: it may come from an old copy of the owner
+that has not stopped yet. The import reports `stale_manifest` and the view
+keeps its last good copy. When the manifest is still older after
+`STATE_MIRROR_IMPORT_STALE_RESET_SECONDS` (default 300), the owner's state in
+the backend was lost and the owner started again from a low number (the
+backend was flushed, or the owner was installed again). The import then starts
+over from that manifest, as on its first check, and the checkpoint moves back
+to it.
 
 ## Migration from an `entries` classifier
 
@@ -751,9 +767,11 @@ exports:
 | `STATE_MIRROR_ALLOW_POLL_ONLY` | `false` | Internal unsupported escape hatch: permit readiness without watchdog after a clean reconcile; emits warnings and metrics. |
 | `STATE_MIRROR_RELOAD_CHECK_SECONDS` | `5` | How often the classifier file is read to find a change. |
 | `STATE_MIRROR_CLAIMANT` | `unset/<owner>` | Who holds this sidecar's ownership claims: `<namespace>/<Helm release>/<workload>`. Must be the same after a pod restart and different for a second install. |
+| `STATE_MIRROR_SHUTDOWN_SECONDS` | `28` | Positive timeout in seconds from SIGTERM through final publication and cleanup. The plugin chart sets it to the pod grace period minus two seconds. |
 | `STATE_MIRROR_DELETE_GRACE_SECONDS` | `10` | Time between a file leaving its export manifest and the delete of its stored body. |
 | `STATE_MIRROR_IMPORT_POLL_SECONDS` | `2` | How often the manifest of each import is read to find a change. |
 | `STATE_MIRROR_IMPORT_RECONCILE_SECONDS` | `60` | How often every file of each view is compared with its manifest. |
+| `STATE_MIRROR_IMPORT_STALE_RESET_SECONDS` | `300` | How long a manifest older than the one applied is refused before the import starts over from it (the owner's backend state was lost). |
 | `STATE_MIRROR_IMPORT_EVENTS` | `auto` | `auto`: hear of a new manifest from the backend, sooner than the poll. `off`: poll only. |
 | `POD_UID` | `$HOSTNAME` | Written to the publisher record, to tell which pod holds the epoch. |
 | `STATE_MIRROR_VIEW_ROOTS` | _(none)_ | Directories an import may write its view below, separated by `:`. The chart sets it to the volumes it mounts for imports. Without it every import is refused. |
@@ -794,12 +812,31 @@ ConfigMap. A report that cannot be written is logged and does not stop the start
 With `--fail-on-uncovered` (or `STATE_MIRROR_FAIL_ON_UNCOVERED_LEGACY_KEYS=true`)
 preflight and restore stop when something is not covered.
 
+**When `--fail-on-uncovered` stops the start.** The log and, when
+`STATE_MIRROR_MIGRATION_REPORT_CONFIGMAP` is set, `report.json` list what is `not
+covered`: single keys, or for keys below a directory the directory prefix with the
+number of stored objects under it (two files `plugins/ndt/data.db` and
+`plugins/ndt/second.ini` show as `ufm:plugins/ndt/`, 2 objects). For each one, either keep it or give it up:
+
+- Keep it: set `legacyKey` on the UFM export member that should read it (the key
+  itself, or for a directory the key prefix) and run preflight again. The key then
+  shows as `taken over`.
+- Give it up: StateMirror has no command that deletes a single old key. If every
+  key that is left is obsolete, leave the flag out (and unset
+  `STATE_MIRROR_FAIL_ON_UNCOVERED_LEGACY_KEYS`). The start goes on and the old
+  keys stay in the storage, unread.
+
+Run preflight again after the change: only keys you meant to leave out should
+still be `not covered`.
+
 ## Deployment ID record
 
 After a successful start the sidecar stores one record per claimant:
 `ufm:state-mirror:identity:<hash of the claimant>`, holding the deployment ID and
 the owner. A later preflight or restore that finds another deployment ID refuses
 to go on, because the state kept under the old ID would no longer be read.
+If a write fails, the sidecar logs the failure and retries on subsequent full
+scans without holding readiness. The check requires a saved record.
 
 - First start with sharing on: no record, nothing is compared.
 - Same ID: nothing changes.
@@ -812,7 +849,16 @@ If the ID change is intended:
 python -m state_mirror.index identity --reset --claimant <claimant>
 ```
 
-This removes the record only; no state is deleted.
+This removes the record only; no state is deleted, and the new ID does not
+migrate the data kept under the old one.
+
+When the restore or preflight init container is what refuses to go on, no sidecar
+is running to execute the reset in. Run it from a one-off Job instead: the same
+image, namespace, storage settings and credentials as the blocked workload, and
+the same `STATE_MIRROR_CLAIMANT` (copy it from the rendered workload; the plugin
+chart builds it as `<namespace>/<release>/<ufmFullname>-plugin-<k8s name>`). The
+Job runs the command above once. Then retry the start: the record is gone, so the
+new deployment ID is accepted and stored.
 
 ## File mode and owner on restore
 
@@ -836,9 +882,20 @@ The recorded values are not trusted. On the ConfigMap backend any StateMirror
 account in the namespace can rewrite another owner's metadata, and restore runs
 as root. Before it applies anything, restore refuses a recorded:
 
-- mode with a setuid, setgid or sticky bit, or any bit above `0777`;
+- regular file mode with any bit above `0777`, including setuid, setgid and sticky bits;
 - `uid` or `gid` that is not a whole number in `0` .. `4294967294`, or only one of the two;
-- owner outside `STATE_MIRROR_RESTORE_OWNERS`, when that list is set.
+- owner outside `STATE_MIRROR_RESTORE_OWNERS`, when that list is set. An existing
+  volume root keeps its current owner and permissions, so its recorded owner
+  needs no grant. A missing root still requires the grant.
+
+Publication strips special bits from regular file metadata and logs a warning.
+The source file keeps its permissions. If an older snapshot fails this check,
+preserve the original volume and backend, republish from the trusted source
+with the updated sidecar, and verify a successful scan before retrying restore.
+If only the backup survives, recover it in isolation and verify its contents
+before republishing. Never relax restore checks to accept special bits.
+On a fresh plugin volume, missing parent directories above a saved member
+inherit their parent's ownership and permissions.
 
 A refused value is never applied. Restore of the entry fails and the log names
 the file and the value, so the pod stays in its init phase. The check runs for
@@ -849,6 +906,19 @@ value would not have been applied.
 rewrite the body. The checks keep a root restore from being the way to plant a
 setuid file or to hand a file to another user; they do not make owners
 isolated (that needs per-owner Redis ACL users).
+
+## Shutdown
+
+On SIGTERM the running sidecar checks its publisher epoch, drains queued events
+without rate limiting, scans the filesystem once more and commits the manifests.
+Check the sidecar log for `final scan and publication complete`. A fenced writer
+skips publication. If any manifest write is still pending after the final scan,
+the sidecar logs the affected exports and exits unsuccessfully. This includes
+manifests that should clear the file list of a removed export. An incomplete
+startup, backend outage or timeout can also leave the last write unpublished.
+Allow enough pod termination time for both the application and the sidecar.
+Only writes visible before the final scan and successfully published are
+expected to survive replacement.
 
 ## Development
 

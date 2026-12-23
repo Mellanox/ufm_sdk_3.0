@@ -14,7 +14,11 @@
 mirroring, change detection, and integrity-checked, fail-closed restore."""
 
 import os
+import shutil
 import sqlite3
+import subprocess
+import sys
+from contextlib import closing
 
 import pytest
 
@@ -176,6 +180,107 @@ class TestSnapshot:
         os.replace(replacement, db)
         os.utime(db, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
         assert h.signature() != original
+
+
+@pytest.fixture
+def closed_wal(tmp_path, fake_redis, monkeypatch):
+    """Force the read-only failure even as root or on SQLite builds that keep -wal."""
+    path = tmp_path / "plugin.db"
+    _make_db(path, ["first"])
+    handler = _handler(path, fake_redis)
+    assert handler.mirror().writes == 1
+    original = tmp_path / "writer.db"
+    with closing(sqlite3.connect(original)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("CREATE TABLE t (v TEXT)")
+        writer.executemany("INSERT INTO t VALUES (?)", [("first",), ("second",)])
+        writer.commit()
+        assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    path.write_bytes(original.read_bytes())
+    connect = sqlite3.connect
+
+    def read_only(file, *args, **kwargs):
+        if file == f"file:{path}?mode=ro":
+            monkeypatch.setattr(sqlite3, "connect", connect)
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        return connect(file, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", read_only)
+    return handler, path
+
+
+class TestClosedWal:
+    def test_successful_retry_does_not_change_the_source(self, closed_wal, tmp_path):
+        handler, path = closed_wal
+        original = path.read_bytes()
+        assert handler.mirror().writes == 1
+        assert path.read_bytes() == original
+        assert not list(tmp_path.glob("plugin.db-*"))
+        copy = tmp_path / "backup.db"
+        copy.write_bytes(handler.store.get(handler.entry.redis_key)[0])
+        assert _row_count(copy) == 2
+
+    def test_other_databases_keep_the_original_error(self, closed_wal, tmp_path):
+        handler, path = closed_wal
+        replacement = tmp_path / "rollback.db"
+        _make_db(replacement, ["rollback journal"])
+        replacement.replace(path)
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            handler.mirror()
+
+    @pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+    def test_never_ignores_a_journal(self, closed_wal, suffix):
+        handler, path = closed_wal
+        before = handler.store.get(handler.entry.redis_key)
+        path.with_name(path.name + suffix).touch()
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            handler.mirror()
+        assert handler.store.get(handler.entry.redis_key) == before
+
+    @pytest.mark.parametrize("change", ["writer", "replace", "corrupt"])
+    def test_unsafe_capture_keeps_previous_backup(self, closed_wal, monkeypatch, change):
+        handler, path = closed_wal
+        before = handler.store.get(handler.entry.redis_key)
+        copy = shutil.copyfileobj
+
+        def copy_and_change(source, target):
+            copy(source, target)
+            if change == "writer":
+                # SQLite locks are process-wide. Use a separate writer so
+                # its close cannot release the snapshotter's shared lock.
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sqlite3, sys\n"
+                        "db = sqlite3.connect(sys.argv[1], timeout=1)\n"
+                        "db.execute(\"INSERT INTO t VALUES ('third')\")\n"
+                        "db.commit()\n"
+                        "db.close()",
+                        str(path),
+                    ],
+                    check=True,
+                    timeout=10,
+                )
+            elif change == "replace":
+                replacement = path.with_suffix(".new")
+                _make_db(replacement, ["new"])
+                replacement.replace(path)
+            else:
+                target.seek(100)
+                target.write(bytes(64))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(shutil, "copyfileobj", copy_and_change)
+            with pytest.raises(sqlite3.DatabaseError):
+                handler.mirror()
+        assert handler.store.get(handler.entry.redis_key) == before
+
+        if change == "writer":
+            assert handler.mirror().writes == 1
+            saved = path.with_name("retry.db")
+            saved.write_bytes(handler.store.get(handler.entry.redis_key)[0])
+            assert _row_count(saved) == 3
 
 
 class TestRestoreFailClosed:

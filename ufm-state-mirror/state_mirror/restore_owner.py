@@ -20,7 +20,9 @@ Restore runs as root, and on the ConfigMap backend any StateMirror account in
 the namespace can rewrite another owner's metadata. So a stored value is
 checked before it is applied, and a value that fails is refused, never applied:
 
-* the mode has no setuid, setgid or sticky bit and no bit above ``0o777``;
+* the mode has no setuid, setgid or sticky bit and no bit above ``0o777``
+  (the setgid bit of a directory is dropped, not refused: a volume with
+  ``fsGroup`` sets it on every directory);
 * ``uid`` and ``gid`` are whole numbers in the range of a Linux id;
 * when ``STATE_MIRROR_RESTORE_OWNERS`` is set, the pair is in that list.
 
@@ -32,6 +34,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import stat
 from dataclasses import dataclass
 from typing import Optional
 
@@ -44,6 +48,8 @@ RESTORE_OWNERS_ENV = "STATE_MIRROR_RESTORE_OWNERS"
 # 2**32 - 1 means "no change" to chown, so it is not a valid owner.
 MAX_ID = 2**32 - 2
 MAX_MODE = 0o777
+_ID = re.compile(r"[0-9]+")
+_MAX_ID_DIGITS = len(str(MAX_ID))
 
 
 class RestoreRefused(Exception):
@@ -69,10 +75,18 @@ def allowed_owners() -> Optional[frozenset[tuple[int, int]]]:
         return None
     pairs = set()
     for item in raw.split(","):
-        uid, sep, gid = item.strip().partition(":")
-        if not sep or not uid.isdigit() or not gid.isdigit():
-            raise RestoreRefused(f"{RESTORE_OWNERS_ENV} has an invalid item {item.strip()!r}")
-        pairs.add((int(uid), int(gid)))
+        item = item.strip()
+        uid, sep, gid = item.partition(":")
+        # ASCII digits only: str.isdigit() also accepts "\u00b2", which int() cannot parse.
+        if not sep or not _ID.fullmatch(uid) or not _ID.fullmatch(gid):
+            raise RestoreRefused(f"{RESTORE_OWNERS_ENV} has an invalid item {item!r}")
+        # Compare the length first: int() refuses a string of over 4300 digits.
+        if any(len(value.lstrip("0")) > _MAX_ID_DIGITS for value in (uid, gid)):
+            raise RestoreRefused(f"{RESTORE_OWNERS_ENV} has an out-of-range item {item!r}")
+        pair = (int(uid), int(gid))
+        if pair[0] > MAX_ID or pair[1] > MAX_ID:
+            raise RestoreRefused(f"{RESTORE_OWNERS_ENV} has an out-of-range item {item!r}")
+        pairs.add(pair)
     return frozenset(pairs)
 
 
@@ -114,9 +128,15 @@ def for_dir(meta: wire.Meta, relpath: str, where: str, allowed) -> Recorded:
     item = (meta.dirs or {}).get(relpath)
     if item is None:
         return NOTHING
+    mode = item.get("mode")
+    if isinstance(mode, int):
+        # On a volume with fsGroup every directory has the setgid bit, and an
+        # export published before it was masked records it. It is dropped,
+        # never applied: kubelet sets it again where it belongs.
+        mode &= ~stat.S_ISGID
     return check(
         f"{where} (directory {relpath})",
-        item.get("mode"),
+        mode,
         item.get("uid"),
         item.get("gid"),
         allowed,
@@ -137,3 +157,33 @@ def apply(fd: int, recorded: Recorded, where: str, *, default_mode: int) -> None
         log.warning(
             "fchown of restored %s to %d:%d failed: %s", where, recorded.uid, recorded.gid, exc
         )
+
+
+def ensure_directory(directory: str) -> None:
+    """Create missing watch or restore parents with the volume's access rights."""
+    missing = []
+    path = os.path.abspath(directory)
+    while not os.path.lexists(path):
+        path, name = os.path.split(path)
+        missing.append(name)
+    if not missing and os.path.isdir(path):
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        for name in reversed(missing):
+            parent = os.fstat(fd)
+            try:
+                os.mkdir(name, 0o700, dir_fd=fd)
+                created = True
+            except FileExistsError:
+                created = False
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            if created:
+                if os.geteuid() == 0:
+                    os.fchown(fd, parent.st_uid, parent.st_gid)
+                os.fchmod(fd, stat.S_IMODE(parent.st_mode) & 0o3777)
+    finally:
+        os.close(fd)

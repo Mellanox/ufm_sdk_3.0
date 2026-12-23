@@ -14,9 +14,12 @@
   {{- $watchdogEnabled = $plugin.watchdog.enabled }}
 {{- end }}
 {{- $sharing := include "ufm-plugin.usesStateSharing" $plugin }}
-{{- $sm := $.Values.stateMirror }}
+{{- $sm := $.Values.stateMirror | default dict }}
 {{- if and $sharing $useUfmFilesPvc }}
   {{- fail (printf "plugin %s: state sharing needs ufmFiles.mode=configmap" $name) }}
+{{- end }}
+{{- if $sharing }}
+  {{- include "ufm-plugin.stateMirror.validate" (dict "root" $ "name" $name "k8sName" $k8sName "plugin" $plugin) }}
 {{- end }}
 {{- $restartThreshold := $.Values.watchdog.restartThreshold | default 3 }}
 {{- if and $plugin.watchdog $plugin.watchdog.restartThreshold }}
@@ -64,6 +67,7 @@ spec:
       {{- end }}
     spec:
       {{- if $sharing }}
+      terminationGracePeriodSeconds: {{ ($plugin.stateMirror | default dict).terminationGracePeriodSeconds | default 30 }}
       {{- if eq $sm.backend "configmap" }}
       serviceAccountName: {{ include "ufm-plugin.stateMirror.serviceAccountName" (dict "root" $ "k8sName" $k8sName) }}
       {{- end }}
@@ -366,7 +370,7 @@ spec:
                       fieldRef:
                         fieldPath: metadata.namespace
         {{- end }}
-        {{- if and (eq $sm.backend "redis") $.Values.redis.tls.enabled }}
+        {{- if and (eq $sm.backend "redis") (($.Values.redis | default dict).tls | default dict).enabled }}
         - name: redis-tls
           secret:
             secretName: {{ required "redis.tls.existingSecret is required when redis.tls.enabled" $.Values.redis.tls.existingSecret }}
