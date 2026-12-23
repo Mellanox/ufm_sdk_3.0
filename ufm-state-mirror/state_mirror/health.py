@@ -62,6 +62,13 @@ class HealthState:
     published. It reports not ready for as long as it runs, which takes it out
     of the Service, and stays alive so nothing restarts it into a fight for
     the epoch.
+
+    Imports are part of the startup gate: the sidecar is not ready until every
+    ``required`` import is in sync, which means that since this process started
+    a pass compared the whole view with a complete manifest. That latches as
+    well. An import that fails or lags afterwards, or a required import that a
+    classifier reload adds, does not withdraw readiness; both show in the
+    import metrics.
     """
 
     def __init__(self, *, allow_poll_only: bool = False):
@@ -105,6 +112,23 @@ class HealthState:
         self.classifier_reloads_total = 0
         self.classifier_reload_failures_total = 0
         self.classifier_reload_failed = False
+        # Imports (subscriber side): the status of each, and the startup gate.
+        # True from the start for a sidecar without imports.
+        self.imports: dict[str, dict] = {}
+        self.imports_synced_latched = False
+        self.imports_ready = True
+
+    def set_imports(self, statuses) -> None:
+        """Status of every import, from the import loop, after each check.
+
+        ``statuses`` are :class:`state_mirror.subscriber_loop.ImportStatus`.
+        """
+        with self._lock:
+            self.imports = {status.name: dict(vars(status)) for status in statuses}
+            waiting = [s.name for s in statuses if s.required and not s.synced]
+            if not waiting:
+                self.imports_synced_latched = True
+            self.imports_ready = self.imports_synced_latched or not waiting
 
     def set_publisher_epoch(self, epoch: int) -> None:
         with self._lock:
@@ -273,7 +297,12 @@ class HealthState:
 
     def is_ready(self) -> bool:
         with self._lock:
-            return self.readiness_latched and not self.publisher_fenced and not self.claims_blocking
+            return (
+                self.readiness_latched
+                and self.imports_ready
+                and not self.publisher_fenced
+                and not self.claims_blocking
+            )
 
     def is_alive(self, now: float | None = None, timeout: float = LIVENESS_TIMEOUT_S) -> bool:
         if now is None:
@@ -293,6 +322,7 @@ class HealthState:
             snap["export_revisions"] = dict(self.export_revisions)
             snap["claim_conflicts"] = dict(self.claim_conflicts)
             snap["imports_unowned"] = dict(self.imports_unowned)
+            snap["imports"] = {name: dict(status) for name, status in self.imports.items()}
         return snap
 
 
@@ -314,7 +344,10 @@ def render_metrics(state: HealthState) -> str:
     # Derive readiness from the same snapshot (not a second is_ready() lock) so
     # the gauge is consistent with the rest of this scrape.
     ready = (
-        snap["readiness_latched"] and not snap["publisher_fenced"] and not snap["claims_blocking"]
+        snap["readiness_latched"]
+        and snap["imports_ready"]
+        and not snap["publisher_fenced"]
+        and not snap["claims_blocking"]
     )
     gauge("state_mirror_ready", "1 if the sidecar is ready", int(ready))
     gauge(
