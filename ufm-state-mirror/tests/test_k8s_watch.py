@@ -1,0 +1,216 @@
+#
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# This software product is a proprietary product of Nvidia Corporation and its affiliates
+# (the "Company") and all right, title, and interest in and to the software
+# product, including all associated intellectual property rights, are and
+# shall remain exclusively with the Company.
+#
+# This software product is governed by the End User License Agreement
+# provided with the software product.
+#
+
+"""The ConfigMap watch through the real kubernetes client.
+
+A local HTTP server answers as an API server does, so the requests the client
+sends and what it makes of the answers are the real ones. Skipped where the
+kubernetes client is not installed.
+"""
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+kubernetes = pytest.importorskip("kubernetes")
+
+from state_mirror.events import REASON_FORBIDDEN, ConfigMapEvents  # noqa: E402
+from state_mirror.k8s_client import K8sConfigMapApi  # noqa: E402
+from state_mirror.subscriber_loop import Targets  # noqa: E402
+
+SELECTOR = "state-mirror.nvidia.com/kind=manifest"
+KEY = "ufm:fabric-a:owner:ufm:state-mirror:manifest:conf"
+
+
+def _event(kind, name, version, key=KEY):
+    return {
+        "type": kind,
+        "object": {
+            "kind": "ConfigMap",
+            "apiVersion": "v1",
+            "metadata": {
+                "name": name,
+                "namespace": "ufm",
+                "resourceVersion": str(version),
+                "annotations": {"state-mirror.nvidia.com/key": key},
+            },
+        },
+    }
+
+
+EXPIRED = {
+    "type": "ERROR",
+    "object": {
+        "kind": "Status",
+        "apiVersion": "v1",
+        "status": "Failure",
+        "reason": "Expired",
+        "code": 410,
+        "message": "too old resource version: 100 (200)",
+    },
+}
+
+
+class _ApiServer:
+    """Answers the list and the watch of ConfigMaps of the namespace ``ufm``."""
+
+    def __init__(self):
+        self.requests = []
+        self.watch_events = []  # sent on a watch, which is then ended
+        self.watch_status = 200
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                url = urlparse(self.path)
+                query = {name: values[0] for name, values in parse_qs(url.query).items()}
+                server.requests.append((url.path, query))
+                if query.get("watch", "").lower() != "true":
+                    self._send(
+                        200,
+                        {
+                            "kind": "ConfigMapList",
+                            "apiVersion": "v1",
+                            "metadata": {"resourceVersion": "100"},
+                            "items": [],
+                        },
+                    )
+                elif server.watch_status != 200:
+                    self._send(
+                        server.watch_status,
+                        {"kind": "Status", "code": server.watch_status, "reason": "Forbidden"},
+                    )
+                else:
+                    self._send(200, *server.watch_events)
+
+            def _send(self, status, *documents):
+                body = "".join(json.dumps(document) + "\n" for document in documents).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self._httpd.server_address[1]}"
+
+    def close(self):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+@pytest.fixture
+def server():
+    server = _ApiServer()
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def api(server):
+    configuration = kubernetes.client.Configuration()
+    configuration.host = server.url
+    client = kubernetes.client.ApiClient(configuration)
+    yield K8sConfigMapApi(kubernetes.client.CoreV1Api(client), "ufm")
+    client.close()
+
+
+def test_watch_starts_at_the_version_of_a_list(server, api):
+    server.watch_events = [_event("MODIFIED", "sm-manifest-conf", 101)]
+
+    changes = list(api.watch_cms(SELECTOR, timeout_s=30))
+
+    assert changes == [
+        None,
+        {
+            "type": "MODIFIED",
+            "name": "sm-manifest-conf",
+            "annotations": {"state-mirror.nvidia.com/key": KEY},
+        },
+    ]
+    (list_path, listed), (watch_path, watched) = server.requests
+    assert list_path == watch_path == "/api/v1/namespaces/ufm/configmaps"
+    assert listed == {"labelSelector": SELECTOR, "limit": "1"}
+    assert watched == {
+        "labelSelector": SELECTOR,
+        "resourceVersion": "100",
+        "timeoutSeconds": "30",
+        "watch": "True",  # as the client writes it; the API server reads it as true
+    }
+
+
+def test_position_is_taken_before_the_watch_request_is_sent(server, api):
+    watch = api.watch_cms(SELECTOR, timeout_s=30)
+
+    assert next(watch) is None
+    assert len(server.requests) == 1  # the list only
+
+
+def test_created_changed_and_deleted_are_all_delivered(server, api):
+    server.watch_events = [
+        _event("ADDED", "a", 101),
+        _event("MODIFIED", "a", 102),
+        _event("DELETED", "a", 103),
+    ]
+
+    changes = list(api.watch_cms(SELECTOR, timeout_s=30))
+
+    assert [change["type"] for change in changes[1:]] == ["ADDED", "MODIFIED", "DELETED"]
+
+
+def test_watch_that_the_server_ends_ends_without_an_error(server, api):
+    assert list(api.watch_cms(SELECTOR, timeout_s=30)) == [None]
+    assert len(server.requests) == 2  # no second watch from inside the client
+
+
+def test_version_that_is_too_old_is_raised(server, api):
+    server.watch_events = [EXPIRED]
+
+    with pytest.raises(kubernetes.client.exceptions.ApiException) as raised:
+        list(api.watch_cms(SELECTOR, timeout_s=30))
+
+    assert raised.value.status == 410
+    assert len(server.requests) == 2  # not tried again from inside the client
+
+
+def test_watch_that_is_not_permitted_is_raised_as_forbidden(server, api):
+    server.watch_status = 403
+
+    with pytest.raises(kubernetes.client.exceptions.ApiException) as raised:
+        list(api.watch_cms(SELECTOR, timeout_s=30))
+
+    assert ConfigMapEvents(api).reason(raised.value) == REASON_FORBIDDEN
+
+
+def test_source_yields_the_key_of_the_manifest(server, api):
+    server.watch_events = [_event("MODIFIED", "sm-manifest-conf", 101)]
+    source = ConfigMapEvents(api, timeout_s=30)
+
+    items = list(source.listen(Targets("fabric-a", frozenset({("ufm", "conf")}))))
+
+    assert repr(items[0]) == "READY"
+    assert items[1:] == [KEY]
+    assert server.requests[0][1]["labelSelector"] == (
+        "app.kubernetes.io/managed-by=state-mirror,"
+        "state-mirror.nvidia.com/deployment=fabric-a,"
+        "state-mirror.nvidia.com/kind=manifest"
+    )

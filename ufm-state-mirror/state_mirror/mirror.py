@@ -31,7 +31,14 @@ import time
 from collections import OrderedDict
 from contextlib import suppress
 
-from state_mirror.classifier import Classifier, ClassifierError, Entry, Handler
+from state_mirror.classifier import (
+    SCHEMA_VERSION_SHARING,
+    Classifier,
+    ClassifierError,
+    Entry,
+    Handler,
+)
+from state_mirror.events import listener_from_env
 from state_mirror.handlers import MirrorResult, make_handler
 from state_mirror.handlers.base import path_exists
 from state_mirror.handlers.sqlite import SqliteHandler
@@ -52,6 +59,7 @@ from state_mirror.reload import (
     ReloadRejected,
     WatchUnavailable,
 )
+from state_mirror.subscriber_loop import Subscriber, subscriber_from_env
 from state_mirror.watcher import MirrorEventHandler, PathResolver, build_observer
 
 log = logging.getLogger("state_mirror.mirror")
@@ -86,8 +94,12 @@ class Mirror:
         classifier_file: ClassifierFile | None = None,
         reload_check_interval_s: float = DEFAULT_CHECK_INTERVAL_S,
         claims: Claims | None = None,
+        subscriber: Subscriber | None = None,
     ):
         self.store = store
+        # Set for a version 2 classifier: keeps the views of its imports up to
+        # date in its own thread. The mirror only tells it about a reload.
+        self._subscriber = subscriber
         self.state = state or HealthState()
         self._ufm_version = ufm_version
         self._written_by = written_by
@@ -1055,6 +1067,8 @@ class Mirror:
             self._cleanup_observer(previous)
         elif observer is not None:
             self.state.mark_watching(True, all_required_armed=True)
+        if self._subscriber is not None:
+            self._subscriber.reconfigure(classifier)
         for name in retired:
             self.state.forget_export(name)
         # Every entry of ``classifier`` has a handler again.
@@ -1326,6 +1340,12 @@ def main() -> int:
                 on_fenced=lambda _epoch, _pod_uid: state.mark_publisher_fenced(),
                 on_revision=state.set_export_revision,
             )
+        subscriber = None
+        listener = None
+        if classifier.schema_version == SCHEMA_VERSION_SHARING:
+            # Also without imports: a reload can add one.
+            subscriber = subscriber_from_env(classifier, store)
+            listener = listener_from_env(subscriber, store)
         mirror = Mirror(
             classifier,
             store,
@@ -1335,6 +1355,7 @@ def main() -> int:
             max_queue=max_queue,
             publisher=publisher,
             claims=claims,
+            subscriber=subscriber,
             classifier_file=classifier_file,
             reload_check_interval_s=float(
                 os.environ.get("STATE_MIRROR_RELOAD_CHECK_SECONDS", DEFAULT_CHECK_INTERVAL_S)
@@ -1343,6 +1364,10 @@ def main() -> int:
     except Exception:
         log.exception("state-mirror sidecar failed to initialize")
         return 1
+    if subscriber is not None:
+        subscriber.start()
+        if listener is not None:
+            listener.start()
     mirror.run_forever()
     return 0
 
