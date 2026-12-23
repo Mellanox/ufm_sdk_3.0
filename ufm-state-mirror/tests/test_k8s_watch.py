@@ -19,6 +19,7 @@ kubernetes client is not installed.
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
@@ -28,7 +29,7 @@ import pytest
 kubernetes = pytest.importorskip("kubernetes")
 
 from state_mirror.events import REASON_FORBIDDEN, ConfigMapEvents  # noqa: E402
-from state_mirror.k8s_client import K8sConfigMapApi  # noqa: E402
+from state_mirror.k8s_client import configmap_api_from_env  # noqa: E402
 from state_mirror.subscriber_loop import Targets  # noqa: E402
 
 SELECTOR = "state-mirror.nvidia.com/kind=manifest"
@@ -69,12 +70,19 @@ class _ApiServer:
 
     def __init__(self):
         self.requests = []
+        self.stalled = []
+        self.resume = threading.Event()
+        self.resume.set()
         self.watch_events = []  # sent on a watch, which is then ended
         self.watch_status = 200
         server = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
+                if not server.resume.is_set():
+                    server.stalled.append(self.command)
+                    server.resume.wait(3)
+                    return
                 url = urlparse(self.path)
                 query = {name: values[0] for name, values in parse_qs(url.query).items()}
                 server.requests.append((url.path, query))
@@ -96,6 +104,8 @@ class _ApiServer:
                 else:
                     self._send(200, *server.watch_events)
 
+            do_POST = do_PUT = do_DELETE = do_GET
+
             def _send(self, status, *documents):
                 body = "".join(json.dumps(document) + "\n" for document in documents).encode()
                 self.send_response(status)
@@ -115,6 +125,7 @@ class _ApiServer:
         return f"http://127.0.0.1:{self._httpd.server_address[1]}"
 
     def close(self):
+        self.resume.set()
         self._httpd.shutdown()
         self._httpd.server_close()
 
@@ -128,11 +139,39 @@ def server():
 
 @pytest.fixture
 def api(server):
-    configuration = kubernetes.client.Configuration()
-    configuration.host = server.url
-    client = kubernetes.client.ApiClient(configuration)
-    yield K8sConfigMapApi(kubernetes.client.CoreV1Api(client), "ufm")
-    client.close()
+    def configure(client_configuration):
+        client_configuration.host = server.url
+
+    with patch.object(kubernetes.config, "load_incluster_config", configure):
+        adapter = configmap_api_from_env("ufm")
+    yield adapter
+    adapter._api.api_client.close()
+
+
+def test_stalled_requests_time_out_once_then_recover(server, api, monkeypatch):
+    from urllib3.exceptions import MaxRetryError, ReadTimeoutError
+
+    monkeypatch.setattr("state_mirror.k8s_client.CONFIGMAP_REQUEST_TIMEOUT_S", (0.5, 0.1))
+    fields = dict(labels={}, annotations={}, data={}, binary_data={})
+    server.resume.clear()
+    for method, call in [
+        ("GET", lambda: api.read_cm("test")),
+        ("GET", lambda: api.list_cms(SELECTOR)),
+        ("GET", lambda: next(api.watch_cms(SELECTOR, timeout_s=30))),
+        ("GET", lambda: api.write_cm("test", **fields)),
+        ("POST", lambda: api.write_cm_cas("test", expected_resource_version=None, **fields)),
+        ("PUT", lambda: api.write_cm_cas("test", expected_resource_version="1", **fields)),
+        ("DELETE", lambda: api.delete_cm("test")),
+    ]:
+        start = time.monotonic()
+        with pytest.raises((MaxRetryError, ReadTimeoutError)):
+            call()
+        assert time.monotonic() - start < 2
+        assert server.stalled == [method]
+        server.stalled.clear()
+    server.resume.set()
+    assert api.list_cms(SELECTOR) == []
+    assert list(api.watch_cms(SELECTOR, timeout_s=30)) == [None]
 
 
 def test_watch_starts_at_the_version_of_a_list(server, api):
@@ -168,7 +207,7 @@ def test_initial_list_and_watch_have_transport_timeouts(api):
 
     listing, watch = (call.kwargs["timeout"] for call in request.call_args_list)
     assert listing is not None
-    assert (listing.connect_timeout, listing.read_timeout) == (5, 30)
+    assert (listing.connect_timeout, listing.read_timeout) == (5, 10)
     assert (watch.connect_timeout, watch.read_timeout) == (10, 45)
 
 

@@ -66,16 +66,19 @@ class _VersionedCoreV1:
         self.replaced_versions = []
         self.conflict_once = False
 
-    def read_namespaced_config_map(self, name, namespace):
+    def read_namespaced_config_map(self, name, namespace, *, _request_timeout):
+        assert _request_timeout == (5, 10)
         if self.current is None:
             raise _ApiException(404)
         return self.current
 
-    def create_namespaced_config_map(self, namespace, body):
+    def create_namespaced_config_map(self, namespace, body, *, _request_timeout):
+        assert _request_timeout == (5, 10)
         body.metadata.resource_version = "1"
         self.current = body
 
-    def replace_namespaced_config_map(self, name, namespace, body):
+    def replace_namespaced_config_map(self, name, namespace, body, *, _request_timeout):
+        assert _request_timeout == (5, 10)
         self.replaced_versions.append(body.metadata.resource_version)
         if self.conflict_once:
             self.conflict_once = False

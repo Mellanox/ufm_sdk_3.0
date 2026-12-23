@@ -28,6 +28,8 @@ from __future__ import annotations
 import logging
 import os
 
+from state_mirror.progress import backend_progress
+
 log = logging.getLogger(__name__)
 
 # Connection timeout for the streaming watch.
@@ -35,9 +37,9 @@ WATCH_CONNECT_TIMEOUT_S = 10.0
 # How much longer than the watch itself its connection may stay silent.
 WATCH_READ_GRACE_S = 15.0
 
-# Timeouts of a ConfigMap read and of a list: (connect, read) seconds. A stalled
-# connection ends with an error the callers handle, instead of holding them.
-CONFIGMAP_REQUEST_TIMEOUT_S = (5.0, 30.0)
+# Keep a single connect + read comfortably below the 30s liveness window.
+# The mirror reports progress between requests, including conflict retries.
+CONFIGMAP_REQUEST_TIMEOUT_S = (5.0, 10.0)
 
 _NAMESPACE_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
@@ -54,13 +56,15 @@ class K8sConfigMapApi:
         self._api = core_v1
         self._ns = namespace
 
+    def _request(self, method, *args, **kwargs):
+        backend_progress()
+        return method(*args, _request_timeout=CONFIGMAP_REQUEST_TIMEOUT_S, **kwargs)
+
     def read_cm(self, name: str):
         from kubernetes.client.exceptions import ApiException
 
         try:
-            cm = self._api.read_namespaced_config_map(
-                name, self._ns, _request_timeout=CONFIGMAP_REQUEST_TIMEOUT_S
-            )
+            cm = self._request(self._api.read_namespaced_config_map, name, self._ns)
         except ApiException as exc:
             if exc.status == 404:
                 return None
@@ -90,12 +94,12 @@ class K8sConfigMapApi:
         # with the same desired data is safe.
         for attempt in range(3):
             try:
-                current = self._api.read_namespaced_config_map(name, self._ns)
+                current = self._request(self._api.read_namespaced_config_map, name, self._ns)
             except ApiException as exc:
                 if exc.status != 404:
                     raise
                 try:
-                    self._api.create_namespaced_config_map(self._ns, body())
+                    self._request(self._api.create_namespaced_config_map, self._ns, body())
                     return
                 except ApiException as create_exc:
                     if create_exc.status != 409 or attempt == 2:
@@ -104,8 +108,11 @@ class K8sConfigMapApi:
 
             resource_version = current.metadata.resource_version
             try:
-                self._api.replace_namespaced_config_map(
-                    name, self._ns, body(resource_version=resource_version)
+                self._request(
+                    self._api.replace_namespaced_config_map,
+                    name,
+                    self._ns,
+                    body(resource_version=resource_version),
                 )
                 return
             except ApiException as exc:
@@ -116,7 +123,7 @@ class K8sConfigMapApi:
         from kubernetes.client.exceptions import ApiException
 
         try:
-            self._api.delete_namespaced_config_map(name, self._ns)
+            self._request(self._api.delete_namespaced_config_map, name, self._ns)
         except ApiException as exc:
             if exc.status != 404:
                 raise
@@ -148,9 +155,9 @@ class K8sConfigMapApi:
         )
         try:
             if expected_resource_version is None:
-                self._api.create_namespaced_config_map(self._ns, body)
+                self._request(self._api.create_namespaced_config_map, self._ns, body)
             else:
-                self._api.replace_namespaced_config_map(name, self._ns, body)
+                self._request(self._api.replace_namespaced_config_map, name, self._ns, body)
         except ApiException as exc:
             if exc.status == 409:
                 return False
@@ -158,8 +165,8 @@ class K8sConfigMapApi:
         return True
 
     def list_cms(self, label_selector: str) -> list[dict]:
-        resp = self._api.list_namespaced_config_map(
-            self._ns, label_selector=label_selector, _request_timeout=CONFIGMAP_REQUEST_TIMEOUT_S
+        resp = self._request(
+            self._api.list_namespaced_config_map, self._ns, label_selector=label_selector
         )
         return [self._to_dict(cm) for cm in resp.items]
 
@@ -185,11 +192,11 @@ class K8sConfigMapApi:
         from kubernetes.client.exceptions import ApiException
         from kubernetes.watch.watch import iter_resp_lines
 
-        listing = self._api.list_namespaced_config_map(
+        listing = self._request(
+            self._api.list_namespaced_config_map,
             self._ns,
             label_selector=label_selector,
             limit=1,
-            _request_timeout=CONFIGMAP_REQUEST_TIMEOUT_S,
         )
         # Returns when the answer has started; a refusal is raised here.
         response = self._api.list_namespaced_config_map(
@@ -251,11 +258,14 @@ def detect_namespace() -> str:
         return "default"
 
 
-def configmap_api_from_env() -> K8sConfigMapApi:
-    """Build a :class:`K8sConfigMapApi` using in-cluster config (HLD 5.3.x)."""
+def configmap_api_from_env(namespace: str | None = None) -> K8sConfigMapApi:
+    """Build a dedicated client without urllib3's automatic GET retries."""
     from kubernetes import client, config
 
-    config.load_incluster_config()
-    namespace = detect_namespace()
+    configuration = client.Configuration()
+    config.load_incluster_config(client_configuration=configuration)
+    configuration.retries = 0
+    if namespace is None:
+        namespace = detect_namespace()
     log.info("ConfigMap backend bound to namespace %s", namespace)
-    return K8sConfigMapApi(client.CoreV1Api(), namespace)
+    return K8sConfigMapApi(client.CoreV1Api(client.ApiClient(configuration)), namespace)

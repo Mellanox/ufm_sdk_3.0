@@ -34,6 +34,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from state_mirror.progress import backend_progress
 from state_mirror.redis_errors import classify_redis_error
 
 log = logging.getLogger(__name__)
@@ -261,6 +262,7 @@ def write_pair(client: Any, body_key: str, body: bytes, meta: Meta) -> None:
         pipe = client.pipeline(transaction=True)
         pipe.set(body_key, body)
         pipe.set(meta_key(body_key), meta.to_json())
+        backend_progress()
         pipe.execute()
     except Exception as exc:  # redis.RedisError, connection drops, etc.
         reason = classify_redis_error(exc)
@@ -281,6 +283,7 @@ def delete_pair(client: Any, body_key: str) -> None:
         pipe = client.pipeline(transaction=True)
         pipe.delete(body_key)
         pipe.delete(meta_key(body_key))
+        backend_progress()
         pipe.execute()
     except Exception as exc:
         reason = classify_redis_error(exc)
@@ -348,6 +351,7 @@ def read_and_verify(client: Any, body_key: str) -> Optional[tuple[bytes, Meta]]:
     ``WireError`` on a present-but-corrupt object.
     """
     try:
+        backend_progress()
         raw_meta = client.get(meta_key(body_key))
     except Exception as exc:
         reason = classify_redis_error(exc)
@@ -364,6 +368,7 @@ def read_and_verify(client: Any, body_key: str) -> Optional[tuple[bytes, Meta]]:
     _ensure_supported_format(meta, body_key)
 
     try:
+        backend_progress()
         body = client.get(body_key)
     except Exception as exc:
         reason = classify_redis_error(exc)

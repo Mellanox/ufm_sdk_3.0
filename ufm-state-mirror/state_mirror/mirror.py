@@ -50,6 +50,7 @@ from state_mirror.index import (
     default_claimant,
     warn_if_default_claimant,
 )
+from state_mirror.progress import mirror_heartbeat
 from state_mirror.publisher import DEFAULT_DELETE_GRACE_S, Publisher
 from state_mirror.redis_errors import LOCAL_IO_REASON, classify_redis_error
 from state_mirror.reload import (
@@ -1337,6 +1338,13 @@ class Mirror:
         NOT the per-DB SQLite cadence, which is each entry's ``poll_interval_ms``
         enforced inside :meth:`poll_sqlite`.
         """
+        token = mirror_heartbeat.set(self.state.heartbeat)
+        try:
+            self._run(scan_interval_s, poll_interval_s, startup_retry_s)
+        finally:
+            mirror_heartbeat.reset(token)
+
+    def _run(self, scan_interval_s: float, poll_interval_s: float, startup_retry_s: float) -> None:
         while not self.startup_once():
             log.error("startup reconcile incomplete; retrying in %.1fs", startup_retry_s)
             self._wakeup.wait(timeout=startup_retry_s)

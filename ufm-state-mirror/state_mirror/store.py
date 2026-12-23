@@ -37,6 +37,7 @@ from typing import Iterator, Optional, Protocol
 
 from state_mirror import keys, wire
 from state_mirror.k8s_errors import classify_k8s_error
+from state_mirror.progress import backend_progress
 from state_mirror.redis_errors import classify_redis_error
 from state_mirror.wire import Meta
 
@@ -117,6 +118,7 @@ class RedisStore(Store):
         return wire.read_and_verify(self._client, key)
 
     def get_meta(self, key: str) -> Optional[Meta]:
+        backend_progress()
         raw = self._client.get(wire.meta_key(key))
         return Meta.from_json(raw) if raw is not None else None
 
@@ -156,6 +158,7 @@ return 1
         channel, payload = event or ("", b"")
         expected_body, expected_meta = expected or (b"", None)
         try:
+            backend_progress()
             result = self._client.eval(
                 script,
                 2,
@@ -185,11 +188,14 @@ return 1
         # The prefix is literal text: a path such as ``cfg[1]/`` must not be
         # read as a character class by MATCH.
         found = []
+        backend_progress()
         for key in self._client.scan_iter(match=_glob_escape(prefix) + "*"):
+            backend_progress()
             found.append(key.decode() if isinstance(key, (bytes, bytearray)) else key)
         return found
 
     def probe(self) -> None:
+        backend_progress()
         self._client.ping()
 
 
