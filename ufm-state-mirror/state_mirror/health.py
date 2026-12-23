@@ -159,9 +159,21 @@ class HealthState:
         ``/ready``; it is latched only when nothing waits and the rest of the
         startup gate has latched too.
         """
-        if self._imports_reported and self.readiness_latched and not self._imports_waiting:
+        if (
+            self._imports_reported
+            and self.readiness_latched
+            and not self._imports_waiting
+            and not self.claims_blocking
+        ):
             self.imports_synced_latched = True
         self.imports_ready = self.imports_synced_latched or not self._imports_waiting
+
+    def synced_imports_after_startup(self) -> set[str]:
+        """Imports whose last good view can survive release of their owner."""
+        with self._lock:
+            if not self.imports_synced_latched:
+                return set()
+            return {name for name, status in self.imports.items() if status["synced"]}
 
     def set_publisher_epoch(self, epoch: int) -> None:
         with self._lock:
@@ -198,6 +210,7 @@ class HealthState:
                 self.imports_unowned[name] = 1
             self.claim_rejections_total += new_rejections
             self.claims_blocking = blocking
+            self._update_imports_gate()
 
     def forget_export(self, export: str) -> None:
         with self._lock:

@@ -861,8 +861,7 @@ class Mirror:
             # until the switch succeeds: the sidecar is not ready before that.
             self._report_claims(result, blocking=True)
             return None
-        self._report_claims(result)
-        return not result.blocking
+        return self._report_claims(result)
 
     def _claim_failed(self, exc: Exception, message: str) -> None:
         reason = _reason(exc)
@@ -906,8 +905,10 @@ class Mirror:
             ", ".join(sorted(names)),
         )
 
-    def _report_claims(self, result: ClaimResult, blocking: bool = False) -> None:
-        """Log and show ``result``. ``blocking`` holds readiness whatever it says."""
+    def _report_claims(self, result: ClaimResult, blocking: bool = False) -> bool:
+        """Record the claims and return whether they permit readiness."""
+        synced = self.state.synced_imports_after_startup()
+        blocking = blocking or result.blocks_readiness(synced)
         new = set(result.rejected) - self._conflicts
         for name in sorted(new):
             log.error(
@@ -923,15 +924,16 @@ class Mirror:
                 log.warning(
                     "import %s: no owner has claimed its export%s",
                     name,
-                    " (required: not ready)" if required else "",
+                    " (required: not ready)" if required and name not in synced else "",
                 )
         self._conflicts = set(result.rejected)
         self.state.set_claims(
             self._conflicts | self._reload_conflicts,
             set(result.unowned),
-            result.blocking or blocking,
+            blocking,
             new_rejections=len(new),
         )
+        return not blocking
 
     def _reload_declared(self, declared: Classifier) -> None:
         """Apply a changed classifier file, after its exports were claimed.

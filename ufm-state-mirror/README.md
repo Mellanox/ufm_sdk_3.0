@@ -627,7 +627,9 @@ view equal to it. An import without `required` never holds readiness.
 | A required import has not been in sync yet (not published, backend unreachable, a body missing) | 200 | 503 |
 | A required import has only an incomplete manifest. Its files are in the view | 200 | 503 |
 | After a sidecar restart the checkpoint is there, but the view could not be compared and repaired yet | 200 | 503 |
-| Every required import is in sync | 200 | 200 |
+| A required import has no claimed owner at startup, even with a saved manifest | 200 | 503 |
+| Every required import is in sync and has a claimed owner | 200 | 200 |
+| An owner releases its claim after startup and successful sync | 200 | 200 |
 | An optional import is missing or failing | 200 | 200 |
 | After the first sync: the backend fails, an import lags, or its manifest becomes incomplete | 200 | 200 |
 | The publisher of this sidecar is fenced, also after it was ready | 200 | 503 |
@@ -642,6 +644,11 @@ holds for a required import that a reload adds to a running sidecar: it does
 not withdraw readiness, and it is reported as not in sync until it is. (A
 reload that would add a required import nobody owns is refused, see "File
 ownership".)
+
+If an owner releases its claim after startup and sync, the importer keeps
+its last good view and stays ready. The next claim check logs a warning and
+sets `state_mirror_import_unowned` to 1. Before restarting the importer,
+restore the claim or remove the required import from its configuration.
 
 A checkpoint does not count as in sync. It says which manifest was applied
 before the restart, not what is in the view now, so the first check after a
