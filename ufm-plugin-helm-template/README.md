@@ -183,6 +183,45 @@ an init container, `state-mirror-wait`, that runs after the sidecar. The
 sidecar's startup probe then checks only that it runs (`/healthz`), so its
 liveness probe restarts a sidecar that gets stuck while the plugin waits.
 
+**Subscriber notifications.** To reload files without restarting the plugin,
+add an optional `notify` block to the subscriber. Use a StateMirror image that
+supports notification hooks and a receiver in the same pod. For example, the
+subscriber above can request a reload on subsequent changes by adding the
+following block alongside `mountPath`.
+
+```yaml
+notify:
+  enabled: true
+  url: "http://127.0.0.1:8080/reload"
+  method: POST
+  events: [create, update, delete]
+  notifyOnInitialSync: false
+  debounceMilliseconds: 500
+  timeoutSeconds: 5
+  failurePolicy: report
+```
+
+Only `enabled: true` and `url` are needed to turn on the hook. The other
+fields show their defaults. The chart passes the block to the corresponding
+import in the generated classifier. If you supply `stateMirror.classifierConfigMap`,
+put the block directly on the import in that ConfigMap.
+
+| Field | Behavior |
+| --- | --- |
+| `enabled` | Defaults to `false`. Omitting `notify` leaves the classifier unchanged. |
+| `url` | HTTP on `127.0.0.1` or `localhost` with an explicit port from 1 to 65535. An ASCII path and query are optional. |
+| `method` | Only `POST`. The request body is empty. |
+| `events` | Select one or more of `create`, `update` and `delete` when enabled. |
+| `notifyOnInitialSync` | Set to `true` to include changes before the first ready transition. |
+| `debounceMilliseconds` | Combine changes for 1 to 60000 milliseconds. |
+| `timeoutSeconds` | Allow 1 to 60 seconds for the whole attempt. |
+| `failurePolicy` | Only `report`. Failed calls are retried independently of readiness. |
+
+Return a 2xx response to acknowledge the call. Receivers must accept repeated
+calls and validate related files before switching to them. A certificate and
+its key can arrive in separate revisions. See the [receiver contract](../ufm-state-mirror/README.md#import-notifications)
+and [CI values](ci-values-notify.yaml).
+
 **Upgrade.** Older installations with sharing disabled can keep their values.
 When enabling sharing, merge the new chart defaults with the release overrides,
 including `stateMirror` and the Redis connection settings if applicable.
@@ -346,6 +385,8 @@ that says what to change, when:
 - `stateMirror.deploymentId` is missing or not lowercase letters, digits and `-`
   (at most 48 characters), or the plugin's Kubernetes name (the owner name) is
   longer than 48 characters, or two plugin names give the same Kubernetes name;
+- an enabled notification hook has no URL, or a supplied URL does not use
+  HTTP on loopback with a valid port and request target;
 - two subscribers have the same `name`;
 - a subscriber has no `mountPath` (also when it is not `required`), the
   `mountPath` is not absolute or ends with `/`, it equals or lies inside the
@@ -623,6 +664,9 @@ helm lint . -f ci-values.yaml
 
 # Render lifecycle hooks and verify shutdown/claim-cleanup wiring
 python -m pytest -q tests/test_lifecycle.py
+
+# Render subscriber notifications and load the result with the SDK classifier
+python3 -m pytest -q tests/test_notify.py
 ```
 
 CI runs `helm lint` and `helm template` with the chart CI values and example files.

@@ -29,9 +29,9 @@ or :meth:`Subscriber.wake_manifest`. It only brings the next check forward; what
 the view becomes is decided by the manifest alone. A caller that may have missed
 changes (it was just connected, or connected again) asks for a full check.
 
-A failed check changes nothing: the view and the checkpoint stay as they are
-and the next check tries again, so the loop survives a backend outage and
-recovers from it without a restart.
+Backend failures before placement leave the view intact. A local failure can
+leave a partially updated view. The next pass reconciles it, and any pending
+notification waits for a successful pass on a complete manifest.
 
 **Checkpoint.** The (epoch, revision) of the manifest that was applied last is
 kept per import in ``<view root>/.state-mirror/checkpoint/<import>.json``. It is
@@ -59,12 +59,15 @@ import logging
 import os
 import threading
 import time
+import weakref
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 from state_mirror import keys
 from state_mirror.classifier import Classifier, Import
+from state_mirror.health import HealthState
+from state_mirror.notifier import Hook, Notifier
 from state_mirror.store import Store
 from state_mirror.subscriber import (
     PRIVATE_DIR,
@@ -73,6 +76,7 @@ from state_mirror.subscriber import (
     REASON_BODY_MISSING,
     REASON_CONFIG,
     REASON_INCOMPLETE,
+    REASON_INTERNAL,
     REASON_LOCAL,
     REASON_MANIFEST,
     REASON_NOT_PUBLISHED,
@@ -100,8 +104,6 @@ CHECKPOINT_SCHEMA_VERSION = 1
 
 # The manifest is older than the one that was applied last.
 REASON_STALE_MANIFEST = "stale_manifest"
-# A failure that is not one of the reasons of a pass: a bug, not a state.
-REASON_INTERNAL = "internal"
 
 # A check that finds a publication in flight is repeated at once this many
 # times, with this pause, before it counts as failed.
@@ -190,6 +192,7 @@ class ImportStatus:
 class _State:
     imported: Import
     status: ImportStatus
+    hook: Optional[Hook] = None
     checkpoint_loaded: bool = False
     # The revision in ``status.applied`` is in the view but its checkpoint is
     # not written yet (the write failed): written again before anything else.
@@ -223,6 +226,7 @@ class Subscriber:
         sleep: Callable[[float], None] = time.sleep,
         on_status: Optional[Callable[[list[ImportStatus]], None]] = None,
         on_run: Optional[Callable[[], None]] = None,
+        health: Optional[HealthState] = None,
     ):
         if poll_interval_s <= 0 or reconcile_interval_s <= 0:
             raise ValueError("the poll and the reconcile interval must be positive")
@@ -235,11 +239,16 @@ class Subscriber:
         self._monotonic = monotonic
         self._clock = clock
         self._sleep = sleep
+        self._health = health
+        self._notifier: Optional[Notifier] = None
+        self._draining = None
+        self._generations: dict[str, int] = {}
+        self._standalone_started = False
         self._on_status = on_status
         self._on_run = on_run
         self._lock = threading.Lock()
         self._report_lock = threading.Lock()
-        self._classifier = classifier
+        self._classifier = None  # Only initial configuration recovers notification records.
         self._states: dict[str, _State] = {}
         self._wakeup = threading.Event()
         self._stop = threading.Event()
@@ -259,7 +268,15 @@ class Subscriber:
             states: dict[str, _State] = {}
             for imported in classifier.imports:
                 current = self._states.get(imported.name)
-                if current is not None and current.imported == imported:
+                if current is not None and (
+                    current.imported == imported
+                    or (
+                        current.imported.notify.enabled == imported.notify.enabled
+                        and replace(current.imported, notify=imported.notify) == imported
+                    )
+                ):
+                    # URL and filter changes do not invalidate a sync or its checkpoint.
+                    current.imported = imported
                     states[imported.name] = current
                 else:
                     states[imported.name] = _State(
@@ -272,6 +289,7 @@ class Subscriber:
             replaced = [old for name, old in self._states.items() if states.get(name) is not old]
             for old in replaced:
                 old.retired = True
+            self._configure_notifications(classifier, states)
             self._classifier = classifier
             self._states = states
         for name in removed:
@@ -286,6 +304,51 @@ class Subscriber:
                 pass
         self._wakeup.set()
 
+    def _configure_notifications(self, classifier: Classifier, states: dict[str, _State]) -> None:
+        """Called under the subscriber lock. Never wait for a request on reload."""
+        enabled = any(item.notify.enabled for item in classifier.imports)
+        notifier = self._notifier
+        if not enabled:
+            if notifier is not None:
+                notifier.reconfigure(())
+                if self._health is not None:
+                    self._health.set_startup_callback(None)
+                # The last POST may still be in flight. Reuse its worker if
+                # re-enabled before it exits, and let stop() interrupt it.
+                self._draining = weakref.ref(notifier)
+                self._notifier = None
+            return
+
+        if notifier is None and self._draining is not None:
+            notifier = self._draining()
+            self._draining = None
+        if notifier is None:
+            notifier = Notifier(
+                classifier,
+                clock=self._monotonic,
+                wall_clock=self._clock,
+                generations=self._generations,
+                recover=self._classifier is None,
+                on_change=self._health.set_notification if self._health is not None else None,
+            )
+        else:
+            notifier.reconfigure(classifier.imports)
+        if self._notifier is None:
+            self._notifier = notifier
+            if self._health is not None:
+                self._health.set_startup_callback(notifier.mark_started)
+            elif self._standalone_started:
+                notifier.mark_started()
+        for name, state in states.items():
+            hook = notifier.hook(name)
+            if hook is not None and hook is not state.hook and hook.snapshot().state == "held":
+                # Same as wake(name, full=True) under the lock. Reconfigure
+                # wakes the loop once all new states have been installed.
+                state.force_full = True
+            state.hook = hook
+        if self._thread is not None and not self._stop.is_set():
+            notifier.start()
+
     @contextmanager
     def _changes(self, state: _State):
         """Held by a pass while it changes the view of ``state``."""
@@ -298,18 +361,33 @@ class Subscriber:
 
     def start(self) -> None:
         """Start the thread that checks the imports until :meth:`stop`."""
-        if self._thread is not None:
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="state-mirror-imports", daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            if self._notifier is not None:
+                self._notifier.start()
+            self._thread = threading.Thread(
+                target=self._run, name="state-mirror-imports", daemon=True
+            )
+            self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
         self._stop.set()
         self._wakeup.set()
-        if self._thread is not None:
-            self._thread.join(timeout)
-            self._thread = None
+        with self._lock:
+            thread = self._thread
+            notifier = self._notifier
+            if notifier is None and self._draining is not None:
+                notifier = self._draining()
+        if notifier is not None:
+            notifier.stop(max(0, deadline - time.monotonic()))
+        if thread is not None:
+            thread.join(max(0, deadline - time.monotonic()))
+            with self._lock:
+                if not thread.is_alive() and self._thread is thread:
+                    self._thread = None
 
     def wake(self, name: Optional[str] = None, *, full: bool = False) -> None:
         """Check ``name``, or every import, now instead of at the next poll.
@@ -365,6 +443,8 @@ class Subscriber:
         while not self._stop.is_set():
             # Cleared before the checks, so a wake during them is not lost.
             self._wakeup.clear()
+            if self._stop.is_set():
+                return
             try:
                 self.run_once()
             except Exception:
@@ -423,15 +503,15 @@ class Subscriber:
             return False, None
         except ImportFailed as failure:
             self._failed(state, failure.reason, str(failure), full)
-            self._report()
+            self._report(checked=True)
             return False, None
         except Exception as exc:
             log.exception("import %s: check failed unexpectedly", name)
             self._failed(state, REASON_INTERNAL, str(exc), full)
-            self._report()
+            self._report(checked=True)
             return False, None
         self._succeeded(state, result)
-        self._report()
+        self._report(checked=True)
         return True, result
 
     def _check(self, state: _State, classifier: Classifier, full: bool) -> Optional[ImportResult]:
@@ -481,13 +561,19 @@ class Subscriber:
                     manifest=manifest,
                     quiet=True,
                     guard=lambda: self._changes(state),
+                    before_change=state.hook.begin if state.hook is not None else None,
                 )
             except ImportFailed as failure:
+                if state.hook is not None:
+                    state.hook.finish(failure)
                 if failure.reason != REASON_PUBLISH_IN_FLIGHT or attempt == IN_FLIGHT_RETRIES:
                     raise
                 # The owner is between its two writes; its manifest follows.
                 self._sleep(IN_FLIGHT_RETRY_PAUSE_S)
                 continue
+            if state.hook is not None:
+                # Report the view even if persisting its checkpoint fails.
+                state.hook.finish(result)
             if found != applied:
                 # The view holds this revision now: remember it before the
                 # checkpoint is written, so a failed write cannot let an older
@@ -572,7 +658,7 @@ class Subscriber:
             status.failures_total[reason] = status.failures_total.get(reason, 0) + 1
             failures = status.consecutive_failures
         # One line when the import starts failing or fails in another way, not
-        # one per poll. The view keeps its last good copy in every case.
+        # one per poll.
         if reason == REASON_PUBLISH_IN_FLIGHT:
             if changed:
                 log.info("%s; the view is unchanged, waiting for the owner's manifest", message)
@@ -585,18 +671,30 @@ class Subscriber:
                     failures,
                 )
         elif changed:
-            log.warning("%s; the view is unchanged", message)
+            log.warning("%s", message)
 
     # --- for readiness and metrics ---------------------------------------
 
-    def _report(self) -> None:
-        if self._on_status is None:
-            return
+    def _report(self, *, checked: bool = False) -> None:
         # The copy and its delivery are one step, so reports reach ``on_status``
         # in the order they were taken: a copy taken before a reload cannot
         # arrive after the reload's own report and hide an import it added.
         with self._report_lock:
-            self._on_status(list(self.status().values()))
+            statuses = list(self.status().values())
+            if self._health is not None:
+                self._health.set_imports(statuses)
+            elif (
+                not self._standalone_started
+                and checked
+                and all(s.synced or not s.required for s in statuses)
+            ):
+                # A standalone subscriber has no mirror startup setter.
+                with self._lock:
+                    self._standalone_started = True
+                    if self._notifier is not None:
+                        self._notifier.mark_started()
+            if self._on_status is not None:
+                self._on_status(statuses)
 
     def status(self) -> dict[str, ImportStatus]:
         """A copy of the status of every import, by name."""
@@ -731,6 +829,7 @@ def subscriber_from_env(
     *,
     on_status: Optional[Callable[[list[ImportStatus]], None]] = None,
     on_run: Optional[Callable[[], None]] = None,
+    health: Optional[HealthState] = None,
 ) -> Subscriber:
     """A subscriber with the intervals of the environment."""
     return Subscriber(
@@ -738,6 +837,7 @@ def subscriber_from_env(
         store,
         on_status=on_status,
         on_run=on_run,
+        health=health,
         poll_interval_s=float(
             os.environ.get("STATE_MIRROR_IMPORT_POLL_SECONDS", DEFAULT_POLL_INTERVAL_S)
         ),

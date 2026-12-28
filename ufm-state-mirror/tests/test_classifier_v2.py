@@ -199,6 +199,14 @@ class TestLoad:
         assert imported.required is False
         assert imported.file_mode is None
 
+        assert imported.notify.enabled is False
+        assert imported.notify.method == "POST"
+        assert imported.notify.events == ("create", "update", "delete")
+        assert imported.notify.notify_on_initial_sync is False
+        assert imported.notify.debounce_milliseconds == 500
+        assert imported.notify.timeout_seconds == 5
+        assert imported.notify.failure_policy == "report"
+
     def test_import_with_include_and_mode(self):
         doc = _plugin_doc(
             imports=[
@@ -625,11 +633,124 @@ class TestValidationErrors:
     def test_18_bad_include_pattern(self, pattern):
         _rejects(_plugin_doc(imports=[_import(include=[pattern])]), "'include' pattern")
 
-    # 19 -- a change hook is asked for; this release has none.
-    @pytest.mark.parametrize("notify", [{"url": "http://127.0.0.1:9338/reload"}, {}, None])
-    def test_19_notify_is_not_supported_yet(self, notify):
-        doc = _plugin_doc(imports=[_import(notify=notify)])
-        _rejects(doc, "import 'opensm-config': 'notify' is not supported yet")
+    # 19 -- the hook is wrong.
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://10.0.0.5:9338/reload",
+            "https://127.0.0.1:9338/reload",
+            "http://127.0.0.1/reload",
+            "http://localhost.example.com:80/",
+            "http://user:pw@127.0.0.1:9338/",
+            "127.0.0.1:9338",
+            9338,
+            "http://127.0.0.1:0/",
+            "http://127.0.0.1:99999/",
+            "http://[::1]:80/",
+            "http://[localhost]:80",
+            "http://x[localhost]:80",
+            "http://[127.0.0.1]:80",
+            "http://localhost:4_5",
+            "http://127.0.0.1:+1",
+            "http://localhost:80/a\\b",
+            "http://0.0.0.0:80/",
+            "http://127.0.0.2:80/",
+            "http://127.0.0.1.example.com:80/",
+            "http://@127.0.0.1:80/",
+            "http://127.0.0.1:80\\@example.com/",
+            "http://127.0.0.1:80/x#frag",
+            "http://localhost:80/#",
+            "http://localhost:80/a b",
+            "http://localhost:80/a\tb",
+            "\rhttp://localhost:80/",
+            "http://localhost:80/\n",
+            "http://localhost:80/\x00",
+            "http://localhost:80/\x7f",
+            "http://127.0.0.1:80/café",
+        ],
+    )
+    def test_a31a_hook_url_is_not_loopback_http_with_a_port(self, url):
+        doc = _plugin_doc(imports=[_import(notify={"enabled": True, "url": url})])
+        _rejects(doc, "notify: 'url' must be http://127.0.0.1:<port> or http://localhost")
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://127.0.0.1:9338/cert_refresh",
+            "http://localhost:8080/r?x=1",
+            "HTTP://127.0.0.1:80/x",
+            "http://127.0.0.1:80/caf%C3%A9",
+            "http://localhost:1",
+            "http://127.0.0.1:65535/",
+        ],
+    )
+    def test_a31a_valid_loopback_url_is_preserved(self, url):
+        config = {
+            "enabled": True,
+            "url": url,
+            "events": ["update"],
+            "notifyOnInitialSync": True,
+            "debounceMilliseconds": 60000,
+            "timeoutSeconds": 60,
+        }
+        doc = _plugin_doc(imports=[_import(notify=config)])
+        hook = Classifier.from_dict(doc).imports[0].notify
+        assert hook.enabled
+        assert hook.notify_on_initial_sync
+        assert hook.url == url
+        assert hook.events == ("update",)
+        assert hook.debounce_milliseconds == 60000
+        assert hook.timeout_seconds == 60
+
+    @pytest.mark.parametrize(
+        ("field", "value"), [("debounceMilliseconds", 60001), ("timeoutSeconds", 61)]
+    )
+    def test_a31_rejects_excessive_delay(self, field, value):
+        _rejects(_plugin_doc(imports=[_import(notify={field: value})]), field)
+
+    def test_a31_empty_events_only_when_disabled(self):
+        hook = {"url": "http://localhost:8080/r", "events": [], "enabled": False}
+        doc = _plugin_doc(imports=[_import(notify=hook)])
+        assert Classifier.from_dict(doc).imports[0].notify.events == ()
+        hook["enabled"] = True
+        _rejects(_plugin_doc(imports=[_import(notify=hook)]), "events")
+
+    @pytest.mark.parametrize("invalid", [None, True, "POST", []])
+    def test_a31_notify_requires_mapping(self, invalid):
+        _rejects(_plugin_doc(imports=[_import(notify=invalid)]), "notify: must be a mapping")
+
+    def test_a31_unknown_notify_field(self):
+        _rejects(
+            _plugin_doc(imports=[_import(notify={"retries": 3})]), "notify: unknown field 'retries'"
+        )
+
+    @pytest.mark.parametrize("field", ["enabled", "notifyOnInitialSync"])
+    def test_a31_hook_flag_must_be_boolean(self, field):
+        _rejects(_plugin_doc(imports=[_import(notify={field: 1})]), field)
+
+    def test_a31_enabled_hook_needs_a_url(self):
+        _rejects(
+            _plugin_doc(imports=[_import(notify={"enabled": True})]),
+            "'url' is required when the hook is enabled",
+        )
+
+    def test_a31_hook_method_not_allowed(self):
+        doc = _plugin_doc(imports=[_import(notify={"method": "DELETE"})])
+        _rejects(doc, "'method' 'DELETE' is not allowed")
+
+    def test_a31_hook_event_not_allowed(self):
+        doc = _plugin_doc(imports=[_import(notify={"events": ["rename"]})])
+        _rejects(doc, "event 'rename' is not allowed")
+
+    def test_a31_hook_failure_policy_not_allowed(self):
+        doc = _plugin_doc(imports=[_import(notify={"failurePolicy": "required"})])
+        _rejects(doc, "'failurePolicy' 'required' is not allowed")
+
+    @pytest.mark.parametrize("field", ["debounceMilliseconds", "timeoutSeconds"])
+    @pytest.mark.parametrize("value", [0, -1, "5", True])
+    def test_a31_hook_number_is_not_positive(self, field, value):
+        doc = _plugin_doc(imports=[_import(notify={field: value})])
+        _rejects(doc, f"'{field}' must be")
 
     # 20 -- a member rule of today is broken.
     def test_20_image_baseline_without_path(self):

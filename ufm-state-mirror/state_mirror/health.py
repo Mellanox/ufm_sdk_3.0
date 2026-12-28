@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from state_mirror.k8s_errors import K8S_ERROR_REASONS
@@ -47,6 +48,17 @@ LIVENESS_TIMEOUT_S = 30.0
 BACKEND_ERROR_REASONS: tuple[str, ...] = tuple(
     sorted(set(REDIS_ERROR_REASONS) | set(K8S_ERROR_REASONS))
 )
+
+
+def _ready(fields, *, require_marker=True) -> bool:
+    """Probe and gauge must use the same readiness gates."""
+    return (
+        fields["readiness_latched"]
+        and fields["imports_ready"]
+        and not fields["publisher_fenced"]
+        and not fields["claims_blocking"]
+        and (fields["startup_marked"] or not require_marker)
+    )
 
 
 class HealthState:
@@ -77,6 +89,9 @@ class HealthState:
         self.required_watchers_armed = False
         self.allow_poll_only = allow_poll_only
         self.readiness_latched = False
+        self.startup_marked = False
+        self._startup_callback = None
+        self._startup_lock = threading.Lock()
         self.watchdog_active = False
         self.loop_started = False
         self.last_loop_tick = 0.0
@@ -118,6 +133,7 @@ class HealthState:
         # Imports (subscriber side): the status of each, and the startup gate.
         # True from the start for a sidecar without imports.
         self.imports: dict[str, dict] = {}
+        self._notifications = {}
         self.imports_synced_latched = False
         self.imports_ready = True
         self._imports_waiting = False
@@ -142,12 +158,20 @@ class HealthState:
         with self._lock:
             self.import_events = dict(vars(status))
 
+    def set_notification(self, name: str, snapshot) -> None:
+        """Receive immutable snapshots, including retries between import checks."""
+        with self._lock:
+            if snapshot is None:
+                self._notifications.pop(name, None)
+            else:
+                self._notifications[name] = snapshot
+
     def set_imports(self, statuses) -> None:
         """Status of every import, from the import loop, after each check.
 
         ``statuses`` are :class:`state_mirror.subscriber_loop.ImportStatus`.
         """
-        with self._lock:
+        with self._readiness_change():
             self.imports = {status.name: dict(vars(status)) for status in statuses}
             self._imports_waiting = any(s.required and not s.synced for s in statuses)
             self._imports_reported = True
@@ -205,7 +229,7 @@ class HealthState:
         A name that had a problem before and has none now stays in the output
         with 0, so an alert on the series resolves.
         """
-        with self._lock:
+        with self._readiness_change():
             for name in self.claim_conflicts:
                 self.claim_conflicts[name] = 0
             for name in conflicts:
@@ -247,7 +271,7 @@ class HealthState:
         self, watchdog_active: bool, *, all_required_armed: bool | None = None
     ) -> None:
         """Record observer state and re-evaluate the startup readiness gate."""
-        with self._lock:
+        with self._readiness_change():
             self.watchdog_active = watchdog_active
             self.required_watchers_armed = (
                 watchdog_active if all_required_armed is None else all_required_armed
@@ -256,7 +280,7 @@ class HealthState:
 
     def mark_initial_reconcile(self, succeeded: bool) -> None:
         """Record the latest startup reconcile result and evaluate readiness."""
-        with self._lock:
+        with self._readiness_change():
             self.initial_reconcile_ok = succeeded
             self._maybe_latch_ready()
 
@@ -352,14 +376,40 @@ class HealthState:
         with self._lock:
             self.snapshot_durations[db] = seconds
 
+    def set_startup_callback(self, callback) -> None:
+        """Attach the notifier before starting, or mark a hook enabled after startup."""
+        with self._startup_lock:
+            with self._lock:
+                self._startup_callback = callback
+                started = self.startup_marked
+            if started and callback is not None:
+                callback()
+
+    @contextmanager
+    def _readiness_change(self):
+        with self._lock:
+            yield
+            if self.startup_marked or not _ready(vars(self), require_marker=False):
+                return
+            if self._startup_callback is None:
+                self.startup_marked = True
+                return
+
+        # Serialize the first marker write with reconfiguration. A probe can
+        # still take the health lock while the filesystem operation is pending.
+        with self._startup_lock:
+            with self._lock:
+                if self.startup_marked:
+                    return
+                callback = self._startup_callback
+            if callback is not None:
+                callback()
+            with self._lock:
+                self.startup_marked = True
+
     def is_ready(self) -> bool:
         with self._lock:
-            return (
-                self.readiness_latched
-                and self.imports_ready
-                and not self.publisher_fenced
-                and not self.claims_blocking
-            )
+            return _ready(vars(self))
 
     def is_alive(self, now: float | None = None, timeout: float = LIVENESS_TIMEOUT_S) -> bool:
         if now is None:
@@ -381,6 +431,18 @@ class HealthState:
             snap["imports_unowned"] = dict(self.imports_unowned)
             snap["imports"] = {name: dict(status) for name, status in self.imports.items()}
             snap["import_events"] = dict(self.import_events)
+            snap["notifications"] = {
+                name: {
+                    "pending": int(status.state != "clear"),
+                    "held": int(status.state == "held"),
+                    "pending_since_timestamp_seconds": status.pending_since,
+                    "attempts_total": status.attempts,
+                    "failures_total": dict(status.failures),
+                    "consecutive_failures": status.consecutive_failures,
+                    "record_failures_total": status.record_failures,
+                }
+                for name, status in self._notifications.items()
+            }
         return snap
 
 
@@ -531,6 +593,45 @@ def _render_imports(snap: dict, now: float, lines: list[str]) -> None:
             )
 
 
+def _render_notifications(snap: dict, lines: list[str]) -> None:
+    imports = sorted(snap["imports"])
+    if not imports:
+        return
+    hooks = snap["notifications"]
+    prefix = "state_mirror_import_notify_"
+    lines.append(f"# HELP {prefix}enabled 1 if this import has a notification hook")
+    lines.append(f"# TYPE {prefix}enabled gauge")
+    for name in imports:
+        lines.append(f'{prefix}enabled{{import="{name}"}} {int(name in hooks)}')
+
+    enabled = [name for name in imports if name in hooks]
+    if not enabled:
+        return
+    for field, kind, description in (
+        ("pending", "gauge", "1 during a change or while a notification is pending"),
+        ("held", "gauge", "1 while waiting for a successful pass on a complete manifest"),
+        (
+            "pending_since_timestamp_seconds",
+            "gauge",
+            "Unix time of the oldest pending change, or 0",
+        ),
+        ("attempts_total", "counter", "Notification delivery attempts"),
+        ("failures_total", "counter", "Failed notification attempts by reason"),
+        ("consecutive_failures", "gauge", "Consecutive failed notification attempts"),
+        ("record_failures_total", "counter", "Failures writing a notification record or marker"),
+    ):
+        metric = prefix + field
+        lines.append(f"# HELP {metric} {description}")
+        lines.append(f"# TYPE {metric} {kind}")
+        for name in enabled:
+            value = hooks[name][field]
+            if field == "failures_total":
+                for reason, count in value.items():
+                    lines.append(f'{metric}{{import="{name}",reason="{reason}"}} {count}')
+            else:
+                lines.append(f'{metric}{{import="{name}"}} {value}')
+
+
 def render_metrics(state: HealthState, now: float | None = None) -> str:
     """Render the Prometheus text exposition for the current state."""
     snap = state.snapshot()
@@ -549,12 +650,7 @@ def render_metrics(state: HealthState, now: float | None = None) -> str:
 
     # Derive readiness from the same snapshot (not a second is_ready() lock) so
     # the gauge is consistent with the rest of this scrape.
-    ready = (
-        snap["readiness_latched"]
-        and snap["imports_ready"]
-        and not snap["publisher_fenced"]
-        and not snap["claims_blocking"]
-    )
+    ready = _ready(snap)
     gauge("state_mirror_ready", "1 if the sidecar is ready", int(ready))
     gauge(
         "state_mirror_poll_only_enabled",
@@ -711,6 +807,7 @@ def render_metrics(state: HealthState, now: float | None = None) -> str:
         events["failures_total"],
     )
     _render_imports(snap, now, lines)
+    _render_notifications(snap, lines)
 
     return "\n".join(lines) + "\n"
 

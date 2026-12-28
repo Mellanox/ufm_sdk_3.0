@@ -37,6 +37,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Iterable, Optional
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -66,6 +67,11 @@ RESERVED_EXPORT_NAME = keys.CONTROL_SEGMENT
 SHARED_FILES_ROOT = "/opt/ufm/files"
 # A plugin's own volumes and the directory each one stands for in the UFM tree.
 PLUGIN_LOCAL_ROOTS = (("/config", "conf"), ("/data", "data"))
+
+NOTIFY_METHODS = ("POST",)
+NOTIFY_EVENTS = ("create", "update", "delete")
+NOTIFY_FAILURE_POLICIES = ("report",)
+NOTIFY_HOSTS = ("127.0.0.1", "localhost")
 
 # Directories below which an import may write its view, separated by ':'. The
 # chart sets it from the volumes it mounts for imports. It is not a field of
@@ -263,6 +269,20 @@ class Export:
 
 
 @dataclass(frozen=True)
+class Notify:
+    """Optional local HTTP call after an imported file changes (HLD 10.5)."""
+
+    enabled: bool = False
+    method: str = "POST"
+    url: Optional[str] = None
+    events: tuple[str, ...] = NOTIFY_EVENTS
+    notify_on_initial_sync: bool = False
+    debounce_milliseconds: int = 500
+    timeout_seconds: int = 5
+    failure_policy: str = "report"
+
+
+@dataclass(frozen=True)
 class Import:
     """An export of another owner, copied into a local read-only view."""
 
@@ -273,6 +293,7 @@ class Import:
     include: tuple[str, ...] = ()
     required: bool = False
     file_mode: Optional[int] = None
+    notify: Notify = field(default_factory=Notify)
 
 
 @dataclass
@@ -542,7 +563,17 @@ _EXPORT_FIELDS = ("name", "root", "sharedRoot", "members")
 _EXPORT_SHORT_FIELDS = ("name", "source", "sharedRoot") + tuple(
     f for f in _MEMBER_FIELDS if f != "path"
 )
-_IMPORT_FIELDS = ("name", "from", "destination", "include", "required", "fileMode")
+_IMPORT_FIELDS = ("name", "from", "destination", "include", "required", "fileMode", "notify")
+_NOTIFY_FIELDS = (
+    "enabled",
+    "method",
+    "url",
+    "events",
+    "notifyOnInitialSync",
+    "debounceMilliseconds",
+    "timeoutSeconds",
+    "failurePolicy",
+)
 # Fields that are refused with an explanation instead of "unknown field".
 _TOP_HINTS = {
     "viewRoots": f"'viewRoots' is not a classifier field: the chart sets {VIEW_ROOTS_ENV}",
@@ -550,8 +581,27 @@ _TOP_HINTS = {
 _IMPORT_HINTS = {
     "owner": "'owner' and 'export' are written as one field, 'from: <owner>/<export>'",
     "export": "'owner' and 'export' are written as one field, 'from: <owner>/<export>'",
-    "notify": "'notify' is not supported yet: this release has no change hook",
 }
+
+
+def _is_loopback_url(url: Any) -> bool:
+    """Check the raw target before urlsplit can strip whitespace or control characters."""
+    if not isinstance(url, str) or not url.isascii() or not url.isprintable():
+        return False
+    if any(char in url for char in (" ", "@", "\\", "#")):
+        return False
+    try:
+        parts = urlsplit(url)
+        # Older Python versions accept brackets and non-decimal port syntax.
+        host, _, port = parts.netloc.partition(":")
+        return (
+            parts.scheme == "http"
+            and host.lower() in NOTIFY_HOSTS
+            and port.isdecimal()
+            and 1 <= int(port) <= 65535
+        )
+    except ValueError:
+        return False
 
 
 def view_roots_from_env() -> list[str]:
@@ -957,6 +1007,7 @@ class _SharingParser:
         include = self._include(raw.get("include"), ctx)
         required = self._collect(lambda: _coerce_bool(raw.get("required", False), "required", ctx))
         file_mode = self._file_mode(raw.get("fileMode"), ctx)
+        notify = self._notify(raw.get("notify", {}), f"{ctx}: notify")
         if len(self._errors) > before or name is None:
             return None
         return Import(
@@ -967,6 +1018,7 @@ class _SharingParser:
             include=tuple(include),
             required=required,
             file_mode=file_mode,
+            notify=notify,
         )
 
     def _source(self, raw: Any, ctx: str) -> tuple[Optional[Owner], Optional[str]]:
@@ -1007,6 +1059,63 @@ class _SharingParser:
             )
             return None
         return int(raw, 8)
+
+    def _notify(self, raw: Any, ctx: str) -> Notify:
+        if not self._mapping(raw, _NOTIFY_FIELDS, ctx):
+            return Notify()
+        enabled = self._collect(lambda: _coerce_bool(raw.get("enabled", False), "enabled", ctx))
+        method = raw.get("method", "POST")
+        if method not in NOTIFY_METHODS:
+            self._errors.append(
+                f"{ctx}: 'method' {method!r} is not allowed (allowed: {', '.join(NOTIFY_METHODS)})"
+            )
+        url = raw.get("url")
+        if url is None:
+            if enabled:
+                self._errors.append(f"{ctx}: 'url' is required when the hook is enabled")
+        elif not _is_loopback_url(url):
+            self._errors.append(
+                f"{ctx}: 'url' must be http://127.0.0.1:<port> or http://localhost:<port>"
+            )
+        events = self._list(
+            raw.get("events", list(NOTIFY_EVENTS)), f"{ctx}: events", required=bool(enabled)
+        )
+        for event in events:
+            if event not in NOTIFY_EVENTS:
+                self._errors.append(
+                    f"{ctx}: event {event!r} is not allowed (allowed: {', '.join(NOTIFY_EVENTS)})"
+                )
+        policy = raw.get("failurePolicy", "report")
+        if policy not in NOTIFY_FAILURE_POLICIES:
+            self._errors.append(
+                f"{ctx}: 'failurePolicy' {policy!r} is not allowed "
+                f"(allowed: {', '.join(NOTIFY_FAILURE_POLICIES)})"
+            )
+
+        def bounded(field_name: str, default: int, maximum: int) -> int:
+            value = _coerce_positive_int(raw.get(field_name, default), field_name, ctx)
+            if value > maximum:
+                raise ClassifierError(f"{ctx}: '{field_name}' must be <= {maximum}")
+            return value
+
+        return Notify(
+            enabled=bool(enabled),
+            method=method,
+            url=url,
+            events=tuple(e for e in events if isinstance(e, str)),
+            notify_on_initial_sync=bool(
+                self._collect(
+                    lambda: _coerce_bool(
+                        raw.get("notifyOnInitialSync", False), "notifyOnInitialSync", ctx
+                    )
+                )
+            ),
+            debounce_milliseconds=self._collect(
+                lambda: bounded("debounceMilliseconds", 500, 60000)
+            ),
+            timeout_seconds=self._collect(lambda: bounded("timeoutSeconds", 5, 60)),
+            failure_policy=policy,
+        )
 
     def _check_export_import_overlap(self, exports: list[Export], imports: list[Import]) -> None:
         """One local path cannot be both published and an imported view."""

@@ -131,6 +131,40 @@ bad "overlapping mounts with an own classifier" "overlaps the mountPath" \
   --set plugins.entries.plugin_subs.stateMirror.classifierConfigMap=mine \
   --set-json "${SUBS}=[$(sub a /opt/a),$(sub b /opt/a/b)]"
 
+echo "--- subscriber notifications"
+if helm lint "$CHART" -f "$CHART/ci-values-notify.yaml"; then
+  echo "  PASS: lint notification values"
+  PASS=$((PASS + 1))
+else
+  echo "  FAIL: lint notification values"
+  FAIL=$((FAIL + 1))
+fi
+notify_sub() {
+  printf '[{"name":"opensm","export":"opensm","mountPath":"/opt/opensm","notify":%s}]' "$1"
+}
+bad "enabled hook without URL" "notify.url is required when notify.enabled is true" \
+  --set-json "$SUBS=$(notify_sub '{"enabled":true}')"
+for url in 'http://example.org:8080/reload' 'https://localhost:8080/' \
+  'http://localhost' 'http://localhost:0' 'http://127.0.0.1:65536' \
+  'http://127.0.0.1:80.example.org' 'http://localhost:80@other' \
+  'http://127.0.0.1:80/#fragment' 'http://localhost:80/a b'; do
+  printf -v hook '{"enabled":true,"url":"%s"}' "$url"
+  bad "reject $url" "notify.url must be http://127.0.0.1:<port> or http://localhost:<port>" \
+    --set-json "$SUBS=$(notify_sub "$hook")"
+done
+bad "enabled hook with empty events" "subscribers.0.notify" \
+  --set-json "$SUBS=$(notify_sub '{"enabled":true,"url":"http://localhost:8080","events":[]}')"
+good "disabled hook without URL or events" \
+  --set-json "$SUBS=$(notify_sub '{"enabled":false,"events":[]}')"
+good "localhost with an explicit port" \
+  --set-json "$SUBS=$(notify_sub '{"enabled":true,"url":"http://localhost:65535/reload"}')"
+bad "unsupported method" "notify.method" \
+  --set-json "$SUBS=$(notify_sub '{"method":"GET"}')"
+bad "timeout exceeds the engine limit" "notify.timeoutSeconds" \
+  --set-json "$SUBS=$(notify_sub '{"timeoutSeconds":61}')"
+renders "notification URL in the generated import" 'url: http://127\.0\.0\.1:8080/reload\?source=opensm$' \
+  -f "$CHART/ci-values-notify.yaml" -s templates/plugin-state-mirror-classifier.yaml
+
 echo "--- valid values still render"
 good "the CI values"
 good "a disabled entry with the same Kubernetes name" \

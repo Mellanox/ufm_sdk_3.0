@@ -164,6 +164,18 @@ values). Arguments: root, name, k8sName, plugin.
 {{- fail (printf "plugin %s: subscribers[%d]: the name %q is used twice" $name $i $sub.name) -}}
 {{- end -}}
 {{- $subNames = append $subNames $sub.name -}}
+{{- with $sub.notify -}}
+{{- if and .enabled (not .url) -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s): notify.url is required when notify.enabled is true" $name $i $sub.name) -}}
+{{- end -}}
+{{- if hasKey . "url" -}}
+{{- $port := trimPrefix ":" (regexFind ":[0-9]+" .url) | atoi -}}
+{{- $loopback := regexMatch "(?i)^http://(127[.]0[.]0[.]1|localhost):[0-9]+([/?].*)?$" .url -}}
+{{- if or (not $loopback) (lt $port 1) (gt $port 65535) (not (regexMatch "^[!-~]+$" .url)) (contains "@" .url) (contains "#" .url) (contains "\\" .url) -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s): notify.url must be http://127.0.0.1:<port> or http://localhost:<port> with port 1-65535 and an optional ASCII path and query" $name $i $sub.name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $mount := toString $sub.mountPath -}}
 {{- if not (regexMatch "^/[^\\s]*[^/\\s]$" $mount) -}}
 {{- fail (printf "plugin %s: subscribers[%d] (%s): mountPath %q must be an absolute path without a trailing \"/\"" $name $i $sub.name $mount) -}}
@@ -219,6 +231,7 @@ k8sName, plugin.
 {{- $import := dict "name" .name "from" (printf "%s/%s" (.owner | default "ufm") .export) "destination" (printf "/views/%s" .name) "required" (.required | default false) -}}
 {{- if .include -}}{{- $_ := set $import "include" .include -}}{{- end -}}
 {{- if hasKey . "fileMode" -}}{{- $_ := set $import "fileMode" (toString .fileMode) -}}{{- end -}}
+{{- if hasKey . "notify" -}}{{- $_ := set $import "notify" .notify -}}{{- end -}}
 {{- $imports = append $imports $import -}}
 {{- end -}}
 {{- $_ := set $doc "imports" $imports -}}

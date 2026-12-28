@@ -74,3 +74,45 @@ spec:
               last good copy and the pod stays ready, but changes of the owner
               do not reach it. See state_mirror_import_failures_total for the
               reason and state_mirror_backend_reachable for the backend.
+        - alert: StateMirrorImportNotifyFailing
+          expr: state_mirror_import_notify_consecutive_failures >= 5
+          for: 5m
+          labels:
+            severity: warning
+            component: state-mirror
+          annotations:
+            summary: "StateMirror cannot notify the receiver for {{ $labels.import }}"
+            description: >-
+              At least five consecutive delivery attempts have failed and the
+              condition has persisted for 5m. Check state_mirror_import_notify_failures_total
+              by reason and the application's loopback endpoint. The view can
+              still receive updates.
+        - alert: StateMirrorImportNotifyHeld
+          expr: state_mirror_import_notify_held == 1
+          for: 10m
+          labels:
+            severity: warning
+            component: state-mirror
+          annotations:
+            summary: "StateMirror notification for {{ $labels.import }} is on hold"
+            description: >-
+              Delivery has waited 10m for a successful pass on a complete
+              manifest. Check state_mirror_import_complete and
+              state_mirror_import_failures_total, then inspect the owner's export.
+        - alert: StateMirrorImportNotifyStuck
+          expr: >-
+            state_mirror_import_notify_pending == 1
+            and state_mirror_import_notify_held == 0
+            and state_mirror_import_notify_pending_since_timestamp_seconds > 0
+            and state_mirror_import_notify_consecutive_failures == 0
+            and (time() - state_mirror_import_notify_pending_since_timestamp_seconds) > 840
+          for: 1m
+          labels:
+            severity: warning
+            component: state-mirror
+          annotations:
+            summary: "StateMirror notification for {{ $labels.import }} is overdue"
+            description: >-
+              A notification has been pending for over 14m with no current
+              delivery failure or hold for the last minute. Check the sidecar
+              logs and whether state_mirror_import_notify_attempts_total is advancing.
