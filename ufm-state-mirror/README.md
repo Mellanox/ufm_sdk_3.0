@@ -790,6 +790,17 @@ exports:
 | `REDIS_USERNAME`, `REDIS_PASSWORD` | _(none)_ | Auth of the Redis connection. Without a user name the default user is used. A per-owner ACL user needs the user name. |
 | `REDIS_SENTINEL_USERNAME`, `REDIS_SENTINEL_PASSWORD` | _(none)_ | Auth of the Sentinel connection only (a separate account from the data connection). |
 | `REDIS_USE_TLS`, `REDIS_CA_CERT` | `false` / _(none)_ | TLS. |
+| `REDIS_SOCKET_TIMEOUT`, `REDIS_CONNECT_TIMEOUT` | `5.0` / `5.0` seconds | Read and connect timeouts for both the master and each Sentinel connection. Use positive, finite values with headroom for a complete attempt inside the 30-second liveness window. |
+
+Sentinel discovery queries nodes sequentially. Each connection and command attempt
+reports progress to the calling mirror loop before bounded I/O, preserving the
+zero-retry policy. A discovery pass can therefore span multiple per-node timeouts
+without a false liveness failure. Background import/event threads do not refresh
+the mirror loop's heartbeat. Master and Sentinel credentials remain separate;
+existing TLS settings are retained. When adjusting timeouts, leave headroom for
+connection setup, authentication and command reads together inside the 30-second
+liveness window. Increasing liveness probe delays is not the repair for an
+unbounded Sentinel connection.
 
 ## Inventory of the old keys
 

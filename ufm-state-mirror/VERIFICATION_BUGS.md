@@ -1,6 +1,7 @@
 # Verification bug fixes: FR 5413034
 
-Source implementation for the nine issues in the 2026-12-23 version-2 review.
+Source implementation for the nine issues in the 2026-12-23 version-2 review,
+plus Sentinel outage follow-up #5544719.
 SDK baseline: `12c3b1a`; UFM baseline: `708db1cec8`.
 Both isolated branches are named `issue-5539233/verification-bugs`.
 
@@ -17,6 +18,7 @@ Both isolated branches are named `issue-5539233/verification-bugs`.
 | 5539270 | No direct change | Trap SIGTERM and Linux image-declared RTMIN+3 through the same stop function |
 | 5539271 | Explicit `retiredExports` required before claim release or manifest retirement; restart/reload/last-export cases tested | `stateMirror.retiredExports` passthrough and validation |
 | 5539274 | Restore log reports existing-state reuse; retention and claim recovery documentation | Clean-start steps for both backends, stale-handoff recovery, chart NOTES and troubleshooting documentation |
+| 5544719 | Explicit Sentinel connect/read timeouts; context-local progress before discovery attempts without extra retries; separate master/Sentinel authentication and TLS retained | Consume matching SDK image; no UFM source change |
 
 The export-retirement policy is explicit authorization: removing an existing export
 without listing it in `retiredExports` is refused. Intentional retirement still
@@ -37,7 +39,7 @@ image settings for that upgrade. See both chart READMEs for failure recovery.
 
 ## Automated validation
 
-- SDK: full pytest suite **1,745 passed, four skipped**; focused lifecycle, claimant cleanup, wire, readiness,
+- SDK: full pytest suite **1,757 passed, four skipped**; focused lifecycle, claimant cleanup, wire, readiness,
   retirement and upgrade regressions; Ruff 0.6.9 lint/format.
 - Plugin chart: fifteen lifecycle/render tests; all 66 existing validation checks;
   Helm lint; rendered classifiers also exercised by SDK publisher tests.
@@ -81,5 +83,12 @@ Run with pinned image digests and chart packages on both ConfigMap and Redis/Val
    survive refusal. Explicitly retire an export and confirm intentional deletion.
 7. Follow each backend's clean-start instructions and confirm bootstrap rather
    than restore. Verify metadata and state of another deployment remain intact.
+
+8. Repeat #5544719's plugin-only Redis/Sentinel network cut for at least 85 seconds
+   while an imported export changes. Confirm `/healthz` remains 200, restart count
+   is unchanged, existing view files survive and synchronization catches up after
+   reconnect. Include authenticated/TLS Sentinel where deployed. Capture previous
+   container logs, termination reason and resource metrics for any exit 137;
+   the later short-lived restarts in the report remain unexplained until verified.
 
 No cluster tests or external manual publication were performed in this workspace.
