@@ -27,8 +27,9 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Callable, Iterable, Mapping
 
-from state_mirror.classifier import Import, Notify
+from state_mirror.classifier import Classifier, Import, Notify
 from state_mirror.notify_http import FAILURES, Transport
+from state_mirror.notify_record import Record, Startup
 from state_mirror.subscriber import ImportFailed, ImportResult
 
 log = logging.getLogger(__name__)
@@ -47,6 +48,8 @@ class Snapshot:
     last_duration: float
     last_success: float
     notified: tuple[int, int] | None
+    kinds_unknown: bool
+    record_failures: int
 
 
 @dataclass
@@ -77,7 +80,7 @@ def _events(result: ImportResult | ImportFailed) -> set[str]:
 class Hook:
     """One enabled import. Keep pending work intact while a pass is applying."""
 
-    def __init__(self, imported, generation, wake, clock, wall_clock):
+    def __init__(self, imported, generation, wake, clock, wall_clock, startup, record):
         self.lock = threading.Lock()
         self.name = imported.name
         self.identity = (imported.owner, imported.export, imported.destination)
@@ -86,10 +89,16 @@ class Hook:
         self._wake = wake
         self._clock = clock
         self._wall = wall_clock
+        self._startup = startup
+        self._record = record
+        self.record_failures = 0
+        self._write_failed = False
+        self.kinds_unknown = False
         self.retired = False
         self.sequence = 0
         self.revision = (0, 0)
         self.applying = False
+        self._applying_since = 0.0
         self.state = "clear"
         self.kinds: set[str] = set()
         self.pending_since = 0.0
@@ -105,6 +114,58 @@ class Hook:
         self.notified: tuple[int, int] | None = None
         self._last_reason: str | None = None
 
+    def _initial(self) -> bool:
+        return (
+            self._record is not None
+            and not self._startup.started
+            and self._record.root not in self._startup.marked
+        )
+
+    def recover(self) -> None:
+        """A recovered record can never authorize a request until a complete pass."""
+        if self._record is None:
+            return
+        try:
+            data = self._record.load(self._wall())
+        except (OSError, ValueError, RecursionError) as exc:
+            log.warning("import %s: ignoring unreadable notification record: %s", self.name, exc)
+            self._persist()
+            return
+        if data is None:
+            return
+        if not self._initial():
+            self.kinds_unknown = data["kinds_unknown"] or data["state"] == "applying"
+            self.kinds = set(data["kinds"]).intersection(self.config.events)
+            if self.kinds_unknown or self.kinds:
+                self.state = "held"
+                self.pending_since = data["pending_since"]
+                self.revision = data["epoch"], data["revision"]
+        self._persist()
+
+    def _persist(self) -> None:
+        if self._record is None:
+            return
+        try:
+            if self.state == "clear" and not self.applying:
+                self._record.remove()
+            else:
+                self._record.save(
+                    "applying" if self.applying else self.state,
+                    self.kinds,
+                    self.kinds_unknown,
+                    self.revision,
+                    self.pending_since or self._applying_since,
+                )
+        except OSError as exc:
+            # Count an unwritable directory once per pass, even if both the
+            # provisional write and its replacement fail.
+            if not self._write_failed:
+                self.record_failures += 1
+                log.warning("import %s: cannot persist notification: %s", self.name, exc)
+            self._write_failed = True
+        else:
+            self._write_failed = False
+
     def snapshot(self) -> Snapshot:
         with self.lock:
             return Snapshot(
@@ -119,45 +180,54 @@ class Hook:
                 self.last_duration,
                 self.last_success,
                 self.notified,
+                self.kinds_unknown,
+                self.record_failures,
             )
 
     def begin(self) -> None:
         with self.lock:
             if not self.retired:
                 self.applying = True
+                self._applying_since = self._wall()
                 self._ack_during_pass = False
                 self.sequence += 1
+                self._write_failed = False
+                self._persist()
 
     def finish(self, result: ImportResult | ImportFailed) -> None:
         """Only a successful complete pass can release held changes."""
         events = _events(result)
-        with self.lock:
+        with self._startup.lock, self.lock:
             if self.retired:
                 return
             was_applying = self.applying
             self.applying = False
-            if isinstance(result, ImportResult):
-                self.revision = (result.epoch, result.revision)
-                complete = result.complete
-            else:
-                complete = False
+            complete = isinstance(result, ImportResult) and result.complete
+            if events and self._initial() and not self.config.notify_on_initial_sync:
+                self._clear()
+                self._persist()
+                return
             if not events and (was_applying or not complete or self.state != "held"):
                 if was_applying:
+                    self._persist()
                     self._wake.set()  # The first mutation failed. Resume the old schedule.
                 return
 
+            if isinstance(result, ImportResult):
+                self.revision = (result.epoch, result.revision)
             matched = events.intersection(self.config.events)
             if matched:
                 if self._ack_during_pass:
                     self._clear()
-                if not self.kinds:
+                if not self.kinds and not self.kinds_unknown:
                     self.pending_since = self._wall()
                 self.kinds.update(matched)
                 if self._inflight is not None:
                     if not self._inflight.following:
                         self._inflight.following_since = self._wall()
                     self._inflight.following.update(matched)
-            if not self.kinds:
+            if not self.kinds and not self.kinds_unknown:
+                self._persist()
                 return
             if not complete:
                 if self.state != "held":
@@ -167,6 +237,7 @@ class Hook:
                 if self.state == "held":
                     log.info("import %s: held notification released", self.name)
                 self._trigger()
+            self._persist()
             self._wake.set()
 
     def _trigger(self) -> None:
@@ -184,6 +255,7 @@ class Hook:
     def _clear(self) -> None:
         self.state = "clear"
         self.kinds.clear()
+        self.kinds_unknown = False
         self.pending_since = 0.0
         self.first_trigger = None
         self._ack_during_pass = False
@@ -201,8 +273,15 @@ class Hook:
         self.config = config
         self.generation = generation
         self.kinds.intersection_update(config.events)
-        if not self.kinds:
+        if not self.kinds and not self.kinds_unknown:
             self._clear()
+        self._persist()
+
+    def retire(self) -> None:
+        self.retired = True
+        self.applying = False
+        self._clear()
+        self._persist()
 
     def due(self) -> float | None:
         """The scheduler reads and claims work under the hook lock."""
@@ -247,10 +326,13 @@ class Hook:
             )
             if self.sequence == request.sequence and self.state == "owed":
                 self._clear()
+                self._persist()
             elif request.following:
+                self.kinds_unknown = False
                 self.kinds = request.following
                 self.first_trigger = request.first_trigger
                 self.pending_since = request.following_since
+                self._persist()
             elif self.applying:
                 # A later pass started but has yet to report its changes.
                 # Its first matching event starts a fresh debounce window.
@@ -270,7 +352,7 @@ class Notifier:
 
     def __init__(
         self,
-        imports: Iterable[Import],
+        imports: Iterable[Import] | Classifier,
         *,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -288,7 +370,19 @@ class Notifier:
         self._wake = threading.Event()
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
-        self.reconfigure(imports)
+        # A classifier supplies the validated view layout. Bare imports are
+        # for driving the state machine without a volume.
+        self._classifier = imports if isinstance(imports, Classifier) else None
+        self._startup = Startup(self._classifier.view_roots if self._classifier is not None else ())
+        self.reconfigure(self._classifier.imports if self._classifier is not None else imports)
+
+    def mark_started(self) -> None:
+        with self._lock, self._startup.lock:
+            failed = self._startup.mark()
+            for hook in self._hooks.values():
+                with hook.lock:
+                    if hook._record is not None and hook._record.root in failed:
+                        hook.record_failures += 1
 
     def hook(self, name: str) -> Hook | None:
         with self._lock:
@@ -306,14 +400,18 @@ class Notifier:
                             hook.configure(item.notify, self._generations[name])
                         del enabled[name]
                     else:
-                        hook.retired = True
-                        hook._clear()
+                        hook.retire()
                         del self._hooks[name]
                         self._generations[name] += 1
             for name, item in enabled.items():
                 generation = self._generations.get(name, 0) + 1
                 self._generations[name] = generation
-                self._hooks[name] = Hook(item, generation, self._wake, self._clock, self._wall)
+                record = Record(self._classifier, item) if self._classifier is not None else None
+                hook = Hook(
+                    item, generation, self._wake, self._clock, self._wall, self._startup, record
+                )
+                hook.recover()
+                self._hooks[name] = hook
         self._wake.set()
 
     def _pick(self, now: float) -> tuple[Hook | None, float | None]:
