@@ -37,9 +37,9 @@ image settings for that upgrade. See both chart READMEs for failure recovery.
 
 ## Automated validation
 
-- SDK: full pytest suite **1,721 passed, four skipped**; focused lifecycle, claimant cleanup, wire, readiness,
+- SDK: full pytest suite **1,745 passed, four skipped**; focused lifecycle, claimant cleanup, wire, readiness,
   retirement and upgrade regressions; Ruff 0.6.9 lint/format.
-- Plugin chart: fourteen lifecycle/render tests; all 66 existing validation checks;
+- Plugin chart: fifteen lifecycle/render tests; all 66 existing validation checks;
   Helm lint; rendered classifiers also exercised by SDK publisher tests.
 - UFM: 156 tests passed, two Linux realtime-signal cases skipped, across lifecycle,
   classifier/sharing/watchdog rendering, handoff/init, skeleton-upgrade and Docker

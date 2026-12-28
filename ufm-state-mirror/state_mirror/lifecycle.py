@@ -80,12 +80,33 @@ def _pod_selector(deployment) -> str:
     return ",".join(terms)
 
 
-def _has_state_mirror(deployment) -> bool:
-    spec = deployment.spec.template.spec
+def _spec_has_state_mirror(spec) -> bool:
     return any(
         container.name == "state-mirror"
         for container in (spec.init_containers or []) + (spec.containers or [])
     )
+
+
+def _has_state_mirror(deployment, core, namespace: str, deadline: Deadline) -> bool:
+    if _spec_has_state_mirror(deployment.spec.template.spec):
+        return True
+    # A rolling update may already have a plain template while old Pods still
+    # save state. Inspect every page before deciding this workload is unrelated.
+    selector = _pod_selector(deployment)
+    page = None
+    while True:
+        listing = deadline.call(
+            core.list_namespaced_pod,
+            namespace,
+            label_selector=selector,
+            limit=100,
+            _continue=page,
+        )
+        if any(_spec_has_state_mirror(pod.spec) for pod in listing.items):
+            return True
+        page = listing.metadata._continue
+        if not page:
+            return False
 
 
 def _scale_down(apps, namespace: str, deployment, deadline: Deadline, sleep: Callable) -> None:
@@ -142,7 +163,10 @@ def stop_workloads(
                 if (
                     _matches(selector, labels)
                     and deployment.metadata.name not in keep
-                    and (not state_mirror_only or _has_state_mirror(deployment))
+                    and (
+                        not state_mirror_only
+                        or _has_state_mirror(deployment, core, namespace, deadline)
+                    )
                 ):
                     selected[deployment.metadata.name] = deployment
             page = listing.metadata._continue
@@ -153,7 +177,7 @@ def stop_workloads(
             continue
         try:
             deployment = deadline.call(apps.read_namespaced_deployment, name, namespace)
-            if not state_mirror_only or _has_state_mirror(deployment):
+            if not state_mirror_only or _has_state_mirror(deployment, core, namespace, deadline):
                 selected[name] = deployment
         except Exception as exc:
             if getattr(exc, "status", None) != 404:

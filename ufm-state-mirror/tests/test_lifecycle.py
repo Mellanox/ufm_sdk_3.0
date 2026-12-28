@@ -74,7 +74,7 @@ class Core:
 
     def list_namespaced_pod(self, namespace, **kwargs):
         self.reads.append(kwargs)
-        return NS(items=next(self.pages))
+        return NS(items=next(self.pages), metadata=NS(_continue=None))
 
     def read_namespaced_config_map(self, name, namespace, **kwargs):
         if self.cm is None:
@@ -324,7 +324,7 @@ def test_sharing_removal_stops_former_sharer_and_keeps_plain_and_retained_plugin
     apps = Apps(removed, retained, plain)
     stop_workloads(
         apps,
-        Core([]),
+        Core([], []),
         "ns",
         selector="instance=release,component=plugin",
         keep=("sharing-retained",),
@@ -337,7 +337,7 @@ def test_named_plain_workload_is_not_scaled_by_state_mirror_only_stop():
     plain = deployment("a")
     plain.spec.template.spec.init_containers = []
     apps = Apps(plain)
-    stop_workloads(apps, Core(), "ns", deployments=("a",), state_mirror_only=True)
+    stop_workloads(apps, Core([]), "ns", deployments=("a",), state_mirror_only=True)
     assert not apps.scaled
 
 
@@ -356,3 +356,55 @@ def test_stop_refuses_replacement_after_successful_scale():
         stop_workloads(apps, core, "ns", deployments=("a",))
     assert apps.scaled == ["a"]
     assert core.reads == []
+
+
+@pytest.mark.parametrize("selection", [{"deployments": ("a",)}, {"selector": "instance=release"}])
+@pytest.mark.parametrize("container_type", ["init_containers", "containers"])
+def test_plain_template_with_old_state_mirror_pods_is_stopped(selection, container_type):
+    workload = deployment("a")
+    workload.spec.template.spec.init_containers = []
+    pod = NS(spec=NS(init_containers=[], containers=[]))
+    setattr(pod.spec, container_type, [NS(name="state-mirror")])
+    core = Core([pod], [])
+    apps = Apps(workload)
+    stop_workloads(apps, core, "ns", state_mirror_only=True, **selection)
+    assert apps.scaled == ["a"]
+    assert core.reads[0]["label_selector"] == "app=a"
+    assert core.reads[0]["_request_timeout"]
+    assert len(core.reads) == 2
+
+
+@pytest.mark.parametrize("selection", [{"deployments": ("a",)}, {"selector": "instance=release"}])
+def test_old_state_mirror_pod_on_later_page_is_found(selection):
+    workload = deployment("a")
+    workload.spec.template.spec.init_containers = []
+    plain = NS(spec=NS(init_containers=[], containers=[NS(name="application")]))
+    old = NS(spec=NS(init_containers=[NS(name="state-mirror")], containers=[]))
+
+    class PagedCore(Core):
+        def list_namespaced_pod(self, namespace, **kwargs):
+            self.reads.append(kwargs)
+            if len(self.reads) == 1:
+                return NS(items=[plain], metadata=NS(_continue="next-page"))
+            if len(self.reads) == 2:
+                assert kwargs["_continue"] == "next-page"
+                return NS(items=[old], metadata=NS(_continue=None))
+            return NS(items=[], metadata=NS(_continue=None))
+
+    core = PagedCore()
+    apps = Apps(workload)
+    stop_workloads(apps, core, "ns", state_mirror_only=True, **selection)
+    assert apps.scaled == ["a"]
+    assert len(core.reads) == 3
+
+
+@pytest.mark.parametrize("selection", [{"deployments": ("a",)}, {"selector": "instance=release"}])
+def test_plain_template_and_plain_pods_remain_running(selection):
+    workload = deployment("a")
+    workload.spec.template.spec.init_containers = []
+    plain = NS(spec=NS(init_containers=[], containers=[NS(name="application")]))
+    apps = Apps(workload)
+    core = Core([plain])
+    stop_workloads(apps, core, "ns", state_mirror_only=True, **selection)
+    assert apps.scaled == []
+    assert len(core.reads) == 1

@@ -227,8 +227,13 @@ class TestAdd:
         first = Sidecar(tree, any_store, both).start()
         self._delete(first, tree / "certs" / "web.crt")
 
-        # A new pod starts without the export, and a reload adds it back.
-        second = Sidecar(tree, any_store, _doc(tree, [_export(tree, "conf", [BLOB_A])])).start()
+        # Explicitly retire the live export, even though its current file list
+        # is empty; a reload then adds it back with its recorded deletes.
+        second = Sidecar(
+            tree,
+            any_store,
+            _doc(tree, [_export(tree, "conf", [BLOB_A])], retiredExports=["certs"]),
+        ).start()
         assert second.reload(both)
 
         assert read_manifest(any_store, UFM, "certs").deleted == ("web.crt",)

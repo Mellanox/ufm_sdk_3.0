@@ -532,9 +532,14 @@ deadline) and `--timeout 10m` on both `helm upgrade` and `helm uninstall`.
 The timeout passed to Helm applies separately to each hook wait; do not rely on
 an old install/upgrade command's timeout when subsequently uninstalling.
 
-On upgrade, the pre-upgrade hook first stops removed or disabled entries before
-their ordinary resources are deleted. It then releases claims for entries absent
-from `plugins.entries`. Entries with `enabled: false` keep their claims. Keep
+On upgrade, the pre-upgrade hook first stops every existing StateMirror-enabled
+plugin and waits for its Pods to end, including enabled entries whose sharing
+settings remain unchanged. This creates a quiescent boundary before the publisher
+activation protocol changes; the Deployment template image alone cannot identify
+the version running in old or terminating Pods. Expect a plugin interruption
+during upgrade. The hook then releases claims for entries absent from
+`plugins.entries`; entries with `enabled: false` keep their claims. After the hook
+succeeds, Helm applies the desired Deployment replicas. Keep
 `stateMirror.deploymentId`, `stateMirror.image.tag` and backend connection settings
 configured through the upgrade that removes the last entry, so cleanup still
 runs. The hook does not implement migration between deployment IDs or backends.
@@ -642,7 +647,7 @@ helm upgrade ufm-plugins ufm-plugins-<version>.tgz --reuse-values -f upgrade-one
 4. **Disable a plugin** with `enabled: false` and `--reuse-values`.
 5. **Full reconcile** with `--reset-values` and all plugin files.
 
-If a pre-upgrade cleanup hook fails after stopping removed or disabled workloads,
+If a pre-upgrade cleanup hook fails after stopping StateMirror-enabled workloads,
 Helm aborts the upgrade and those previous Deployments remain scaled to zero.
 Restore backend availability and retry the intended upgrade. To abandon that
 change, inspect the failed hook logs and deliberately restore the previous

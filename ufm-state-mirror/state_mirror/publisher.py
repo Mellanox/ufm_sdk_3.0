@@ -324,19 +324,23 @@ class PublisherRecord:
     started_at: str
     heartbeat_at: str
     state_mirror_version: str
+    # Exports activated by this epoch, registered before their first publish.
+    # None denotes a legacy record without the activation barrier.
+    exports: Optional[tuple[str, ...]] = None
 
     def to_body(self) -> bytes:
-        return _dumps(
-            {
-                "schema_version": PUBLISHER_SCHEMA_VERSION,
-                "epoch": self.epoch,
-                "claimant": self.claimant,
-                "pod_uid": self.pod_uid,
-                "started_at": self.started_at,
-                "heartbeat_at": self.heartbeat_at,
-                "state_mirror_version": self.state_mirror_version,
-            }
-        )
+        payload = {
+            "schema_version": PUBLISHER_SCHEMA_VERSION,
+            "epoch": self.epoch,
+            "claimant": self.claimant,
+            "pod_uid": self.pod_uid,
+            "started_at": self.started_at,
+            "heartbeat_at": self.heartbeat_at,
+            "state_mirror_version": self.state_mirror_version,
+        }
+        if self.exports is not None:
+            payload["exports"] = list(self.exports)
+        return _dumps(payload)
 
     @staticmethod
     def from_body(raw: bytes, key: str) -> "PublisherRecord":
@@ -348,6 +352,7 @@ class PublisherRecord:
             started_at=data.get("started_at") or "",
             heartbeat_at=data.get("heartbeat_at") or "",
             state_mirror_version=data.get("state_mirror_version") or "unknown",
+            exports=_key_list(data.get("exports"), key, "exports"),
         )
 
 
@@ -662,6 +667,10 @@ class Publisher:
             default=0,
         )
         epoch = self._take_epoch(highest)
+        # A reload may have registered another export after our first snapshot.
+        # The record CAS validated its retirement; include its manifest in the
+        # epoch stamp so an already in-flight old commit cannot publish it later.
+        left = self._find_left()
         for name, state in self._exports.items():
             # No record yet (a first start, or a manifest from before the
             # record): restore ran with this classifier just before.
@@ -820,7 +829,20 @@ class Publisher:
             previous = 0
             if stored is not None:
                 wire.verify_identity(stored[1], self._record_key, self.identity)
-                previous = PublisherRecord.from_body(stored[0], self._record_key).epoch
+                holder = PublisherRecord.from_body(stored[0], self._record_key)
+                previous = holder.epoch
+                # Activation and takeover CAS the same record. If the live pod
+                # activated an export after our manifest reads, refuse before
+                # fencing it; if takeover wins, activation must fail instead.
+                self._require_retirement(set(holder.exports or ()) - set(self._exports))
+                if holder.exports is None:
+                    # A legacy writer has no activation barrier. Its prepared
+                    # exports cannot be assumed abandoned while it can publish.
+                    self._require_retirement(
+                        name
+                        for name, (_state, manifest) in self._find_left().items()
+                        if manifest.provisional
+                    )
             now = wire.utcnow_iso()
             record = PublisherRecord(
                 epoch=max(previous, at_least) + 1,
@@ -829,6 +851,7 @@ class Publisher:
                 started_at=now,
                 heartbeat_at=now,
                 state_mirror_version=self._written_by,
+                exports=tuple(sorted(self._exports)),
             )
             written = self._put_control(
                 self._record_key, stored, record.to_body(), PUBLISHER_HANDLER
@@ -838,6 +861,22 @@ class Publisher:
                 return record.epoch
             log.info("publisher record changed while taking the epoch; reading it again")
         raise PublisherError(f"{self._record_key}: could not take an epoch, record keeps changing")
+
+    def _activate_exports(self, names: set[str]) -> None:
+        """Register a reload before activation, serialized against epoch takeover."""
+        for _attempt in range(_MAX_ATTEMPTS):
+            record = replace(self._record, exports=tuple(sorted(names)))
+            written = self._put_control(
+                self._record_key, self._record_stored, record.to_body(), PUBLISHER_HANDLER
+            )
+            if written is not None:
+                self._record, self._record_stored = record, written
+                return
+            if self._check_fence():
+                raise PublisherError("a newer publisher took the epoch before export activation")
+        raise PublisherError(
+            f"{self._record_key}: could not activate exports, record keeps changing"
+        )
 
     def _stamp_manifest(
         self,
@@ -914,9 +953,10 @@ class Publisher:
         caller with a liveness deadline can show that the reload is still moving.
 
         A new export gets its manifest stamped with the current epoch before
-        anything is published to it. This is the only step that can fail, and it
-        runs first: on a failure the publisher is unchanged and the caller keeps
-        the previous classifier.
+        anything is published to it. The prepared export set is then registered
+        in the publisher record before activation, serializing it with takeover.
+        Both operations can fail; they run before changing the active exports,
+        so the caller keeps the previous classifier on failure.
 
         Files that the new classifier no longer names leave the manifest with the
         next write, so subscribers stop seeing them. Their bodies stay in the
@@ -975,6 +1015,9 @@ class Publisher:
             added[name] = state
             if progress is not None:
                 progress()
+
+        if self.started and set(wanted) != set(self._exports):
+            self._activate_exports(set(wanted))
 
         removed = [name for name in self._exports if name not in wanted]
         for name in removed:

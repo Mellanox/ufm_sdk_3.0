@@ -967,6 +967,21 @@ retiredExports:
   - old-export
 ```
 
+An export registered by a live publisher requires explicit retirement even when
+its current file list is empty. Reload activation and replacement startup coordinate
+through the publisher record: refusing an omitted export leaves the live publisher's
+epoch unchanged, so it can continue saving. Failed preparation of a new export does
+not activate it and remains recoverable with the original classifier.
+
+Legacy images do not register export activation in the publisher record. Before
+starting this image against their retained state, stop the legacy publisher pods
+and wait for them to end. The paired UFM chart uses `Recreate`; the plugin chart's
+pre-upgrade hook stops every existing StateMirror workload, including old pods
+from an interrupted rollout. Custom deployments must provide the same ordering.
+A concurrent classifier reload in a legacy writer during a mixed-version rolling
+update is unsupported; reading its retained publisher record after shutdown remains
+supported.
+
 An active export cannot also be listed in `retiredExports`. An explicit retirement
 releases its claim and publishes an empty complete manifest, which removes its files
 from subscriber views; stored bodies are retained. Coordinate dependent plugins

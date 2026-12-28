@@ -129,16 +129,6 @@ spec:
             - {{ $selector | quote }}
             - --timeout
             - {{ $timeout | quote }}
-            {{- if eq $phase "pre-upgrade" }}
-            {{- range $pluginName := $.Values.plugins.entries | keys | sortAlpha }}
-            {{- $plugin := index $.Values.plugins.entries $pluginName }}
-            {{- $enabled := or (not (hasKey $plugin "enabled")) $plugin.enabled }}
-            {{- if and $enabled (include "ufm-plugin.usesStateSharing" $plugin) }}
-            - --keep-workload
-            - {{ printf "%s-plugin-%s" $.Values.ufmFullname ($pluginName | replace "_" "-") | quote }}
-            {{- end }}
-            {{- end }}
-            {{- end }}
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001

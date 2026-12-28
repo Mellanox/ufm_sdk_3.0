@@ -82,7 +82,7 @@ def test_disabled_entries_stop_but_keep_claims_and_other_release_is_untouched():
     stop_args = spec["initContainers"][0]["args"]
     release_args = spec["containers"][0]["args"]
     assert "ufm-ufm-enterprise-plugin-plugin-both" not in stop_args
-    assert "ufm-ufm-enterprise-plugin-plugin-subs" in stop_args
+    assert "--keep-workload" not in stop_args
     assert "plugin:plugin-both" in release_args
     assert release_args[release_args.index("--claimant-prefix") + 1] == "ufm-enterprise/test/"
 
@@ -236,7 +236,7 @@ def test_removing_last_sharing_setting_does_not_keep_the_old_sharer_running():
     args = jobs(docs)["pre-upgrade"]["spec"]["template"]["spec"]["initContainers"][0]["args"]
     assert "--state-mirror-only" in args  # avoids stopping ordinary plain plugins
     assert "ufm-ufm-enterprise-plugin-plugin-subs" not in args
-    assert "ufm-ufm-enterprise-plugin-plugin-both" in args
+    assert "--keep-workload" not in args
 
 
 @pytest.mark.parametrize("selector_key", ["app.kubernetes.io/instance", "plugin-name"])
@@ -277,3 +277,13 @@ def test_workload_pod_rules_do_not_block_lifecycle_jobs(selector_key, with_node_
         assert "app.kubernetes.io/instance" not in labels
         assert "plugin-name" not in labels
         assert labels["ufm.nvidia.com/helm-release"] == "test"
+
+
+def test_upgrade_quiesces_all_sharers_before_activation_protocol_takeover():
+    docs = render()
+    stop = jobs(docs)["pre-upgrade"]["spec"]["template"]["spec"]["initContainers"][0]
+    assert "--state-mirror-only" in stop["args"]
+    # Template images cannot prove which version an old/terminating Pod runs.
+    # Enabled sharers must stop too, including interrupted rolling upgrades.
+    assert "--keep-workload" not in stop["args"]
+    assert "--selector" in stop["args"]

@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
@@ -1385,6 +1386,7 @@ class TestPreparedReloadManifests:
         assert read_manifest(any_store, UFM, "a").provisional
 
         replacement = self.publisher(original, any_store)
+        record_before = any_store.get(RECORD_KEY)
         take_epoch = replacement._take_epoch
         established = []
 
@@ -1403,6 +1405,160 @@ class TestPreparedReloadManifests:
         with pytest.raises(PublisherError, match="retiredExports"):
             replacement.start()
         assert read_manifest(any_store, UFM, "a") == established[0]
+        assert any_store.get(RECORD_KEY) == record_before
+        assert publisher.can_flush()
+        assert not publisher.fenced
+        # The live publisher must still be able to save after refusal.
+        publisher._exports["a"].dirty = True
+        assert publisher.commit().succeeded
+        assert read_manifest(any_store, UFM, "a").revision == established[0].revision + 1
+
+    def test_reload_registration_wins_stale_takeover_cas(self, any_store, tmp_path, monkeypatch):
+        original = self.classifier(tmp_path, "conf")
+        expanded = self.classifier(tmp_path, "conf", "a")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        replacement = self.publisher(original, any_store)
+        put = any_store.put_if_unchanged
+        registrations = []
+
+        def reload_before_takeover(key, expected, body, meta, **kwargs):
+            if (
+                key == RECORD_KEY
+                and json.loads(body)["epoch"] > publisher.epoch
+                and not registrations
+            ):
+                registrations.append(True)
+                publisher.reconfigure(expanded)
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", reload_before_takeover)
+        with pytest.raises(PublisherError, match="retiredExports"):
+            replacement.start()
+        assert registrations == [True]
+        record = PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY)
+        assert record.epoch == publisher.epoch
+        assert set(record.exports) == {"conf", "a"}
+        assert publisher.can_flush()
+        publisher._exports["a"].dirty = True
+        assert publisher.commit().succeeded
+        assert read_manifest(any_store, UFM, "a").revision == 1
+
+    def test_takeover_wins_reload_registration_cas(self, any_store, tmp_path, monkeypatch):
+        original = self.classifier(tmp_path, "conf")
+        expanded = self.classifier(tmp_path, "conf", "a")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        replacement = self.publisher(original, any_store)
+        put = any_store.put_if_unchanged
+        takeovers = []
+
+        def takeover_before_registration(key, expected, body, meta, **kwargs):
+            if key == RECORD_KEY:
+                payload = json.loads(body)
+                if (
+                    payload["epoch"] == publisher.epoch
+                    and "a" in payload.get("exports", [])
+                    and not takeovers
+                ):
+                    takeovers.append(True)
+                    replacement.start()
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", takeover_before_registration)
+        with pytest.raises(PublisherError):
+            publisher.reconfigure(expanded)
+        assert takeovers == [True]
+        assert publisher.fenced
+        assert set(publisher._exports) == {"conf"}
+        assert not publisher.can_flush()
+        assert replacement.can_flush()
+        replacement._exports["conf"].dirty = True
+        assert replacement.commit().succeeded
+        assert read_manifest(any_store, UFM, "conf").epoch == replacement.epoch
+
+    def test_takeover_retires_export_registered_after_manifest_snapshot(
+        self, any_store, tmp_path, monkeypatch
+    ):
+        original = self.classifier(tmp_path, "conf")
+        expanded = self.classifier(tmp_path, "conf", "a")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        retiring = replace(original, retired_exports=("a",))
+        replacement = self.publisher(retiring, any_store)
+        take_epoch = replacement._take_epoch
+        pending = []
+
+        def activate_after_manifest_snapshot(highest):
+            # start() already enumerated omitted manifests. Add an export and
+            # pause its first commit just after the live writer's fence check.
+            publisher.reconfigure(expanded)
+            state = publisher._exports["a"]
+            state.dirty = True
+            assert state.unconfirmed
+            assert not publisher._check_fence()
+            state.unconfirmed = False
+            pending.append(state)
+            return take_epoch(highest)
+
+        monkeypatch.setattr(replacement, "_take_epoch", activate_after_manifest_snapshot)
+        replacement.start()
+        assert set(replacement._retired) == {"a"}
+        # Resume the old commit after takeover. The refreshed omitted-manifest
+        # stamp must reject this write even though its fence check passed.
+        assert not publisher._commit_export(pending[0])
+        assert publisher.fenced
+        assert replacement.commit().succeeded
+        retired = read_manifest(any_store, UFM, "a")
+        assert retired.epoch == replacement.epoch
+        assert retired.complete
+        assert not retired.files
+        assert not retired.provisional
+
+    def test_quiescent_upgrade_accepts_retained_legacy_record(self, any_store, tmp_path):
+        original = self.classifier(tmp_path, "conf")
+        legacy = self.publisher(original, any_store)
+        legacy.start()
+        body, meta = any_store.get(RECORD_KEY)
+        payload = json.loads(body)
+        payload.pop("exports")
+        legacy_body = json.dumps(payload).encode()
+        any_store.put(
+            RECORD_KEY,
+            legacy_body,
+            wire.build_meta(legacy_body, meta.handler, UFM_VERSION, WRITTEN_BY, identity=UFM),
+        )
+
+        # The upgrade hook has ended the old pods: no legacy writes overlap
+        # takeover. Retaining their record must not require manual deletion.
+        replacement = self.publisher(original, any_store)
+        replacement.start()
+        assert replacement.epoch > legacy.epoch
+        assert replacement.can_flush()
+        replacement._exports["conf"].dirty = True
+        assert replacement.commit().succeeded
+        assert read_manifest(any_store, UFM, "conf").epoch == replacement.epoch
+
+    def test_failed_registration_does_not_activate_export(self, any_store, tmp_path, monkeypatch):
+        original = self.classifier(tmp_path, "conf")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        record_before = any_store.get(RECORD_KEY)
+        put = any_store.put_if_unchanged
+
+        def fail_registration(key, expected, body, meta, **kwargs):
+            if key == RECORD_KEY and "a" in json.loads(body).get("exports", []):
+                raise ConnectionError("cannot register active exports")
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", fail_registration)
+        with pytest.raises(ConnectionError, match="cannot register"):
+            publisher.reconfigure(self.classifier(tmp_path, "conf", "a"))
+        assert any_store.get(RECORD_KEY) == record_before
+        assert set(publisher._exports) == {"conf"}
+        assert read_manifest(any_store, UFM, "a").provisional
+        assert publisher.can_flush()
+        self.publisher(original, any_store).start()
 
     @pytest.mark.parametrize("newer_epoch", [False, True])
     def test_cas_collision_never_marks_existing_manifest_provisional(
@@ -1456,3 +1612,23 @@ class TestPreparedReloadManifests:
         payload.update(change)
         with pytest.raises(PublisherError, match="provisional"):
             Manifest.from_body(json.dumps(payload).encode(), "manifest-key")
+
+
+class TestPublisherRecordExports:
+    def test_legacy_record_has_unknown_exports(self):
+        record = PublisherRecord(1, "claimant", "pod", "start", "beat", WRITTEN_BY)
+        assert "exports" not in json.loads(record.to_body())
+        assert PublisherRecord.from_body(record.to_body(), RECORD_KEY).exports is None
+
+    def test_known_exports_round_trip_and_empty_set_stays_known(self):
+        for exports in ((), ("conf", "a")):
+            record = PublisherRecord(1, "claimant", "pod", "start", "beat", WRITTEN_BY, exports)
+            assert json.loads(record.to_body())["exports"] == list(exports)
+            assert PublisherRecord.from_body(record.to_body(), RECORD_KEY).exports == exports
+
+    @pytest.mark.parametrize("exports", ["conf", [""], [1], {}])
+    def test_invalid_export_names_refuse_record(self, exports):
+        body = json.loads(PublisherRecord(1, "c", "p", "s", "b", "w").to_body())
+        body["exports"] = exports
+        with pytest.raises(PublisherError, match="exports"):
+            PublisherRecord.from_body(json.dumps(body).encode(), RECORD_KEY)
