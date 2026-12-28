@@ -194,6 +194,62 @@
                     "fileMode": {
                       "type": "string",
                       "pattern": "^0[0-7]{3}$"
+                    },
+                    "notify": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "description": "Ask the application in this pod to reload after an import changes.",
+                      "properties": {
+                        "enabled": {
+                          "type": "boolean",
+                          "default": false
+                        },
+                        "url": {
+                          "type": "string",
+                          "description": "Required when enabled. HTTP on 127.0.0.1 or localhost with an explicit port."
+                        },
+                        "method": {
+                          "type": "string",
+                          "enum": ["POST"],
+                          "default": "POST"
+                        },
+                        "events": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "enum": ["create", "update", "delete"]
+                          },
+                          "default": ["create", "update", "delete"]
+                        },
+                        "notifyOnInitialSync": {
+                          "type": "boolean",
+                          "default": false
+                        },
+                        "debounceMilliseconds": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 60000,
+                          "default": 500
+                        },
+                        "timeoutSeconds": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 60,
+                          "default": 5
+                        },
+                        "failurePolicy": {
+                          "type": "string",
+                          "enum": ["report"],
+                          "default": "report"
+                        }
+                      },
+                      "not": {
+                        "required": ["enabled", "events"],
+                        "properties": {
+                          "enabled": { "enum": [true] },
+                          "events": { "maxItems": 0 }
+                        }
+                      }
                     }
                   }
                 }

@@ -1,0 +1,31 @@
+# CI only. Render an enabled hook and an ordinary import in the same classifier.
+ufmFullname: ufm-ufm-enterprise
+namespace: ufm-enterprise
+stateMirror:
+  deploymentId: ci-deployment
+  image:
+    tag: "1.0.0"
+plugins:
+  entries:
+    plugin_notify:
+      image: busybox
+      tag: "1.36"
+      port: 8080
+      subscribers:
+        - name: opensm
+          export: opensm
+          include: [opensm.conf]
+          mountPath: /opt/ufm/opensm
+          required: true
+          notify:
+            enabled: true
+            url: "http://127.0.0.1:8080/reload?source=opensm"
+            method: POST
+            events: [create, update]
+            notifyOnInitialSync: true
+            debounceMilliseconds: 250
+            timeoutSeconds: 3
+            failurePolicy: report
+        - name: reports
+          export: reports
+          mountPath: /opt/ufm/reports
