@@ -237,3 +237,43 @@ def test_removing_last_sharing_setting_does_not_keep_the_old_sharer_running():
     assert "--state-mirror-only" in args  # avoids stopping ordinary plain plugins
     assert "ufm-ufm-enterprise-plugin-plugin-subs" not in args
     assert "ufm-ufm-enterprise-plugin-plugin-both" in args
+
+
+@pytest.mark.parametrize("selector_key", ["app.kubernetes.io/instance", "plugin-name"])
+@pytest.mark.parametrize("with_node_affinity", [False, True])
+def test_workload_pod_rules_do_not_block_lifecycle_jobs(selector_key, with_node_affinity):
+    match_labels = {selector_key: "test" if selector_key.endswith("/instance") else "plugin-both"}
+    term = {"labelSelector": {"matchLabels": match_labels}, "topologyKey": "kubernetes.io/hostname"}
+    affinity = {
+        "podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [term]},
+        "podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [term]},
+    }
+    node_affinity = {
+        "requiredDuringSchedulingIgnoredDuringExecution": {
+            "nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "pool", "operator": "In", "values": ["plugins"]}]},
+            ]
+        }
+    }
+    if with_node_affinity:
+        affinity["nodeAffinity"] = node_affinity
+    docs = render("--set-json", "affinity=" + json.dumps(affinity))
+    deployment = next(
+        doc
+        for doc in docs
+        if doc["kind"] == "Deployment" and doc["metadata"]["name"].endswith("-plugin-both")
+    )
+    workload = deployment["spec"]["template"]
+    assert workload["spec"]["affinity"]["podAntiAffinity"] == affinity["podAntiAffinity"]
+    assert workload["spec"]["affinity"]["podAffinity"] == affinity["podAffinity"]
+    assert all(workload["metadata"]["labels"].get(k) == v for k, v in match_labels.items())
+    for job in jobs(docs).values():
+        pod = job["spec"]["template"]
+        assert pod["spec"].get("affinity", {}) == (
+            {"nodeAffinity": node_affinity} if with_node_affinity else {}
+        )
+        labels = pod["metadata"]["labels"]
+        assert not all(labels.get(k) == v for k, v in match_labels.items())
+        assert "app.kubernetes.io/instance" not in labels
+        assert "plugin-name" not in labels
+        assert labels["ufm.nvidia.com/helm-release"] == "test"

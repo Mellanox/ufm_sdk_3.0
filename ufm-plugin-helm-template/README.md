@@ -542,8 +542,15 @@ runs. The hook does not implement migration between deployment IDs or backends.
 An enabled entry that removes its last sharing setting is also stopped before
 Helm removes its old StateMirror access. The stop command examines the existing
 Deployment's sidecars, so unrelated plain plugins are left running. Lifecycle
-Jobs inherit the chart-wide `nodeSelector`, `tolerations` and `affinity`; these
-settings must also allow the hook pods to schedule.
+Jobs inherit the chart-wide `nodeSelector`, `tolerations` and only
+`affinity.nodeAffinity`. They do not inherit workload `podAffinity` or
+`podAntiAffinity`, which can leave a hook Pending while the plugin is running.
+Hook Pods also omit workload instance/name labels; find them using
+`kubectl get pods -n <namespace> -l ufm.nvidia.com/helm-release=<release>`.
+The plugin Deployments keep their full affinity configuration. Scope custom
+workload anti-affinity to plugin labels rather than every Pod in a namespace;
+namespace-wide rules can still exclude helper Pods. Node placement settings
+must allow hook Pods to schedule.
 
 On uninstall, the post-delete hook releases claims belonging to this exact
 `<namespace>/<Helm-release>/` claimant prefix. Stored file bodies and manifests

@@ -91,7 +91,8 @@ spec:
   template:
     metadata:
       labels:
-        app.kubernetes.io/instance: {{ $.Release.Name }}
+        # Keep hook Pods outside workload anti-affinity selectors.
+        ufm.nvidia.com/helm-release: {{ $.Release.Name | quote }}
         app.kubernetes.io/component: state-mirror-lifecycle
     spec:
       serviceAccountName: {{ $name }}
@@ -108,9 +109,10 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $.Values.affinity }}
+      {{- with ($.Values.affinity | default dict).nodeAffinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        nodeAffinity:
+          {{- toYaml . | nindent 10 }}
       {{- end }}
       {{- if ne $phase "post-delete" }}
       initContainers:
