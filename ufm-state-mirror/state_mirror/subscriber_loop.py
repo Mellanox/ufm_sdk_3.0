@@ -329,6 +329,7 @@ class Subscriber:
                 wall_clock=self._clock,
                 generations=self._generations,
                 recover=self._classifier is None,
+                on_change=self._health.set_notification if self._health is not None else None,
             )
         else:
             notifier.reconfigure(classifier.imports)

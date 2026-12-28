@@ -94,3 +94,77 @@ def test_alerts_use_metrics_that_the_sidecar_exports():
         for word in _alert(name)["expr"].replace("(", " ").split():
             if word.startswith("state_mirror_"):
                 assert f"# TYPE {word} " in exported
+
+
+def _notification_rule(suffix, expression, duration):
+    rule = _alert("StateMirrorImportNotify" + suffix)
+    assert rule["expr"].strip() == expression
+    assert rule["for"] == duration
+    assert rule["labels"] == {"severity": "warning", "component": "state-mirror"}
+    assert "{{ $labels.import }}" in rule["annotations"]["summary"]
+    return rule
+
+
+def _fires(rule, elapsed, *, pending=1, held=0, failures=0, since=100, age=3600):
+    """Evaluate the pinned threshold clauses after elapsed seconds of continuous truth."""
+    fields = {
+        "pending": pending,
+        "held": held,
+        "consecutive_failures": failures,
+        "pending_since_timestamp_seconds": since,
+        "(time() - pending_since_timestamp_seconds)": age,
+    }
+    for clause in rule["expr"].strip().replace("state_mirror_import_notify_", "").split(" and "):
+        field, comparison, threshold = clause.rsplit(" ", 2)
+        value = fields[field]
+        bound = int(threshold)
+        if not {"==": value == bound, ">=": value >= bound, ">": value > bound}[comparison]:
+            return False
+    return elapsed >= 60 * int(rule["for"].rstrip("m"))
+
+
+def test_a30b_notification_failing():
+    rule = _notification_rule(
+        "Failing", "state_mirror_import_notify_consecutive_failures >= 5", "5m"
+    )
+    assert not _fires(rule, 600, failures=4)
+    assert not _fires(rule, 299, failures=5)
+    assert _fires(rule, 300, failures=5)
+    assert not _fires(rule, 301, failures=0)
+
+
+def test_a30e_notification_held():
+    rule = _notification_rule("Held", "state_mirror_import_notify_held == 1", "10m")
+    assert not _fires(rule, 540, held=1)
+    assert _fires(rule, 600, held=1)
+    assert not _fires(rule, 601, held=0)
+    failing = _alert("StateMirrorImportNotifyFailing")
+    assert not _fires(failing, 600, held=1)
+    # A hold does not erase failures that predate it.
+    assert _fires(failing, 600, held=1, failures=5)
+
+
+def test_a30g_notification_stuck():
+    rule = _notification_rule(
+        "Stuck",
+        "state_mirror_import_notify_pending == 1 "
+        "and state_mirror_import_notify_held == 0 "
+        "and state_mirror_import_notify_pending_since_timestamp_seconds > 0 "
+        "and state_mirror_import_notify_consecutive_failures == 0 "
+        "and (time() - state_mirror_import_notify_pending_since_timestamp_seconds) > 840",
+        "1m",
+    )
+    # The first evaluation strictly above 840s starts the one-minute wait.
+    assert not _fires(rule, 60, age=840)
+    assert not _fires(rule, 59, age=900)
+    assert _fires(rule, 60, age=901)
+    assert _fires(rule, 119, age=960)
+    assert not _fires(rule, 120, age=961, pending=0)
+    assert not _fires(rule, 3600, since=0)
+    assert not _fires(rule, 3600, held=1)
+    assert not _fires(rule, 3600, failures=3)
+    assert not _fires(rule, 3600, age=780)
+    assert _fires(_alert("StateMirrorImportNotifyHeld"), 3600, held=1)
+    failing = _alert("StateMirrorImportNotifyFailing")
+    assert not _fires(failing, 3600, failures=3)
+    assert _fires(failing, 3600, failures=5)

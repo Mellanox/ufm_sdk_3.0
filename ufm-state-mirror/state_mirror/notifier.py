@@ -23,6 +23,7 @@ import logging
 import random
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Callable, Iterable, Mapping
@@ -80,7 +81,7 @@ def _events(result: ImportResult | ImportFailed) -> set[str]:
 class Hook:
     """One enabled import. Keep pending work intact while a pass is applying."""
 
-    def __init__(self, imported, generation, wake, clock, wall_clock, startup, record):
+    def __init__(self, imported, generation, wake, clock, wall_clock, startup, record, on_change):
         self.lock = threading.Lock()
         self.name = imported.name
         self.identity = (imported.owner, imported.export, imported.destination)
@@ -91,6 +92,7 @@ class Hook:
         self._wall = wall_clock
         self._startup = startup
         self._record = record
+        self._on_change = on_change
         self.record_failures = 0
         self._write_failed = False
         self.kinds_unknown = False
@@ -168,24 +170,40 @@ class Hook:
 
     def snapshot(self) -> Snapshot:
         with self.lock:
-            return Snapshot(
-                "applying" if self.applying else self.state,
-                frozenset(self.kinds),
-                self.pending_since,
-                self.attempts,
-                MappingProxyType(self.failures.copy()),
-                self.retries,
-                self.coalesced,
-                self.consecutive_failures,
-                self.last_duration,
-                self.last_success,
-                self.notified,
-                self.kinds_unknown,
-                self.record_failures,
-            )
+            return self._snapshot()
+
+    def _snapshot(self) -> Snapshot:
+        return Snapshot(
+            "applying" if self.applying else self.state,
+            frozenset(self.kinds),
+            self.pending_since,
+            self.attempts,
+            MappingProxyType(self.failures.copy()),
+            self.retries,
+            self.coalesced,
+            self.consecutive_failures,
+            self.last_duration,
+            self.last_success,
+            self.notified,
+            self.kinds_unknown,
+            self.record_failures,
+        )
+
+    def publish(self) -> None:
+        """Publish under the hook lock so older snapshots cannot arrive late."""
+        if self._on_change is not None and not self.retired:
+            self._on_change(self.name, self._snapshot())
+
+    @contextmanager
+    def _transition(self):
+        with self.lock:
+            try:
+                yield
+            finally:
+                self.publish()
 
     def begin(self) -> None:
-        with self.lock:
+        with self._transition():
             if not self.retired:
                 self.applying = True
                 self._applying_since = self._wall()
@@ -197,7 +215,7 @@ class Hook:
     def finish(self, result: ImportResult | ImportFailed) -> None:
         """Only a successful complete pass can release held changes."""
         events = _events(result)
-        with self._startup.lock, self.lock:
+        with self._startup.lock, self._transition():
             if self.retired:
                 return
             was_applying = self.applying
@@ -279,6 +297,8 @@ class Hook:
 
     def retire(self) -> None:
         self.retired = True
+        if self._on_change is not None:
+            self._on_change(self.name, None)
         self.applying = False
         self._clear()
         self._persist()
@@ -302,7 +322,7 @@ class Hook:
     def answer(
         self, request: _Request, reason: str | None, now: float, duration: float, jitter
     ) -> None:
-        with self.lock:
+        with self._transition():
             self._inflight = None
             if self.retired or reason == "stopped":
                 return
@@ -360,10 +380,12 @@ class Notifier:
         transport: Transport | None = None,
         generations: dict[str, int] | None = None,
         recover: bool = True,
+        on_change: Callable[[str, Snapshot | None], None] | None = None,
     ):
         self._clock = clock
         self._wall = wall_clock
         self._jitter = jitter
+        self._on_change = on_change
         self._transport = transport
         self._lock = threading.Lock()
         self._hooks: dict[str, Hook] = {}
@@ -387,6 +409,7 @@ class Notifier:
                 with hook.lock:
                     if hook._record is not None and hook._record.root in failed:
                         hook.record_failures += 1
+                        hook.publish()
 
     def hook(self, name: str) -> Hook | None:
         with self._lock:
@@ -402,6 +425,7 @@ class Notifier:
                         if item.notify != hook.config:
                             self._generations[name] += 1
                             hook.configure(item.notify, self._generations[name])
+                            hook.publish()
                         del enabled[name]
                     else:
                         hook.retire()
@@ -412,7 +436,14 @@ class Notifier:
                 self._generations[name] = generation
                 record = Record(self._classifier, item) if self._classifier is not None else None
                 hook = Hook(
-                    item, generation, self._wake, self._clock, self._wall, self._startup, record
+                    item,
+                    generation,
+                    self._wake,
+                    self._clock,
+                    self._wall,
+                    self._startup,
+                    record,
+                    self._on_change,
                 )
                 if recover:
                     hook.recover()
@@ -420,6 +451,7 @@ class Notifier:
                     # Enabling an import at runtime starts clear, even when
                     # a previous process left a record while it was disabled.
                     hook._persist()
+                hook.publish()
                 self._hooks[name] = hook
         self._wake.set()
 
@@ -454,6 +486,7 @@ class Notifier:
                     return now
                 self._turn += 1
                 request = hook.dispatch(self._turn)
+                hook.publish()
             # Create the wake-up pair under the registry lock so stop() cannot
             # miss it. Descriptor exhaustion must not terminate the worker.
             if self._transport is None:

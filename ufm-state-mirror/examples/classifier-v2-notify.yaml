@@ -1,0 +1,21 @@
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# Set STATE_MIRROR_VIEW_ROOTS=/views. The receiver runs in the same pod.
+schemaVersion: 2
+deploymentId: cw-fabric-a-ufm-1
+owner: plugin:log-streamer
+imports:
+  - name: opensm-config
+    from: ufm/opensm
+    destination: /views/opensm
+    include: [opensm.conf]
+    required: true
+    notify:
+      enabled: true
+      url: http://127.0.0.1:8080/reload
+      method: POST
+      events: [create, update, delete]
+      notifyOnInitialSync: false
+      debounceMilliseconds: 500
+      timeoutSeconds: 5
+      failurePolicy: report

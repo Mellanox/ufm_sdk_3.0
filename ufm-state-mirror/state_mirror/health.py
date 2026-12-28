@@ -133,6 +133,7 @@ class HealthState:
         # Imports (subscriber side): the status of each, and the startup gate.
         # True from the start for a sidecar without imports.
         self.imports: dict[str, dict] = {}
+        self._notifications = {}
         self.imports_synced_latched = False
         self.imports_ready = True
         self._imports_waiting = False
@@ -156,6 +157,14 @@ class HealthState:
         """Status of the event listener (:class:`state_mirror.events.EventsStatus`)."""
         with self._lock:
             self.import_events = dict(vars(status))
+
+    def set_notification(self, name: str, snapshot) -> None:
+        """Receive immutable snapshots, including retries between import checks."""
+        with self._lock:
+            if snapshot is None:
+                self._notifications.pop(name, None)
+            else:
+                self._notifications[name] = snapshot
 
     def set_imports(self, statuses) -> None:
         """Status of every import, from the import loop, after each check.
@@ -422,6 +431,18 @@ class HealthState:
             snap["imports_unowned"] = dict(self.imports_unowned)
             snap["imports"] = {name: dict(status) for name, status in self.imports.items()}
             snap["import_events"] = dict(self.import_events)
+            snap["notifications"] = {
+                name: {
+                    "pending": int(status.state != "clear"),
+                    "held": int(status.state == "held"),
+                    "pending_since_timestamp_seconds": status.pending_since,
+                    "attempts_total": status.attempts,
+                    "failures_total": dict(status.failures),
+                    "consecutive_failures": status.consecutive_failures,
+                    "record_failures_total": status.record_failures,
+                }
+                for name, status in self._notifications.items()
+            }
         return snap
 
 
@@ -570,6 +591,45 @@ def _render_imports(snap: dict, now: float, lines: list[str]) -> None:
                 f'state_mirror_import_files_total{{import="{import_name}",result="{result}"}} '
                 f'{status[f"files_{result}_total"]}'
             )
+
+
+def _render_notifications(snap: dict, lines: list[str]) -> None:
+    imports = sorted(snap["imports"])
+    if not imports:
+        return
+    hooks = snap["notifications"]
+    prefix = "state_mirror_import_notify_"
+    lines.append(f"# HELP {prefix}enabled 1 if this import has a notification hook")
+    lines.append(f"# TYPE {prefix}enabled gauge")
+    for name in imports:
+        lines.append(f'{prefix}enabled{{import="{name}"}} {int(name in hooks)}')
+
+    enabled = [name for name in imports if name in hooks]
+    if not enabled:
+        return
+    for field, kind, description in (
+        ("pending", "gauge", "1 during a change or while a notification is pending"),
+        ("held", "gauge", "1 while waiting for a successful pass on a complete manifest"),
+        (
+            "pending_since_timestamp_seconds",
+            "gauge",
+            "Unix time of the oldest pending change, or 0",
+        ),
+        ("attempts_total", "counter", "Notification delivery attempts"),
+        ("failures_total", "counter", "Failed notification attempts by reason"),
+        ("consecutive_failures", "gauge", "Consecutive failed notification attempts"),
+        ("record_failures_total", "counter", "Failures writing a notification record or marker"),
+    ):
+        metric = prefix + field
+        lines.append(f"# HELP {metric} {description}")
+        lines.append(f"# TYPE {metric} {kind}")
+        for name in enabled:
+            value = hooks[name][field]
+            if field == "failures_total":
+                for reason, count in value.items():
+                    lines.append(f'{metric}{{import="{name}",reason="{reason}"}} {count}')
+            else:
+                lines.append(f'{metric}{{import="{name}"}} {value}')
 
 
 def render_metrics(state: HealthState, now: float | None = None) -> str:
@@ -747,6 +807,7 @@ def render_metrics(state: HealthState, now: float | None = None) -> str:
         events["failures_total"],
     )
     _render_imports(snap, now, lines)
+    _render_notifications(snap, lines)
 
     return "\n".join(lines) + "\n"
 

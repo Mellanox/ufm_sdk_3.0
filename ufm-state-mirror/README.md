@@ -189,8 +189,7 @@ path, a message or a revision:
   readiness waits for; it does not go back to 0.
 - `state_mirror_import_complete` — 1 if the manifest that was applied last is
   complete. 0 means the owner could not publish one of its files.
-- `state_mirror_import_failing` — 1 if the last check failed. The view keeps
-  its last good copy.
+- `state_mirror_import_failing` — 1 if the last check failed.
 - `state_mirror_import_applied_epoch`, `state_mirror_import_applied_revision`
   — the manifest that was applied last. Compare the revision with the owner's
   `state_mirror_export_revision`.
@@ -216,6 +215,20 @@ path, a message or a revision:
 - `state_mirror_import_files_total{result="written"|"unchanged"|"removed"}` —
   what the passes did. `unchanged` counts the files that already had the
   content the manifest lists and were not written again.
+
+Notification metrics use the `import` label. Only the enabled gauge is
+present for an import with its hook disabled.
+
+| Metric | Meaning |
+| --- | --- |
+| `state_mirror_import_notify_enabled` | 1 when the hook is enabled |
+| `state_mirror_import_notify_pending` | 1 while applying changes, holding a call or waiting for delivery |
+| `state_mirror_import_notify_held` | 1 while waiting for a successful pass on a complete manifest |
+| `state_mirror_import_notify_pending_since_timestamp_seconds` | Unix time of the oldest pending change, retained across container restarts. Zero when clear or applying from clear |
+| `state_mirror_import_notify_attempts_total` | Delivery attempts, including connection failures |
+| `state_mirror_import_notify_failures_total` | Failed attempts by `reason` (`connect`, `timeout`, `status`, `redirect`, `protocol` or `internal`) |
+| `state_mirror_import_notify_consecutive_failures` | Current run of failed attempts |
+| `state_mirror_import_notify_record_failures_total` | Failed writes of the notification record or startup marker |
 
 And for the sidecar as a whole:
 
@@ -252,12 +265,22 @@ increase(state_mirror_backend_errors_total{reason="toolarge"}[5m]) > 0
 This alert covers ConfigMap backend object-size failures where StateMirror is
 still running, but newer snapshots are not durable.
 
-For imports the contract has two alerts:
+The following alerts cover imports and notification delivery.
 
 | Alert | Expression | For | Severity |
 | --- | --- | --- | --- |
 | `StateMirrorRequiredImportNotSynced` | `state_mirror_import_required == 1 and state_mirror_import_synced == 0` | 5m | critical |
 | `StateMirrorImportLagging` | `state_mirror_import_lag_seconds > 120` | 2m | warning |
+| `StateMirrorImportNotifyFailing` | `state_mirror_import_notify_consecutive_failures >= 5` | 5m | warning |
+| `StateMirrorImportNotifyHeld` | `state_mirror_import_notify_held == 1` | 10m | warning |
+| `StateMirrorImportNotifyStuck` | Pending with a positive timestamp older than 840 seconds, no hold and zero consecutive failures | 1m | warning |
+
+The stuck alert normally fires just after 15 minutes, depending on the
+evaluation interval. Time spent on hold counts toward the age. After a
+long hold ends, delivery has one more minute before this alert can fire.
+A hold pauses retries and preserves earlier consecutive failures. The
+held and failing warnings can overlap if the endpoint already failed
+five times before the hold.
 
 `StateMirrorImportLagging` fires about 4 minutes after the last check that
 succeeded: 120 seconds until the lag passes the threshold, and 2 minutes more
@@ -365,8 +388,7 @@ An import:
 | `include` | every file | Which files of the export to copy, as paths relative to the export root. |
 | `required` | `false` | Whether the pod is ready only when this import has an owner. |
 | `fileMode` | the published mode | Permission bits of the copied files, as a quoted octal string such as `"0644"`. |
-
-`notify` is refused: this release has no change hook.
+| `notify` | disabled | Optional [import notification](#import-notifications) for a local receiver. |
 
 The member fields are the fields of an `entries` classifier under these names:
 
@@ -554,6 +576,82 @@ when it runs as another user and the owner's files are not readable by
 everyone (for example `0600`), set `fileMode`, or run both containers with the
 same user or group.
 
+### Import notifications
+
+Set `notify.enabled: true` on an import to ask the application in the same pod
+to reload its view. See the [example classifier](examples/classifier-v2-notify.yaml).
+With no enabled hooks the sidecar creates no notification worker, startup
+marker or notification directory.
+
+| Field under `notify` | Default | Accepted values |
+| --- | --- | --- |
+| `enabled` | `false` | Boolean |
+| `url` | Required when enabled | `http://127.0.0.1:8080/reload` or `http://localhost:8080/reload`, with any port from 1 to 65535 and an optional path and query |
+| `method` | `POST` | Only `POST` |
+| `events` | `[create, update, delete]` | A subset of those events, nonempty when enabled |
+| `notifyOnInitialSync` | `false` | Set to `true` to include the initial copy |
+| `debounceMilliseconds` | `500` | Integer from 1 to 60000 |
+| `timeoutSeconds` | `5` | Integer from 1 to 60 for the entire attempt |
+| `failurePolicy` | `report` | Only `report`. Delivery failures leave the view, checkpoint and health probes independent of the receiver |
+
+**Receiver contract.** Read the view again when the POST arrives. The request
+has an empty body and carries no file names, revision or credentials. The URL
+must use printable ASCII without whitespace, user information, `@`, backslashes
+or fragments. Percent-encode non-ASCII characters in the path or query. The
+sidecar connects directly to IPv4 loopback. For `localhost` it also tries
+`::1` if IPv4 refuses the connection. Both attempts share one deadline.
+
+Return an HTTP/1.0 or HTTP/1.1 2xx status line within 4096 bytes to acknowledge.
+The sidecar checks only the first status line and never follows redirects.
+A 2xx acknowledges the request. Only the receiver knows whether the application
+reloaded successfully. **Receivers must accept repeated calls.** For example,
+a response can time out after a successful reload.
+
+**Validate related files before switching.** Each file is replaced separately.
+A complete manifest can contain a new certificate and the old private key
+when the owner publishes the two files in successive revisions. Keep the
+working pair if the files do not match. With the default events, a change
+to the second file triggers another call. Debounce can combine changes but
+cannot make a set of files atomic.
+
+**When delivery happens.** One pass can trigger a single call for several
+matching changes. Repairing locally changed content counts as an update.
+Checks that only correct modes or find identical files leave the hook alone.
+A failed pass that changed files, or an incomplete manifest with changes,
+holds pending work until a successful pass on a complete manifest, even if
+the latter changes nothing. A checkpoint write failure after a successful
+pass does not delay delivery. A request already in flight can overlap a
+later update. Its acknowledgement cannot clear a newer matching change.
+
+The sidecar waits one debounce interval after the last trigger, capped at
+ten intervals from the first pending trigger. Retries use exponential
+backoff starting at one second with 20% jitter and a 60-second cap. Both
+backoff and debounce must expire before dispatch. One worker serves eligible
+imports in round-robin order. Each can wait for one attempt from each other
+eligible import plus scheduling time. There is no fixed delivery deadline.
+Disabling the hook or removing the import drops pending work. A URL change
+keeps pending work and sends the next attempt to the new endpoint.
+
+**First sync and restart.** Before reporting ready for the first time, the
+sidecar marks each view root with `.state-mirror/started`. By default a pass
+ending before the marker sends nothing. A pass ending afterwards can notify
+even if it began earlier. A receiver that starts late can rely on retries
+for initial notifications when enabled.
+
+The sidecar records pending work in `.state-mirror/notify/<import>.json`
+on the view volume before changing content. On a container restart with a
+marker it holds any recovered work until a full check succeeds on a complete
+manifest. An interrupted pass may trigger a repeat because its event types
+are unknown. Without a marker it discards old records, including opt-in
+initial calls. Replacing the pod creates a fresh volume.
+
+If writing the marker fails, readiness proceeds with an in-memory latch.
+After a restart, changes before the next ready transition can then count
+as initial. If a record write fails, delivery continues from memory. A
+crash during that pass without an older record can lose the earlier changes
+for notification purposes. Only matching changes made on a later pass will
+then trigger delivery.
+
 ### The import loop
 
 The imports run in their own thread (`state_mirror.subscriber_loop`), apart
@@ -586,10 +684,9 @@ publishing.
   writing the file. No directory and no checkpoint is written either. The
   loop counts, per import, files left `unchanged`, files `written` and files
   `removed`, and the polls that did not need a pass at all.
-- A failed check changes nothing. The view and the checkpoint stay as they
-  are and the next poll tries again, so the loop runs through a backend outage
-  and recovers without a restart. A failure is logged once when it starts or
-  changes, not on every poll, and once more when the import recovers.
+- Backend failures before placement leave the view intact. A local failure
+  during placement can leave a partial update. The next pass reconciles it.
+  A failure is logged when it starts or changes and again at recovery.
 - **Publication in flight**: the check is repeated at once, up to 3 times with
   0.2 seconds between. If it still fails after 5 polls in a row, a warning says
   that the publisher may have stopped between writing a file and its manifest.
