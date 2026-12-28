@@ -75,7 +75,7 @@ import logging
 import os
 import stat
 from contextlib import AbstractContextManager, ExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Iterator, Optional
 
 from state_mirror import keys, wire
@@ -124,19 +124,36 @@ class ImportRetired(Exception):
     """
 
 
-class ImportFailed(Exception):
-    """One import could not be applied. The view is as it was before the pass.
+@dataclass
+class _Changes:
+    """Content changes committed in this pass, including any before an error."""
 
-    The one exception is ``REASON_LOCAL`` raised while the view is updated: the
-    files that were renamed into place before the failure stay, and so does the
-    removal of a file or directory that was in the way of one of them. The next
-    pass that succeeds makes the view equal to the manifest.
+    before_change: Optional[Callable[[], None]] = None
+    created: list[str] = field(default_factory=list)
+    updated: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+
+    def begin(self) -> None:
+        """Call once before the first attempted view unlink or rename, under the guard."""
+        if self.before_change is not None:
+            callback, self.before_change = self.before_change, None
+            callback()
+
+
+class ImportFailed(Exception):
+    """One import could not be applied.
+
+    A local failure during placement or deletion can leave the view partly
+    updated. ``changes`` records the successful renames and unlinks, including
+    removals made to clear a path or prune unlisted files. The next successful
+    pass on a complete manifest reconciles the view.
     """
 
-    def __init__(self, name: str, reason: str, message: str):
+    def __init__(self, name: str, reason: str, message: str, changes: Optional[_Changes] = None):
         super().__init__(f"import {name}: {message}")
         self.name = name
         self.reason = reason
+        self.changes = changes if changes is not None else _Changes()
 
 
 @dataclass(frozen=True)
@@ -172,12 +189,17 @@ def import_once(
     manifest: Optional[Manifest] = None,
     quiet: bool = False,
     guard: Optional[Callable[[], AbstractContextManager]] = None,
+    before_change: Optional[Callable[[], None]] = None,
 ) -> ImportResult:
     """Run one pass of ``imported`` and return what changed in its view.
 
     ``guard`` is entered once every body is fetched and checked, just before the
     view is changed, and left when the pass ends. It may raise
     :class:`ImportRetired` to stop the pass before it changes anything.
+
+    ``before_change`` runs once just before the first content mutation in the
+    view. Staging, chmod and directory creation do not trigger it. On failure,
+    ``ImportFailed.changes`` lists only the mutations that succeeded.
 
     ``manifest`` is the manifest to apply, as :func:`read_import_manifest`
     returned it; without it the pass reads the manifest itself. With ``quiet``
@@ -186,7 +208,9 @@ def import_once(
 
     Raises :class:`ImportFailed` when the pass could not be applied.
     """
-    return _Pass(store, classifier, imported, quiet=quiet, guard=guard).run(manifest)
+    return _Pass(
+        store, classifier, imported, quiet=quiet, guard=guard, before_change=before_change
+    ).run(manifest)
 
 
 def read_import_manifest(
@@ -258,10 +282,12 @@ class _Pass:
         imported: Import,
         quiet: bool = False,
         guard: Optional[Callable[[], AbstractContextManager]] = None,
+        before_change: Optional[Callable[[], None]] = None,
     ):
         self.store = store
         self.quiet = quiet
         self._guard = guard
+        self._changes = _Changes(before_change)
         self._changing = ExitStack()  # holds the guard from the first change on
         self.imported = imported
         self.name = imported.name
@@ -274,7 +300,7 @@ class _Pass:
         if self.quiet:
             level = logging.DEBUG
         log.log(level, "import %s failed [%s]: %s", self.name, reason, message)
-        return ImportFailed(self.name, reason, message)
+        return ImportFailed(self.name, reason, message, self._changes)
 
     # --- the pass --------------------------------------------------------
 
@@ -343,8 +369,8 @@ class _Pass:
     def _apply(
         self, manifest: Manifest, files: dict[str, ManifestFile], dest_fd: int, staging_fd: int
     ) -> ImportResult:
-        created: list[str] = []
-        updated: list[str] = []
+        to_create: list[str] = []
+        to_update: list[str] = []
         unchanged = 0
         remode: list[str] = []
         if not manifest.complete:
@@ -365,22 +391,22 @@ class _Pass:
                 self._stage(staging_fd, path, body, self._mode(entry))
             except OSError as exc:
                 raise self._fail(REASON_LOCAL, f"cannot stage {path}: {exc}") from exc
-            (created if local is None else updated).append(path)
+            (to_create if local is None else to_update).append(path)
 
         # Every file is verified. Put the new and changed files in place, then
         # remove what the manifest no longer lists.
         if self._guard is not None:
             self._changing.enter_context(self._guard())
         try:
-            removed: list[str] = []
-            for path in created + updated:
-                removed += _place(staging_fd, self._staged[path], dest_fd, path)
+            for paths, creating in ((to_create, True), (to_update, False)):
+                for path in paths:
+                    _place(staging_fd, self._staged[path], dest_fd, path, self._changes, creating)
             for path in remode:
                 _chmod(dest_fd, path, self._mode(files[path]))
             # An incomplete manifest leaves out files the owner could not
             # publish; they may well exist. Nothing is removed on its word.
             if manifest.complete:
-                removed += _remove_unlisted(dest_fd, set(files))
+                _remove_unlisted(dest_fd, set(files), self._changes)
         except OSError as exc:
             raise self._fail(REASON_LOCAL, f"cannot update the view: {exc}") from exc
 
@@ -388,9 +414,9 @@ class _Pass:
             name=self.name,
             epoch=manifest.epoch,
             revision=manifest.revision,
-            created=tuple(created),
-            updated=tuple(updated),
-            removed=tuple(removed),
+            created=tuple(self._changes.created),
+            updated=tuple(self._changes.updated),
+            removed=tuple(self._changes.removed),
             unchanged=unchanged,
             complete=manifest.complete,
         )
@@ -403,9 +429,9 @@ class _Pass:
                 self.imported.export,
                 manifest.revision,
                 manifest.epoch,
-                len(created),
-                len(updated),
-                len(removed),
+                len(result.created),
+                len(result.updated),
+                len(result.removed),
                 unchanged,
                 "" if manifest.complete else "; the manifest is incomplete, nothing was removed",
             )
@@ -625,6 +651,15 @@ class _Pass:
 # --- local files, always by directory descriptor and never through a link ----
 
 
+def _unlink(dir_fd: int, name: str, path: str, changes: Optional[_Changes]) -> None:
+    """Private staging and metadata cleanup never count as view changes."""
+    if changes is not None:
+        changes.begin()
+    os.unlink(name, dir_fd=dir_fd)
+    if changes is not None:
+        changes.removed.append(path)
+
+
 def _open_dir(
     parent_fd: int,
     parts: list[str],
@@ -632,15 +667,14 @@ def _open_dir(
     create: bool,
     mode: int = VIEW_DIR_MODE,
     replace: bool = True,
-    removed: Optional[list[str]] = None,
+    changes: Optional[_Changes] = None,
 ) -> int:
     """Open the directory ``parts`` below ``parent_fd``; the caller closes it.
 
     With ``create``, a missing directory is made, and anything else in the way
     (a file or a link where the manifest now has a directory) is removed, unless
     ``replace`` is false: then it is an error and nothing in the way is touched.
-    A file that is removed this way is appended to ``removed``, by its path
-    below ``parent_fd``.
+    Record any file removed from the view by its path below ``parent_fd``.
     """
     fd = os.dup(parent_fd)
     try:
@@ -653,9 +687,7 @@ def _open_dir(
                 if exc.errno != errno.ENOENT:
                     if not replace:
                         raise
-                    os.unlink(part, dir_fd=fd)
-                    if removed is not None:
-                        removed.append("/".join(parts[: depth + 1]))
+                    _unlink(fd, part, "/".join(parts[: depth + 1]), changes)
                 with suppress(FileExistsError):
                     os.mkdir(part, mode, dir_fd=fd)
                 next_fd = os.open(part, _DIR_FLAGS, dir_fd=fd)
@@ -731,16 +763,12 @@ def _in_the_way(dest_fd: int, path: str) -> Optional[tuple[str, str]]:
     return None
 
 
-def _place(staging_fd: int, staged: str, dest_fd: int, path: str) -> list[str]:
-    """Rename one staged file to ``path`` in the view.
-
-    Returns the files that had to be removed to make room for it: a file where a
-    directory of the path must be, or the files below a directory where the file
-    now goes.
-    """
+def _place(
+    staging_fd: int, staged: str, dest_fd: int, path: str, changes: _Changes, creating: bool
+) -> None:
+    """Record each removal on the way to the rename, even if the rename fails."""
     parts = _split(path)
-    removed: list[str] = []
-    parent_fd = _open_dir(dest_fd, parts[:-1], create=True, removed=removed)
+    parent_fd = _open_dir(dest_fd, parts[:-1], create=True, changes=changes)
     try:
         name = parts[-1]
         with suppress(FileNotFoundError):
@@ -748,9 +776,10 @@ def _place(staging_fd: int, staged: str, dest_fd: int, path: str) -> list[str]:
             if stat.S_ISDIR(info.st_mode):
                 # The owner replaced a directory by a file. Nothing below it is
                 # listed any more: a manifest cannot list a path as both.
-                removed += _remove_tree(parent_fd, name, path + "/")
+                _remove_tree(parent_fd, name, changes, path + "/")
+        changes.begin()
         os.replace(staged, name, src_dir_fd=staging_fd, dst_dir_fd=parent_fd)
-        return removed
+        (changes.created if creating else changes.updated).append(path)
     finally:
         os.close(parent_fd)
 
@@ -778,42 +807,37 @@ def _entries(dir_fd: int) -> Iterator[tuple[str, bool]]:
         yield name, stat.S_ISDIR(info.st_mode)
 
 
-def _remove_tree(parent_fd: int, name: str, prefix: str = "") -> list[str]:
-    """Remove the directory ``name`` and what is below it; return the files that were."""
+def _remove_tree(parent_fd: int, name: str, changes: Optional[_Changes], prefix: str) -> None:
+    """Remove the directory and record any view files removed below it."""
     fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
     try:
-        removed = _empty_dir(fd, prefix)
+        _empty_dir(fd, changes, prefix)
     finally:
         os.close(fd)
     os.rmdir(name, dir_fd=parent_fd)
-    return removed
 
 
-def _empty_dir(dir_fd: int, prefix: str = "") -> list[str]:
-    removed: list[str] = []
+def _empty_dir(dir_fd: int, changes: Optional[_Changes] = None, prefix: str = "") -> None:
     for name, is_dir in _entries(dir_fd):
         if is_dir:
-            removed += _remove_tree(dir_fd, name, prefix + name + "/")
+            _remove_tree(dir_fd, name, changes, prefix + name + "/")
         else:
-            os.unlink(name, dir_fd=dir_fd)
-            removed.append(prefix + name)
-    return removed
+            _unlink(dir_fd, name, prefix + name, changes)
 
 
-def _remove_unlisted(dest_fd: int, listed: set[str], prefix: str = "") -> list[str]:
-    """Remove every file of the view that is not in ``listed``; return their paths.
+def _remove_unlisted(dest_fd: int, listed: set[str], changes: _Changes, prefix: str = "") -> None:
+    """Remove every file of the view that is not in ``listed``.
 
     A directory that has nothing in it afterwards is removed as well: a
     manifest lists files only, so a directory without a listed file below it is
     not part of the export. The destination itself stays.
     """
-    removed: list[str] = []
     for name, is_dir in _entries(dest_fd):
         path = prefix + name
         if is_dir:
             fd = os.open(name, _DIR_FLAGS, dir_fd=dest_fd)
             try:
-                removed += _remove_unlisted(fd, listed, path + "/")
+                _remove_unlisted(fd, listed, changes, path + "/")
             finally:
                 os.close(fd)
             try:
@@ -822,6 +846,4 @@ def _remove_unlisted(dest_fd: int, listed: set[str], prefix: str = "") -> list[s
                 if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
                     raise
         elif path not in listed:
-            os.unlink(name, dir_fd=dest_fd)
-            removed.append(path)
-    return removed
+            _unlink(dest_fd, name, path, changes)

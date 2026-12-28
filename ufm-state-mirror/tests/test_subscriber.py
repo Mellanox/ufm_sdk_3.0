@@ -24,6 +24,7 @@ import logging
 import os
 import shutil
 import stat
+from contextlib import contextmanager
 
 import pytest
 
@@ -1366,6 +1367,160 @@ class TestEmptyDirectories:
             _run(owner.store, views)
 
         assert failed.value.reason == subscriber.REASON_LOCAL
+
+
+class TestPassChanges:
+    def test_a50_removal_before_second_unlink_failure(self, owner, views, monkeypatch):
+        _run(owner.store, views)
+        unlink = os.unlink
+        calls = []
+
+        def fail_second(name, **kwargs):
+            calls.append(name)
+            if len(calls) == 2:
+                raise PermissionError(name)
+            unlink(name, **kwargs)
+
+        starts = []
+        monkeypatch.setattr(os, "unlink", fail_second)
+        with pytest.raises(ImportFailed) as failure:
+            import_once(
+                owner.store,
+                *_plugin(views, include=["a.conf"]),
+                before_change=lambda: starts.append(len(calls)),
+            )
+        assert starts == [0]
+        assert calls == ["y", "x"]
+        changes = failure.value.changes
+        assert changes.removed == ["tree/sub/y"]
+        assert not changes.created
+        assert not changes.updated
+
+    def test_a52_subtree_removed_before_rename_failure(self, owner, views, monkeypatch):
+        _run(owner.store, views)
+        _directory_becomes_a_file(owner)
+        owner.publish()
+        (views / "conf/tree/sub/extra").write_bytes(b"old")
+
+        def fail_replace(*args, **kwargs):
+            raise PermissionError("rename")
+
+        monkeypatch.setattr(os, "replace", fail_replace)
+        with pytest.raises(ImportFailed) as failure:
+            _run(owner.store, views)
+        assert failure.value.changes.removed == ["tree/sub/extra", "tree/sub/y"]
+        assert not failure.value.changes.created
+        assert not (views / "conf/tree/sub").exists()
+
+    def test_a53_file_removed_before_mkdir_failure(self, owner, views, monkeypatch):
+        _run(owner.store, views)
+        _file_becomes_a_directory(owner)
+        owner.publish()
+
+        def fail_mkdir(name, *args, **kwargs):
+            assert name == "x"
+            raise PermissionError(name)
+
+        monkeypatch.setattr(os, "mkdir", fail_mkdir)
+        with pytest.raises(ImportFailed) as failure:
+            _run(owner.store, views)
+        assert failure.value.changes.removed == ["tree/x"]
+        assert not failure.value.changes.created
+        assert not (views / "conf/tree/x").exists()
+
+    @pytest.mark.parametrize(
+        ("operation", "nth"),
+        [
+            ("unlink", 1),  # _open_dir replaces the file tree/sub
+            ("mkdir", 1),
+            ("replace", 1),  # tree/sub/y
+            ("unlink", 2),  # _empty_dir removes tree/x/a
+            ("unlink", 3),  # and tree/x/nested/b
+            ("rmdir", 1),  # _remove_tree removes nested
+            ("rmdir", 2),  # and x
+            ("replace", 2),  # tree/x
+            ("replace", 3),  # update a.conf
+            ("unlink", 4),  # _remove_unlisted removes obsolete
+        ],
+    )
+    def test_a53a_failure_records_only_committed_paths(
+        self, owner, views, monkeypatch, operation, nth
+    ):
+        _run(owner.store, views)
+        root = views / "conf"
+        (root / "a.conf").write_bytes(b"outdated")
+        (root / "obsolete").touch()
+        shutil.rmtree(root / "tree/sub")
+        (root / "tree/sub").touch()
+        (root / "tree/x").unlink()
+        (root / "tree/x/nested").mkdir(parents=True)
+        (root / "tree/x/a").touch()
+        (root / "tree/x/nested/b").touch()
+        before = _snapshot(root)
+        starts = []
+        original = getattr(os, operation)
+        attempts = 0
+
+        def fail_nth(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == nth:
+                raise PermissionError("injected failure")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(os, operation, fail_nth)
+        with pytest.raises(ImportFailed, match="injected failure") as failure:
+            import_once(
+                owner.store, *_plugin(views), before_change=lambda: starts.append(_snapshot(root))
+            )
+
+        assert starts == [before]
+        after = _snapshot(root)
+        changes = failure.value.changes
+        assert sorted(changes.created) == sorted(after.keys() - before.keys())
+        assert sorted(changes.updated) == sorted(
+            path for path in before.keys() & after.keys() if before[path] != after[path]
+        )
+        assert sorted(changes.removed) == sorted(before.keys() - after.keys())
+
+    def test_a59_before_change_skips_staging_cleanup_and_chmod(self, owner, views):
+        _run(owner.store, views)
+        os.chmod(views / "conf/a.conf", 0o600)
+        with open(os.path.join(_staging(views), "leftover"), "wb") as handle:
+            handle.write(b"interrupted pass")
+        result = import_once(
+            owner.store, *_plugin(views), before_change=lambda: pytest.fail("no content change")
+        )
+        assert not result.changed
+        assert os.listdir(_staging(views)) == []
+        assert _snapshot(views / "conf") == _snapshot(owner.root)
+
+    def test_a59a_first_rename_fails_under_guard(self, owner, views, monkeypatch):
+        events = []
+
+        @contextmanager
+        def guard():
+            events.append("enter")
+            yield
+            events.append("exit")
+
+        def fail_rename(*args, **kwargs):
+            events.append("rename")
+            raise PermissionError("rename")
+
+        monkeypatch.setattr(os, "replace", fail_rename)
+        with pytest.raises(ImportFailed) as failure:
+            import_once(
+                owner.store,
+                *_plugin(views),
+                guard=guard,
+                before_change=lambda: events.append("begin"),
+            )
+        assert events == ["enter", "begin", "rename", "exit"]
+        changes = failure.value.changes
+        assert not changes.created
+        assert not changes.updated
+        assert not changes.removed
 
 
 class TestInterruptedUpdate:
