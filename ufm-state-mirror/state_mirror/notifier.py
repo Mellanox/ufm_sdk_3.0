@@ -1,0 +1,397 @@
+#
+# Copyright © 2009-2026 NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
+# This software product is a proprietary product of Nvidia Corporation and its affiliates
+# (the "Company") and all right, title, and interest in and to the software
+# product, including all associated intellectual property rights, are and
+# shall remain exclusively with the Company.
+#
+# This software product is governed by the End User License Agreement
+# provided with the software product.
+#
+
+"""Per-import notification state and a single fair, interruptible sender.
+
+The subscriber gets the hook for a pass once. It supplies hook.begin as the
+before_change callback and calls hook.finish with the result or ImportFailed.
+No subscriber or hook lock is held during HTTP.
+"""
+
+from __future__ import annotations
+
+import logging
+import random
+import threading
+import time
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Callable, Iterable, Mapping
+
+from state_mirror.classifier import Import, Notify
+from state_mirror.notify_http import FAILURES, Transport
+from state_mirror.subscriber import ImportFailed, ImportResult
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    state: str
+    kinds: frozenset[str]
+    pending_since: float
+    attempts: int
+    failures: Mapping[str, int]
+    retries: int
+    coalesced: int
+    consecutive_failures: int
+    last_duration: float
+    last_success: float
+    notified: tuple[int, int] | None
+
+
+@dataclass
+class _Request:
+    config: Notify
+    generation: int
+    sequence: int
+    revision: tuple[int, int]
+    # Changes that the response to this request cannot acknowledge.
+    following: set[str] = field(default_factory=set)
+    following_since: float = 0.0
+    first_trigger: float | None = None
+
+
+def _events(result: ImportResult | ImportFailed) -> set[str]:
+    changes = result.changes if isinstance(result, ImportFailed) else result
+    return {
+        kind
+        for kind, paths in (
+            ("create", changes.created),
+            ("update", changes.updated),
+            ("delete", changes.removed),
+        )
+        if paths
+    }
+
+
+class Hook:
+    """One enabled import. Keep pending work intact while a pass is applying."""
+
+    def __init__(self, imported, generation, wake, clock, wall_clock):
+        self.lock = threading.Lock()
+        self.name = imported.name
+        self.identity = (imported.owner, imported.export, imported.destination)
+        self.config = imported.notify
+        self.generation = generation
+        self._wake = wake
+        self._clock = clock
+        self._wall = wall_clock
+        self.retired = False
+        self.sequence = 0
+        self.revision = (0, 0)
+        self.applying = False
+        self.state = "clear"
+        self.kinds: set[str] = set()
+        self.pending_since = 0.0
+        self.first_trigger: float | None = None
+        self.last_trigger = 0.0
+        self.backoff_end = 0.0
+        self._inflight: _Request | None = None
+        self._ack_during_pass = False
+        self.last_dispatch = 0
+        self.attempts = self.retries = self.coalesced = self.consecutive_failures = 0
+        self.failures = dict.fromkeys(FAILURES, 0)
+        self.last_duration = self.last_success = 0.0
+        self.notified: tuple[int, int] | None = None
+        self._last_reason: str | None = None
+
+    def snapshot(self) -> Snapshot:
+        with self.lock:
+            return Snapshot(
+                "applying" if self.applying else self.state,
+                frozenset(self.kinds),
+                self.pending_since,
+                self.attempts,
+                MappingProxyType(self.failures.copy()),
+                self.retries,
+                self.coalesced,
+                self.consecutive_failures,
+                self.last_duration,
+                self.last_success,
+                self.notified,
+            )
+
+    def begin(self) -> None:
+        with self.lock:
+            if not self.retired:
+                self.applying = True
+                self._ack_during_pass = False
+                self.sequence += 1
+
+    def finish(self, result: ImportResult | ImportFailed) -> None:
+        """Only a successful complete pass can release held changes."""
+        events = _events(result)
+        with self.lock:
+            if self.retired:
+                return
+            was_applying = self.applying
+            self.applying = False
+            if isinstance(result, ImportResult):
+                self.revision = (result.epoch, result.revision)
+                complete = result.complete
+            else:
+                complete = False
+            if not events and (was_applying or not complete or self.state != "held"):
+                if was_applying:
+                    self._wake.set()  # The first mutation failed. Resume the old schedule.
+                return
+
+            matched = events.intersection(self.config.events)
+            if matched:
+                if self._ack_during_pass:
+                    self._clear()
+                if not self.kinds:
+                    self.pending_since = self._wall()
+                self.kinds.update(matched)
+                if self._inflight is not None:
+                    if not self._inflight.following:
+                        self._inflight.following_since = self._wall()
+                    self._inflight.following.update(matched)
+            if not self.kinds:
+                return
+            if not complete:
+                if self.state != "held":
+                    log.info("import %s: notification held until a complete pass", self.name)
+                self.state = "held"
+            elif matched or self.state == "held":
+                if self.state == "held":
+                    log.info("import %s: held notification released", self.name)
+                self._trigger()
+            self._wake.set()
+
+    def _trigger(self) -> None:
+        now = self._clock()
+        if self.first_trigger is None:
+            self.first_trigger = now
+        elif self.state == "owed":
+            self.coalesced += 1
+        self.state = "owed"
+        self.sequence += 1
+        self.last_trigger = now
+        if self._inflight is not None and self._inflight.first_trigger is None:
+            self._inflight.first_trigger = now
+
+    def _clear(self) -> None:
+        self.state = "clear"
+        self.kinds.clear()
+        self.pending_since = 0.0
+        self.first_trigger = None
+        self._ack_during_pass = False
+        self._reset_backoff()
+
+    def _reset_backoff(self) -> None:
+        self.backoff_end = 0.0
+        self.consecutive_failures = 0
+        self._last_reason = None
+
+    def configure(self, config: Notify, generation: int) -> None:
+        """Called under the hook lock during reload."""
+        if self.config.url != config.url:
+            self._reset_backoff()
+        self.config = config
+        self.generation = generation
+        self.kinds.intersection_update(config.events)
+        if not self.kinds:
+            self._clear()
+
+    def due(self) -> float | None:
+        """The scheduler reads and claims work under the hook lock."""
+        if self.applying or self.state != "owed" or self.first_trigger is None:
+            return None
+        delay = self.config.debounce_milliseconds / 1000
+        debounce = min(self.last_trigger + delay, self.first_trigger + 10 * delay)
+        return max(self.backoff_end, debounce)
+
+    def dispatch(self, turn: int) -> _Request:
+        self.last_dispatch = turn
+        self.attempts += 1
+        if self.consecutive_failures:
+            self.retries += 1
+        self._inflight = _Request(self.config, self.generation, self.sequence, self.revision)
+        return self._inflight
+
+    def answer(
+        self, request: _Request, reason: str | None, now: float, duration: float, jitter
+    ) -> None:
+        with self.lock:
+            self._inflight = None
+            if self.retired or reason == "stopped":
+                return
+            self.last_duration = duration
+            if reason:
+                self.failures[reason] += 1
+            if request.generation != self.generation:
+                return
+            if reason:
+                self._fail(reason, now, jitter)
+                return
+            if self.consecutive_failures:
+                log.info("import %s: notification recovered", self.name)
+            self._reset_backoff()
+            self.last_success = self._wall()
+            self.notified = request.revision
+            log.info(
+                "import %s: notification acknowledged epoch %d revision %d",
+                self.name,
+                *request.revision,
+            )
+            if self.sequence == request.sequence and self.state == "owed":
+                self._clear()
+            elif request.following:
+                self.kinds = request.following
+                self.first_trigger = request.first_trigger
+                self.pending_since = request.following_since
+            elif self.applying:
+                # A later pass started but has yet to report its changes.
+                # Its first matching event starts a fresh debounce window.
+                self._ack_during_pass = True
+
+    def _fail(self, reason: str, now: float, jitter) -> None:
+        if self._last_reason != reason:
+            log.warning("import %s: notification failed (%s)", self.name, reason)
+            self._last_reason = reason
+        base = min(60, 2 ** min(self.consecutive_failures, 6))
+        self.consecutive_failures += 1
+        self.backoff_end = now + min(60, base * jitter(0.8, 1.2))
+
+
+class Notifier:
+    """The registry lock precedes a hook lock. Only the worker calls step()."""
+
+    def __init__(
+        self,
+        imports: Iterable[Import],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        jitter: Callable[[float, float], float] = random.uniform,
+        transport: Transport | None = None,
+    ):
+        self._clock = clock
+        self._wall = wall_clock
+        self._jitter = jitter
+        self._transport = transport
+        self._lock = threading.Lock()
+        self._hooks: dict[str, Hook] = {}
+        self._generations: dict[str, int] = {}
+        self._turn = 0
+        self._wake = threading.Event()
+        self._stopped = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.reconfigure(imports)
+
+    def hook(self, name: str) -> Hook | None:
+        with self._lock:
+            return self._hooks.get(name)
+
+    def reconfigure(self, imports: Iterable[Import]) -> None:
+        enabled = {item.name: item for item in imports if item.notify.enabled}
+        with self._lock:
+            for name, hook in list(self._hooks.items()):
+                item = enabled.get(name)
+                with hook.lock:
+                    if item and hook.identity == (item.owner, item.export, item.destination):
+                        if item.notify != hook.config:
+                            self._generations[name] += 1
+                            hook.configure(item.notify, self._generations[name])
+                        del enabled[name]
+                    else:
+                        hook.retired = True
+                        hook._clear()
+                        del self._hooks[name]
+                        self._generations[name] += 1
+            for name, item in enabled.items():
+                generation = self._generations.get(name, 0) + 1
+                self._generations[name] = generation
+                self._hooks[name] = Hook(item, generation, self._wake, self._clock, self._wall)
+        self._wake.set()
+
+    def _pick(self, now: float) -> tuple[Hook | None, float | None]:
+        """Oldest dispatch first, including ties in the monotonic clock."""
+        selected = None
+        deadline = None
+        for hook in self._hooks.values():
+            with hook.lock:
+                due = hook.due()
+                if due is None:
+                    continue
+                if due <= now:
+                    if selected is None or hook.last_dispatch < selected.last_dispatch:
+                        selected = hook
+                elif deadline is None or due < deadline:
+                    deadline = due
+        return selected, deadline
+
+    def step(self, now: float) -> float | None:
+        """Run at most one request. Return the next time to check, or None to wait."""
+        with self._lock:
+            if self._stopped.is_set():
+                return None
+            hook, deadline = self._pick(now)
+            if hook is None:
+                return deadline
+            with hook.lock:
+                # A pass may have started since the scan.
+                due = hook.due()
+                if due is None or due > now:
+                    return now
+                self._turn += 1
+                request = hook.dispatch(self._turn)
+            # Create the wake-up pair under the registry lock so stop() cannot
+            # miss it. Descriptor exhaustion must not terminate the worker.
+            if self._transport is None:
+                try:
+                    self._transport = Transport()
+                except OSError:
+                    hook.answer(request, "internal", now, 0.0, self._jitter)
+                    return now
+
+        started = self._clock()
+        try:
+            reason = self._transport.post(request.config.url, request.config.timeout_seconds)
+        except Exception:
+            reason = "internal"
+        duration = self._clock() - started
+        hook.answer(request, reason, now + duration, duration, self._jitter)
+        return now  # Check for other eligible imports before sleeping.
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None or self._stopped.is_set() or not self._hooks:
+                return
+            self._thread = threading.Thread(target=self._run, name="import-notifier", daemon=True)
+            self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                self._wake.clear()
+                if self._stopped.is_set():
+                    return
+                due = self.step(self._clock())
+                self._wake.wait(None if due is None else max(0, due - self._clock()))
+        finally:
+            if self._transport is not None:
+                self._transport.close()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            self._stopped.set()
+            self._wake.set()
+            if self._transport is not None:
+                self._transport.stop()
+            worker = self._thread
+        if worker is not None:
+            worker.join(timeout)
+        elif self._transport is not None:
+            self._transport.close()
