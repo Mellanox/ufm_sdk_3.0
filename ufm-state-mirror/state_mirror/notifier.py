@@ -358,6 +358,8 @@ class Notifier:
         wall_clock: Callable[[], float] = time.time,
         jitter: Callable[[float, float], float] = random.uniform,
         transport: Transport | None = None,
+        generations: dict[str, int] | None = None,
+        recover: bool = True,
     ):
         self._clock = clock
         self._wall = wall_clock
@@ -365,7 +367,7 @@ class Notifier:
         self._transport = transport
         self._lock = threading.Lock()
         self._hooks: dict[str, Hook] = {}
-        self._generations: dict[str, int] = {}
+        self._generations = generations if generations is not None else {}
         self._turn = 0
         self._wake = threading.Event()
         self._stopped = threading.Event()
@@ -374,7 +376,9 @@ class Notifier:
         # for driving the state machine without a volume.
         self._classifier = imports if isinstance(imports, Classifier) else None
         self._startup = Startup(self._classifier.view_roots if self._classifier is not None else ())
-        self.reconfigure(self._classifier.imports if self._classifier is not None else imports)
+        self.reconfigure(
+            self._classifier.imports if self._classifier is not None else imports, recover=recover
+        )
 
     def mark_started(self) -> None:
         with self._lock, self._startup.lock:
@@ -388,7 +392,7 @@ class Notifier:
         with self._lock:
             return self._hooks.get(name)
 
-    def reconfigure(self, imports: Iterable[Import]) -> None:
+    def reconfigure(self, imports: Iterable[Import], *, recover: bool = False) -> None:
         enabled = {item.name: item for item in imports if item.notify.enabled}
         with self._lock:
             for name, hook in list(self._hooks.items()):
@@ -410,7 +414,12 @@ class Notifier:
                 hook = Hook(
                     item, generation, self._wake, self._clock, self._wall, self._startup, record
                 )
-                hook.recover()
+                if recover:
+                    hook.recover()
+                else:
+                    # Enabling an import at runtime starts clear, even when
+                    # a previous process left a record while it was disabled.
+                    hook._persist()
                 self._hooks[name] = hook
         self._wake.set()
 
@@ -465,7 +474,17 @@ class Notifier:
 
     def start(self) -> None:
         with self._lock:
-            if self._thread is not None or self._stopped.is_set() or not self._hooks:
+            previous = self._thread if self._stopped.is_set() else None
+        # stop(0) has already interrupted the transport. Let the previous
+        # worker close it before clearing the stop event for a new worker.
+        if previous is not None:
+            previous.join()
+        with self._lock:
+            if self._thread is previous and self._stopped.is_set():
+                self._thread = None
+                self._transport = None
+                self._stopped.clear()
+            if self._thread is not None or not self._hooks:
                 return
             self._thread = threading.Thread(target=self._run, name="import-notifier", daemon=True)
             self._thread.start()
@@ -474,13 +493,26 @@ class Notifier:
         try:
             while True:
                 self._wake.clear()
-                if self._stopped.is_set():
-                    return
+                with self._lock:
+                    if self._stopped.is_set():
+                        return
+                    if not self._hooks:
+                        # The last hook was disabled. An outstanding POST has
+                        # finished. A concurrent enable can start a fresh worker.
+                        self._close_transport()
+                        self._thread = None
+                        return
                 due = self.step(self._clock())
                 self._wake.wait(None if due is None else max(0, due - self._clock()))
         finally:
-            if self._transport is not None:
-                self._transport.close()
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._close_transport()
+
+    def _close_transport(self) -> None:
+        if self._transport is not None:
+            self._transport.close()
+            self._transport = None
 
     def stop(self, timeout: float = 5.0) -> None:
         with self._lock:

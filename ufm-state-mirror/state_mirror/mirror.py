@@ -1609,7 +1609,7 @@ def main() -> int:
         if classifier.schema_version == SCHEMA_VERSION_SHARING:
             # Also without imports: a reload can add one.
             subscriber = subscriber_from_env(
-                classifier, store, on_status=state.set_imports, on_run=state.import_loop_ran
+                classifier, store, health=state, on_run=state.import_loop_ran
             )
             listener = listener_from_env(subscriber, store, on_status=state.set_import_events)
         mirror = Mirror(

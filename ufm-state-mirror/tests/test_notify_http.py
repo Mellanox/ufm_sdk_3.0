@@ -253,10 +253,9 @@ def test_a19_a19a_deadline(transport, slow):
         assert 1 <= time.monotonic() - start <= 1.3
 
 
-@pytest.mark.parametrize("phase", ["connect", "send", "receive"])
-def test_a45_a45a_interrupt_wait(transport, monkeypatch, phase):
+@contextmanager
+def blocked_request(monkeypatch, phase):
     waiting = threading.Event()
-    result = []
     original = notify_http._Wait.ready
     sockets = []
 
@@ -298,6 +297,13 @@ def test_a45_a45a_interrupt_wait(transport, monkeypatch, phase):
         port = server.getsockname()[1]
         path = "a" * (4 * 1024 * 1024) if phase == "send" else ""
         url = f"http://127.0.0.1:{port}/{path}"
+        yield url, waiting, sockets
+
+
+@pytest.mark.parametrize("phase", ["connect", "send", "receive"])
+def test_a45_a45a_interrupt_wait(transport, monkeypatch, phase):
+    result = []
+    with blocked_request(monkeypatch, phase) as (url, waiting, sockets):
         thread = threading.Thread(target=lambda: result.append(transport.post(url, 60)))
         thread.start()
         try:

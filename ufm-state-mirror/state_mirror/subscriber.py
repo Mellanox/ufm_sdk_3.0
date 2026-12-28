@@ -108,6 +108,7 @@ REASON_BACKEND = "backend"  # the backend could not be read
 # An incomplete manifest lists a path where the view has something of the other
 # kind (a file for a directory or the reverse), which would have to be removed.
 REASON_INCOMPLETE = "incomplete"
+REASON_INTERNAL = "internal"  # unexpected error during a pass
 REASON_LOCAL = "local"  # a local file operation failed
 
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -208,9 +209,20 @@ def import_once(
 
     Raises :class:`ImportFailed` when the pass could not be applied.
     """
-    return _Pass(
+    one_pass = _Pass(
         store, classifier, imported, quiet=quiet, guard=guard, before_change=before_change
-    ).run(manifest)
+    )
+    try:
+        return one_pass.run(manifest)
+    except (ImportFailed, ImportRetired):
+        raise
+    except Exception as exc:
+        # Cleanup can fail after a rename. Once begin() has fired the loop
+        # must still receive the recorder to finish the provisional state.
+        if before_change is None or one_pass._changes.before_change is not None:
+            raise
+        reason = REASON_LOCAL if isinstance(exc, OSError) else REASON_INTERNAL
+        raise one_pass._fail(reason, f"cannot finish the pass: {exc}") from exc
 
 
 def read_import_manifest(
