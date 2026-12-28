@@ -16,7 +16,7 @@ Both isolated branches are named `issue-5539233/verification-bugs`.
 | 5539240 | Coherent transactional Redis body/metadata reads with pre-fetch format guard | Consume matching SDK image |
 | 5539243 | Plugin uninstall/removed-entry hooks; claimant-prefix CAS cleanup; disabled owners and saved data retained; manual recovery | No direct change |
 | 5539270 | No direct change | Trap SIGTERM and Linux image-declared RTMIN+3 through the same stop function |
-| 5539271 | Explicit `retiredExports` required before claim release or manifest retirement; restart/reload/last-export cases tested | `stateMirror.retiredExports` passthrough and validation |
+| 5539271 | Explicit `retiredExports` required before claim release or manifest retirement; uncertain activation acknowledgements are reconciled before claim rollback; restart/reload/last-export cases tested | `stateMirror.retiredExports` passthrough and validation |
 | 5539274 | Restore log reports existing-state reuse; retention and claim recovery documentation | Clean-start steps for both backends, stale-handoff recovery, chart NOTES and troubleshooting documentation |
 | 5544719 | Explicit Sentinel connect/read timeouts; context-local progress before discovery attempts without extra retries; separate master/Sentinel authentication and TLS retained | Consume matching SDK image; no UFM source change |
 
@@ -39,7 +39,7 @@ image settings for that upgrade. See both chart READMEs for failure recovery.
 
 ## Automated validation
 
-- SDK: full pytest suite **1,757 passed, four skipped**; focused lifecycle, claimant cleanup, wire, readiness,
+- SDK: full pytest suite **1,773 passed, four skipped**; focused lifecycle, claimant cleanup, wire, readiness,
   retirement and upgrade regressions; Ruff 0.6.9 lint/format.
 - Plugin chart: fifteen lifecycle/render tests; all 66 existing validation checks;
   Helm lint; rendered classifiers also exercised by SDK publisher tests.

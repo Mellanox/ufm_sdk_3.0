@@ -55,6 +55,7 @@ import os
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
+from uuid import uuid4
 
 from state_mirror import keys, wire
 from state_mirror.classifier import Classifier, Export, Handler
@@ -327,6 +328,9 @@ class PublisherRecord:
     # Exports activated by this epoch, registered before their first publish.
     # None denotes a legacy record without the activation barrier.
     exports: Optional[tuple[str, ...]] = None
+    # A fresh token on activation/undo prevents an uncertain, delayed CAS from
+    # succeeding after rollback, even if all timestamps fall in the same second.
+    activation_id: str = ""
 
     def to_body(self) -> bytes:
         payload = {
@@ -340,6 +344,8 @@ class PublisherRecord:
         }
         if self.exports is not None:
             payload["exports"] = list(self.exports)
+        if self.activation_id:
+            payload["activation_id"] = self.activation_id
         return _dumps(payload)
 
     @staticmethod
@@ -353,6 +359,7 @@ class PublisherRecord:
             heartbeat_at=data.get("heartbeat_at") or "",
             state_mirror_version=data.get("state_mirror_version") or "unknown",
             exports=_key_list(data.get("exports"), key, "exports"),
+            activation_id=_str(data, "activation_id", key) if "activation_id" in data else "",
         )
 
 
@@ -620,6 +627,11 @@ class Publisher:
         self.fenced = False
         self._record: Optional[PublisherRecord] = None
         self._record_stored: Optional[tuple[bytes, wire.Meta]] = None
+        # Previous, attempted and rollback records survive an unavailable
+        # readback. Claims and later writes must reconcile this transaction first.
+        self._pending_activation_restore: Optional[
+            tuple[PublisherRecord, PublisherRecord, PublisherRecord]
+        ] = None
         # Bodies to delete: backend key -> monotonic time from which it may go.
         self._garbage: dict[str, float] = {}
 
@@ -864,11 +876,20 @@ class Publisher:
 
     def _activate_exports(self, names: set[str]) -> None:
         """Register a reload before activation, serialized against epoch takeover."""
+        self.reconcile_activation()
         for _attempt in range(_MAX_ATTEMPTS):
-            record = replace(self._record, exports=tuple(sorted(names)))
-            written = self._put_control(
-                self._record_key, self._record_stored, record.to_body(), PUBLISHER_HANDLER
-            )
+            record = replace(self._record, exports=tuple(sorted(names)), activation_id=uuid4().hex)
+            try:
+                written = self._put_control(
+                    self._record_key, self._record_stored, record.to_body(), PUBLISHER_HANDLER
+                )
+            except Exception:
+                previous = PublisherRecord.from_body(self._record_stored[0], self._record_key)
+                rollback = replace(previous, activation_id=uuid4().hex)
+                self._pending_activation_restore = previous, record, rollback
+                if self.reconcile_activation(complete=True):
+                    return
+                raise
             if written is not None:
                 self._record, self._record_stored = record, written
                 return
@@ -877,6 +898,52 @@ class Publisher:
         raise PublisherError(
             f"{self._record_key}: could not activate exports, record keeps changing"
         )
+
+    def reconcile_activation(self, complete: bool = False) -> bool:
+        """Confirm an uncertain activation or undo it before rolling claims back.
+
+        Only the still-running reload may complete activation. Later callers
+        retain the old classifier and CAS-undo its registration instead. A total
+        backend outage keeps this pending; it is never reported as rolled back.
+        """
+        if self._pending_activation_restore is None:
+            return False
+        previous, attempted, rollback = self._pending_activation_restore
+        undo_error = None
+        for _attempt in range(_MAX_ATTEMPTS):
+            stored = _read(self._store, self._record_key)
+            if stored is None:
+                raise PublisherError("publisher record disappeared during activation readback")
+            wire.verify_identity(stored[1], self._record_key, self.identity)
+            current = PublisherRecord.from_body(stored[0], self._record_key)
+            if current.epoch > previous.epoch:
+                self._pending_activation_restore = None
+                self._check_fence(stored)
+                raise PublisherError("a newer publisher took the epoch during activation readback")
+            if stored[0] == rollback.to_body() or (complete and stored[0] == attempted.to_body()):
+                self._record, self._record_stored = current, stored
+                self._pending_activation_restore = None
+                return stored[0] == attempted.to_body()
+            if stored[0] not in (previous.to_body(), attempted.to_body()):
+                raise PublisherError(
+                    "publisher record changed unexpectedly during activation readback"
+                )
+            if undo_error is not None:
+                # One confirmation read is enough; leave uncertain undo work
+                # pending rather than repeatedly issuing failing writes.
+                raise undo_error
+            try:
+                written = self._put_control(
+                    self._record_key, stored, rollback.to_body(), PUBLISHER_HANDLER
+                )
+            except Exception as exc:
+                undo_error = exc
+                continue
+            if written is not None:
+                self._record, self._record_stored = rollback, written
+                self._pending_activation_restore = None
+                return False
+        raise PublisherError("could not reconcile activation: publisher record keeps changing")
 
     def _stamp_manifest(
         self,
@@ -966,6 +1033,9 @@ class Publisher:
         :meth:`set_rejected`) keeps its file list: its manifest is written with
         ``withheld``, so readers see no files and restore still finds them.
         """
+        self.reconcile_activation()
+        if self.fenced:
+            raise PublisherError("a fenced publisher cannot reload its exports")
         if classifier.identity != self.identity:
             raise PublisherError(
                 f"a reload cannot change the deployment or the owner "
@@ -1521,6 +1591,10 @@ class Publisher:
 
     def commit(self) -> MirrorResult:
         """Write the manifest of every export whose file list changed."""
+        try:
+            self.reconcile_activation()
+        except Exception as exc:
+            return MirrorResult(failures=(exc,))
         writes = 0
         failures: list[BaseException] = []
         for state in [*self._exports.values(), *self._retired.values()]:
@@ -1622,13 +1696,15 @@ class Publisher:
 
     def can_flush(self) -> bool:
         """Confirm the epoch before writing even the first body on shutdown."""
+        self.reconcile_activation()
         return self.started and not self.fenced and not self._check_fence()
 
-    def _check_fence(self) -> bool:
+    def _check_fence(self, stored: Optional[tuple[bytes, wire.Meta]] = None) -> bool:
         """Read the publisher record; fence this publisher if a newer one holds it."""
         if self.retire_only and self._record is None:
             return False
-        stored = _read(self._store, self._record_key)
+        if stored is None:
+            stored = _read(self._store, self._record_key)
         if stored is None:
             return False
         record = PublisherRecord.from_body(stored[0], self._record_key)
@@ -1670,8 +1746,9 @@ class Publisher:
         """
         if self.fenced or not self.started or self._record is None:
             return MirrorResult()
-        self._record.heartbeat_at = wire.utcnow_iso()
         try:
+            self.reconcile_activation()
+            self._record.heartbeat_at = wire.utcnow_iso()
             written = self._put_control(
                 self._record_key, self._record_stored, self._record.to_body(), PUBLISHER_HANDLER
             )

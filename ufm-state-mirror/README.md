@@ -984,6 +984,16 @@ through the publisher record: refusing an omitted export leaves the live publish
 epoch unchanged, so it can continue saving. Failed preparation of a new export does
 not activate it and remains recoverable with the original classifier.
 
+If a registration write loses its acknowledgement, the running reload reads it
+back and completes when its exact intended record is stored. Otherwise it
+conditionally restores the previous registration before rolling back claims.
+Unreadable or uncertain undo work stays pending and is retried before further
+reloads, claim changes, heartbeats or manifest commits. Rollback uses a fresh operation token,
+so a delayed request cannot reapply the abandoned registration. A newer epoch is
+never overwritten. If the process dies before this uncertainty can be resolved,
+the stored registration remains authoritative: retain the attempted exports or
+explicitly authorize their retirement after checking the retained state.
+
 Legacy images do not register export activation in the publisher record. Before
 starting this image against their retained state, stop the legacy publisher pods
 and wait for them to end. The paired UFM chart uses `Recreate`; the plugin chart's

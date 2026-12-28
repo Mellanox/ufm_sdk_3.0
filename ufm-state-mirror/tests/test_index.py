@@ -1150,6 +1150,86 @@ class TestFailedReloadRollback:
         # Temporary retirement permission never leaks into the user's config.
         assert "tfs" not in sidecar.mirror._declared.retired_exports
 
+    def test_lost_activation_reply_completes_without_claim_rollback(
+        self, any_store, tree, monkeypatch
+    ):
+        other = _export(tree, "other", "/opt/ufm/files/conf/plugins/tfs")
+        sidecar = _plugin(tree, any_store, TFS, exports=[other])
+        assert sidecar.start()
+        record_key = keys.publisher_key(DEPLOYMENT, TFS)
+        put = any_store.put_if_unchanged
+        saved = []
+        rolled_back = []
+        restore = sidecar.mirror._restore_claims
+
+        def restore_claims(attempted):
+            rolled_back.append(attempted)
+            return restore(attempted)
+
+        def lose_reply(key, expected, body, meta, **kwargs):
+            if key == record_key and "tfs" in json.loads(body).get("exports", []) and not saved:
+                assert put(key, expected, body, meta, **kwargs)
+                saved.append(True)
+                raise ConnectionError("activation reply lost")
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", lose_reply)
+        monkeypatch.setattr(sidecar.mirror, "_restore_claims", restore_claims)
+        assert sidecar.reload(_doc(TFS, [other, _export(tree, "tfs", SHARED)]))
+        assert saved == [True]
+        assert rolled_back == []
+        assert sorted(_index(any_store).exports) == ["plugin:tfs/other", "plugin:tfs/tfs"]
+        assert {export.name for export in sidecar.mirror._declared.exports} == {"other", "tfs"}
+        assert sidecar.files("tfs") == ["a.conf"]
+
+    def test_activation_recovery_precedes_claim_rollback_and_original_restart(
+        self, any_store, tree, monkeypatch
+    ):
+        other = _export(tree, "other", "/opt/ufm/files/conf/plugins/tfs")
+        original = _doc(TFS, [other])
+        attempted = dict(_doc(TFS, [_export(tree, "tfs", SHARED)]), retiredExports=["other"])
+        sidecar = _plugin(tree, any_store, TFS, exports=[other])
+        assert sidecar.start()
+        record_key = keys.publisher_key(DEPLOYMENT, TFS)
+        put = any_store.put_if_unchanged
+        get = any_store.get
+        outage = {"saved": False, "unreadable": False}
+
+        def lose_reply(key, expected, body, meta, **kwargs):
+            if (
+                key == record_key
+                and "tfs" in json.loads(body).get("exports", [])
+                and not outage["saved"]
+            ):
+                assert put(key, expected, body, meta, **kwargs)
+                outage.update(saved=True, unreadable=True)
+                raise ConnectionError("activation reply lost")
+            return put(key, expected, body, meta, **kwargs)
+
+        def readback(key):
+            if key == record_key and outage["unreadable"]:
+                raise ConnectionError("activation readback unavailable")
+            return get(key)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", lose_reply)
+        monkeypatch.setattr(any_store, "get", readback)
+        assert not sidecar.reload(attempted)
+        assert sorted(_index(any_store).exports) == ["plugin:tfs/tfs"]
+        assert sidecar.publisher._pending_activation_restore is not None
+        assert sidecar.mirror._pending_claim_restore is not None
+        assert sidecar.mirror.apply_claims() is None
+
+        outage["unreadable"] = False
+        assert not sidecar.reload(original)
+        assert sidecar.mirror.apply_claims()
+        assert sidecar.publisher._pending_activation_restore is None
+        assert sidecar.mirror._pending_claim_restore is None
+        assert sorted(_index(any_store).exports) == ["plugin:tfs/other"]
+        assert PublisherRecord.from_body(any_store.get(record_key)[0], record_key).exports == (
+            "other",
+        )
+        assert _plugin(tree, any_store, TFS, exports=[other]).start()
+
     def test_lost_claim_is_logged_and_shown(self, any_store, tree, caplog):
         sidecar = self._sidecar_that_fails_to_reload(any_store, tree, caplog, True)
 

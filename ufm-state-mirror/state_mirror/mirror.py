@@ -1075,6 +1075,10 @@ class Mirror:
         Reconcile this transaction before another reload or normal claim pass;
         only exports introduced by the failed reload may be retired implicitly.
         """
+        if self._publisher is not None:
+            self._publisher.reconcile_activation()
+            if self._publisher.fenced:
+                raise ReloadRejected("a newer publisher owns this epoch; claims are not restored")
         if self._pending_claim_restore is None:
             return
         result = self._claims.claim(self._pending_claim_restore)

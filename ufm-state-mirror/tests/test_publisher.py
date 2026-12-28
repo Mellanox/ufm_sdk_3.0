@@ -1554,7 +1554,11 @@ class TestPreparedReloadManifests:
         monkeypatch.setattr(any_store, "put_if_unchanged", fail_registration)
         with pytest.raises(ConnectionError, match="cannot register"):
             publisher.reconfigure(self.classifier(tmp_path, "conf", "a"))
-        assert any_store.get(RECORD_KEY) == record_before
+        restored = PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY)
+        previous = PublisherRecord.from_body(record_before[0], RECORD_KEY)
+        assert restored.exports == previous.exports
+        assert restored.epoch == previous.epoch
+        assert restored.activation_id != previous.activation_id
         assert set(publisher._exports) == {"conf"}
         assert read_manifest(any_store, UFM, "a").provisional
         assert publisher.can_flush()
@@ -1632,3 +1636,156 @@ class TestPublisherRecordExports:
         body["exports"] = exports
         with pytest.raises(PublisherError, match="exports"):
             PublisherRecord.from_body(json.dumps(body).encode(), RECORD_KEY)
+
+
+class TestUncertainActivation:
+    @pytest.fixture
+    def activation(self, any_store, tmp_path):
+        original = TestPreparedReloadManifests.classifier(tmp_path, "conf")
+        expanded = TestPreparedReloadManifests.classifier(tmp_path, "conf", "a")
+        publisher = TestPreparedReloadManifests.publisher(original, any_store)
+        publisher.start()
+        return original, expanded, publisher
+
+    @staticmethod
+    def lose_activation_reply(store, monkeypatch, *, unreadable=False):
+        put = store.put_if_unchanged
+        get = store.get
+        outage = {"unreadable": False, "saved": False}
+
+        def uncertain_put(key, expected, body, meta, **kwargs):
+            if (
+                key == RECORD_KEY
+                and "a" in json.loads(body).get("exports", [])
+                and not outage["saved"]
+            ):
+                assert put(key, expected, body, meta, **kwargs)
+                outage["saved"] = True
+                outage["unreadable"] = unreadable
+                raise ConnectionError("activation reply lost")
+            return put(key, expected, body, meta, **kwargs)
+
+        def uncertain_get(key):
+            if key == RECORD_KEY and outage["unreadable"]:
+                raise ConnectionError("activation readback unavailable")
+            return get(key)
+
+        monkeypatch.setattr(store, "put_if_unchanged", uncertain_put)
+        monkeypatch.setattr(store, "get", uncertain_get)
+        return outage
+
+    def test_saved_registration_with_lost_reply_completes(self, any_store, activation, monkeypatch):
+        _original, expanded, publisher = activation
+        self.lose_activation_reply(any_store, monkeypatch)
+        publisher.reconfigure(expanded)
+        assert set(publisher._exports) == {"conf", "a"}
+        record = PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY)
+        assert set(record.exports) == {"conf", "a"}
+        assert publisher._pending_activation_restore is None
+        publisher._exports["a"].dirty = True
+        assert publisher.commit().succeeded
+        assert not read_manifest(any_store, UFM, "a").provisional
+
+    def test_unavailable_readback_is_undone_before_restart(
+        self, any_store, activation, monkeypatch
+    ):
+        original, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        assert publisher._pending_activation_restore is not None
+        assert set(publisher._exports) == {"conf"}
+        outage["unreadable"] = False
+        publisher.reconcile_activation()
+        record = PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY)
+        assert record.exports == ("conf",)
+        assert publisher._pending_activation_restore is None
+        assert read_manifest(any_store, UFM, "a").provisional
+        TestPreparedReloadManifests.publisher(original, any_store).start()
+
+    def test_undo_with_lost_reply_is_confirmed(self, any_store, activation, monkeypatch):
+        _original, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        outage["unreadable"] = False
+        put = any_store.put_if_unchanged
+        lost_undo = []
+
+        def lose_undo_reply(key, expected, body, meta, **kwargs):
+            if key == RECORD_KEY and json.loads(body).get("exports") == ["conf"] and not lost_undo:
+                assert put(key, expected, body, meta, **kwargs)
+                lost_undo.append(True)
+                raise ConnectionError("undo reply lost")
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", lose_undo_reply)
+        publisher.reconcile_activation()
+        assert lost_undo == [True]
+        assert publisher._pending_activation_restore is None
+        assert PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY).exports == (
+            "conf",
+        )
+
+    def test_newer_publisher_is_preserved_during_reconciliation(
+        self, any_store, activation, monkeypatch
+    ):
+        _original, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        outage["unreadable"] = False
+        replacement = TestPreparedReloadManifests.publisher(expanded, any_store)
+        replacement.start()
+        newer = any_store.get(RECORD_KEY)
+        with pytest.raises(PublisherError):
+            publisher.reconcile_activation()
+        assert publisher.fenced
+        assert any_store.get(RECORD_KEY) == newer
+        assert replacement.can_flush()
+
+    def test_unexpected_same_epoch_record_is_not_overwritten(
+        self, any_store, activation, monkeypatch
+    ):
+        _original, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        outage["unreadable"] = False
+        body, meta = any_store.get(RECORD_KEY)
+        unexpected = replace(PublisherRecord.from_body(body, RECORD_KEY), pod_uid="another-pod")
+        other_body = unexpected.to_body()
+        any_store.put(
+            RECORD_KEY,
+            other_body,
+            wire.build_meta(other_body, meta.handler, UFM_VERSION, WRITTEN_BY, identity=UFM),
+        )
+        saved = any_store.get(RECORD_KEY)
+        with pytest.raises(PublisherError):
+            publisher.reconcile_activation()
+        assert any_store.get(RECORD_KEY) == saved
+
+    def test_rollback_nonce_rejects_delayed_original_registration(
+        self, any_store, activation, monkeypatch
+    ):
+        original, expanded, publisher = activation
+        put = any_store.put_if_unchanged
+        delayed = []
+
+        def delay_registration(key, expected, body, meta, **kwargs):
+            if key == RECORD_KEY and "a" in json.loads(body).get("exports", []):
+                delayed.append((key, expected, body, meta, kwargs))
+                raise ConnectionError("registration delivery is delayed")
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", delay_registration)
+        with pytest.raises(ConnectionError, match="delayed"):
+            publisher.reconfigure(expanded)
+        assert len(delayed) == 1
+        key, expected, body, meta, kwargs = delayed[0]
+        assert not put(key, expected, body, meta, **kwargs)
+        assert PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY).exports == (
+            "conf",
+        )
+        assert publisher._pending_activation_restore is None
+        TestPreparedReloadManifests.publisher(original, any_store).start()
