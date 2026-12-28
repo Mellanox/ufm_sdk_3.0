@@ -53,7 +53,7 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 
 from state_mirror import keys, wire
@@ -174,6 +174,11 @@ class Manifest:
     # a legacy manifest whose contents cannot be classified by an importer.
     handlers: Optional[tuple[str, ...]] = None
 
+    # A reload prepared this new export, but no publication has committed.
+    # It can survive an aborted reload or a crash before the first scan. Unlike
+    # an established incomplete export, it has never described stored state.
+    provisional: bool = False
+
     @property
     def published_files(self) -> dict[str, ManifestFile]:
         """What a reader of the export may see: nothing while it is withheld."""
@@ -200,6 +205,8 @@ class Manifest:
                 item["key"] = entry.key
             files[path] = item
         payload: dict[str, Any] = {}
+        if self.provisional:
+            payload["provisional"] = True
         if self.handlers is not None:
             payload["handlers"] = list(self.handlers)
         if self.deleted:
@@ -261,7 +268,19 @@ class Manifest:
         withheld = data.get("withheld", False)
         if not isinstance(withheld, bool):
             raise PublisherError(f"{key}: 'withheld' must be true or false")
+        provisional = data.get("provisional", False)
+        if not isinstance(provisional, bool):
+            raise PublisherError(f"{key}: 'provisional' must be true or false")
+        if provisional and (
+            files
+            or deleted
+            or _int(data, "revision", key) != 0
+            or data.get("complete") is True
+            or data.get("legacy_migrated") is True
+        ):
+            raise PublisherError(f"{key}: a provisional manifest cannot contain published state")
         return Manifest(
+            provisional=provisional,
             deployment_id=_str(data, "deployment_id", key),
             owner=_str(data, "owner", key),
             export=_str(data, "export", key),
@@ -633,7 +652,7 @@ class Publisher:
         self._require_retirement(
             name
             for name, (_state, manifest) in left.items()
-            if manifest.files or not manifest.complete
+            if not manifest.provisional and (manifest.files or not manifest.complete)
         )
         # The manifest of a removed export counts too: it is written once more,
         # and its epoch must not go down.
@@ -657,7 +676,9 @@ class Publisher:
             # export that this one no longer has, and nothing would undo it.
             state.withheld = manifest.withheld
             state.member_paths = frozenset(manifest.deleted)
-            self._stamp_manifest(state, manifest, epoch)
+            self._stamp_manifest(
+                state, manifest, epoch, provisional=manifest.provisional, retiring=True
+            )
             if self._retire(name, state):
                 retired[name] = state
         self._retired = retired
@@ -825,6 +846,8 @@ class Publisher:
         epoch: int,
         restored: Optional[set[str]] = None,
         replace_restored: bool = False,
+        provisional: bool = False,
+        retiring: bool = False,
     ) -> None:
         """Rewrite the manifest with ``epoch``; same files, same revision.
 
@@ -838,6 +861,16 @@ class Publisher:
         manifest write.
         """
         for _attempt in range(_MAX_ATTEMPTS):
+            # A prepared export can become established after the startup read.
+            # Revalidate on every CAS retry before a smaller classifier stamps
+            # or retires state published by the previous pod in that window.
+            if (
+                retiring
+                and manifest is not None
+                and not manifest.provisional
+                and (manifest.files or not manifest.complete)
+            ):
+                self._require_retirement((state.export.name,))
             if manifest is not None and manifest.epoch > epoch:
                 raise PublisherError(
                     f"{state.manifest_key}: written with epoch {manifest.epoch} by a newer "
@@ -852,7 +885,14 @@ class Publisher:
                 state.complete = manifest.complete
             if restored is not None and (replace_restored or state.restored is None):
                 state.restored = set(restored)
-            body = self._manifest(state, epoch, state.revision).to_body()
+            # Only a newly created, never-published reload manifest may carry
+            # this mark. A CAS collision can reveal an established manifest;
+            # never relabel that manifest as provisional, even if it is empty.
+            prepared = self._manifest(state, epoch, state.revision)
+            body = replace(
+                prepared,
+                provisional=provisional and (manifest is None or manifest.provisional),
+            ).to_body()
             written = self._put_control(state.manifest_key, state.stored, body, MANIFEST_HANDLER)
             if written is not None:
                 state.stored = written
@@ -929,6 +969,7 @@ class Publisher:
                     self.epoch,
                     restored=set() if new else None,
                     replace_restored=new,
+                    provisional=True,
                 )
                 self._take_restore_record(name, state)
             added[name] = state

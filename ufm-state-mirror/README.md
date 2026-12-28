@@ -114,7 +114,7 @@ The same image runs in two roles inside the UFM pod:
 
 | Path | Meaning |
 |------|---------|
-| `/ready` | 200 once restore/initial-scan done, the watcher is armed and every `required` import is in sync (gates UFM startup). See "Readiness and imports". |
+| `/ready` | 200 once restore/initial-scan done, the watcher is armed and every `required` import is in sync (used by the chart's startup wait container). See "Readiness and imports". |
 | `/healthz` | Liveness of the mirror loop. Deliberately does **not** fail on Redis-unreachable, and not on an import that fails or lags. |
 | `/metrics` | Prometheus text exposition (below). |
 
@@ -935,7 +935,12 @@ See `BUILD.md` for the image build and release flow.
 
 ### Incomplete exports and required-import startup
 
-A required import starts its application only after its first complete synchronization.
+The Helm chart's `state-mirror-wait` init container gates application startup until
+every required import completes its first synchronization. Setting `required: true`
+keeps `/ready` at HTTP 503 until synchronization; readiness alone does not prevent
+application startup. Custom deployments must run `python -m state_mirror.wait_ready`
+in an init container after the StateMirror sidecar, or provide an equivalent startup
+gate before the application reads its imported view.
 If an owner cannot read or publish a file, the export remains incomplete. Available
 files can still be copied, but an incomplete manifest never authorizes deleting an
 unlisted file from the view. Correct the owner's permissions or publishing error;

@@ -159,6 +159,7 @@ def stop_workloads(
             if getattr(exc, "status", None) != 404:
                 raise
     selectors = {name: _pod_selector(deployment) for name, deployment in selected.items()}
+    uids = {name: deployment.metadata.uid for name, deployment in selected.items()}
     for name, deployment in selected.items():
         _scale_down(apps, namespace, deployment, deadline, sleep)
         log.info("stopping Deployment %s before removing StateMirror access", name)
@@ -171,6 +172,8 @@ def stop_workloads(
                 if getattr(exc, "status", None) != 404:
                     raise
             else:
+                if current.metadata.uid != uids[name]:
+                    raise LifecycleError(f"Deployment {name!r} was replaced while stopping")
                 if current.spec.replicas != 0:
                     raise LifecycleError(f"Deployment {name!r} was scaled up while stopping")
                 status = current.status

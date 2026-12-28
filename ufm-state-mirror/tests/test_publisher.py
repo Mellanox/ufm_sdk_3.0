@@ -1284,3 +1284,175 @@ class TestEntriesClassifierHasNoPublisher:
         assert sorted(fake_redis.store) == ["ufm:state:a", "ufm:state:a:meta"]
         assert state.publisher_epoch == 0
         assert state.export_revisions == {}
+
+
+class TestPreparedReloadManifests:
+    """An aborted reload must not establish exports that it never published."""
+
+    @staticmethod
+    def classifier(root, *names):
+        return Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [
+                    {
+                        "name": name,
+                        "root": str(root / name),
+                        "sharedRoot": f"/opt/ufm/files/{name}",
+                        "members": [{"path": "a.conf", "handler": "blob"}],
+                    }
+                    for name in names
+                ],
+            }
+        )
+
+    @staticmethod
+    def publisher(classifier, store):
+        return Publisher(classifier, store, ufm_version=UFM_VERSION, written_by=WRITTEN_BY)
+
+    def fail_second_add(self, publisher, monkeypatch):
+        load = publisher._load
+
+        def failed_load(state):
+            if state.export.name == "b":
+                raise wire.WireError("backend unavailable while preparing b")
+            return load(state)
+
+        monkeypatch.setattr(publisher, "_load", failed_load)
+
+    def test_partial_reload_can_restart_original_classifier(self, any_store, tmp_path, monkeypatch):
+        original = self.classifier(tmp_path, "conf")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        self.fail_second_add(publisher, monkeypatch)
+        with pytest.raises(wire.WireError, match="preparing b"):
+            publisher.reconfigure(self.classifier(tmp_path, "conf", "a", "b"))
+        prepared = read_manifest(any_store, UFM, "a")
+        assert prepared.provisional
+        assert not prepared.complete
+        assert not prepared.files
+        assert set(publisher._exports) == {"conf"}
+
+        replacement = self.publisher(original, any_store)
+        replacement.start()
+        # Even a crash before the retirement write must permit another restart.
+        assert read_manifest(any_store, UFM, "a").provisional
+        replacement = self.publisher(original, any_store)
+        replacement.start()
+        assert replacement.commit().succeeded
+        retired = read_manifest(any_store, UFM, "a")
+        assert retired.complete
+        assert not retired.provisional
+        assert not retired.files
+
+    def test_successful_publication_establishes_even_empty_incomplete_export(
+        self, any_store, tmp_path
+    ):
+        original = self.classifier(tmp_path, "conf")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        publisher.reconfigure(self.classifier(tmp_path, "conf", "a"))
+        assert read_manifest(any_store, UFM, "a").provisional
+        publisher._exports["a"].dirty = True
+        assert publisher.commit().succeeded
+        established = read_manifest(any_store, UFM, "a")
+        assert not established.provisional
+        assert not established.complete
+        assert not established.files
+        with pytest.raises(PublisherError, match="retiredExports"):
+            self.publisher(original, any_store).start()
+
+    def test_start_with_added_export_establishes_its_manifest(self, any_store, tmp_path):
+        original = self.classifier(tmp_path, "conf")
+        expanded = self.classifier(tmp_path, "conf", "a")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        publisher.reconfigure(expanded)
+        self.publisher(expanded, any_store).start()
+        assert not read_manifest(any_store, UFM, "a").provisional
+        with pytest.raises(PublisherError, match="retiredExports"):
+            self.publisher(original, any_store).start()
+
+    def test_start_rechecks_retirement_when_provisional_manifest_is_published(
+        self, any_store, tmp_path, monkeypatch
+    ):
+        original = self.classifier(tmp_path, "conf")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        publisher.reconfigure(self.classifier(tmp_path, "conf", "a"))
+        assert read_manifest(any_store, UFM, "a").provisional
+
+        replacement = self.publisher(original, any_store)
+        take_epoch = replacement._take_epoch
+        established = []
+
+        def publish_before_taking_epoch(highest):
+            # The replacement has read the provisional manifest and passed
+            # its retirement check, but the current publisher still owns the
+            # epoch and may finish its first publication before being fenced.
+            publisher._exports["a"].dirty = True
+            assert publisher.commit().succeeded
+            established.append(read_manifest(any_store, UFM, "a"))
+            assert not established[0].provisional
+            assert not established[0].complete
+            return take_epoch(highest)
+
+        monkeypatch.setattr(replacement, "_take_epoch", publish_before_taking_epoch)
+        with pytest.raises(PublisherError, match="retiredExports"):
+            replacement.start()
+        assert read_manifest(any_store, UFM, "a") == established[0]
+
+    @pytest.mark.parametrize("newer_epoch", [False, True])
+    def test_cas_collision_never_marks_existing_manifest_provisional(
+        self, any_store, tmp_path, monkeypatch, newer_epoch
+    ):
+        original = self.classifier(tmp_path, "conf")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        self.fail_second_add(publisher, monkeypatch)
+        put = any_store.put_if_unchanged
+        added_key = keys.manifest_key("fabric-a", "ufm", "a")
+        raced = []
+
+        def racing_put(key, expected, body, meta, **kwargs):
+            if key == added_key and expected is None and not raced:
+                payload = json.loads(body)
+                payload.pop("provisional")
+                payload["epoch"] += int(newer_epoch)
+                other_body = json.dumps(payload).encode()
+                other_meta = wire.build_meta(
+                    other_body, meta.handler, UFM_VERSION, WRITTEN_BY, identity=UFM
+                )
+                assert put(key, None, other_body, other_meta)
+                raced.append(any_store.get(key))
+                return False
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", racing_put)
+        with pytest.raises(PublisherError if newer_epoch else wire.WireError):
+            publisher.reconfigure(self.classifier(tmp_path, "conf", "a", "b"))
+        assert not read_manifest(any_store, UFM, "a").provisional
+        if newer_epoch:
+            assert any_store.get(added_key) == raced[0]
+        with pytest.raises(PublisherError, match="retiredExports"):
+            self.publisher(original, any_store).start()
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"provisional": "true"},
+            {"revision": 1},
+            {"complete": True},
+            {"deleted": ["a.conf"]},
+            {"legacy_migrated": True},
+            {"files": {"a.conf": {"hash": "abc", "size": 1, "mode": 420, "revision": 1}}},
+        ],
+    )
+    def test_provisional_marker_cannot_hide_published_state(self, change):
+        body = Manifest("fabric-a", "ufm", "a", 1, 0, "prefix:", WRITTEN_BY).to_body()
+        payload = dict(json.loads(body), provisional=True)
+        payload.update(change)
+        with pytest.raises(PublisherError, match="provisional"):
+            Manifest.from_body(json.dumps(payload).encode(), "manifest-key")

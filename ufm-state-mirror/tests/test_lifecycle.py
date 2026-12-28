@@ -339,3 +339,20 @@ def test_named_plain_workload_is_not_scaled_by_state_mirror_only_stop():
     apps = Apps(plain)
     stop_workloads(apps, Core(), "ns", deployments=("a",), state_mirror_only=True)
     assert not apps.scaled
+
+
+def test_stop_refuses_replacement_after_successful_scale():
+    class ReplacingApps(Apps):
+        def patch_namespaced_deployment_scale(self, *args, **kwargs):
+            super().patch_namespaced_deployment_scale(*args, **kwargs)
+            replacement = deployment("a")
+            replacement.metadata.uid = "replacement-uid"
+            replacement.spec.selector.match_labels = {"app": "replacement"}
+            self.deployments = (replacement,)
+
+    apps = ReplacingApps(deployment("a"))
+    core = Core([])
+    with pytest.raises(LifecycleError, match="was replaced while stopping"):
+        stop_workloads(apps, core, "ns", deployments=("a",))
+    assert apps.scaled == ["a"]
+    assert core.reads == []

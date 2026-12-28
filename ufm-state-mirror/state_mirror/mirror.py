@@ -150,6 +150,7 @@ class Mirror:
         self._classifier = classifier
         # Set for a version 2 classifier: the claims of this sidecar in the index.
         self._claims = claims
+        self._pending_claim_restore: Classifier | None = None
         self._idle_logged = False
         self._conflicts: set[str] = set()
         # Exports of a refused classifier change that another owner holds.
@@ -872,6 +873,7 @@ class Mirror:
         if self._claims is None or self._fenced():
             return True
         try:
+            self._retry_claim_restore()
             result = self._claims.claim(self._declared)
         except Exception as exc:
             self._claim_failed(exc, "ownership claim failed [%s]; will retry")
@@ -984,6 +986,7 @@ class Mirror:
                 "the deployment and the owner cannot change while running; "
                 "restart the pod to apply this classifier"
             )
+        self._retry_claim_restore()
         result = self._claims.claim(declared, dry_run=True)
         self._refuse_blocking(result)
         result = self._claims.claim(declared)
@@ -1052,20 +1055,30 @@ class Mirror:
         so: this sidecar keeps publishing that export until the claim check of
         the next full scan drops it.
         """
+        previous_names = {export.name for export in self._declared.exports}
+        introduced = {export.name for export in attempted.exports} - previous_names
+        self._pending_claim_restore = replace(
+            self._declared,
+            retired_exports=tuple(set(self._declared.retired_exports) | introduced),
+        )
         try:
-            previous_names = {export.name for export in self._declared.exports}
-            introduced = {export.name for export in attempted.exports} - previous_names
-            previous = replace(
-                self._declared,
-                retired_exports=tuple(set(self._declared.retired_exports) | introduced),
-            )
-            result = self._claims.claim(previous)
+            self._retry_claim_restore()
         except Exception:
             log.exception(
                 "could not put the previous ownership claims back after a failed "
                 "classifier reload; the next full scan claims again"
             )
+
+    def _retry_claim_restore(self) -> None:
+        """Keep rollback authorization until the backend has restored the claims.
+
+        Reconcile this transaction before another reload or normal claim pass;
+        only exports introduced by the failed reload may be retired implicitly.
+        """
+        if self._pending_claim_restore is None:
             return
+        result = self._claims.claim(self._pending_claim_restore)
+        self._pending_claim_restore = None
         if result.rejected:
             log.error(
                 "could not put the previous ownership claims back after a failed "

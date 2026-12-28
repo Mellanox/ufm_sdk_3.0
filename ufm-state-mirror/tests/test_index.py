@@ -1099,6 +1099,57 @@ class TestFailedReloadRollback:
         )
         return sidecar
 
+    @pytest.mark.parametrize("recovery", ["scan", "reload"])
+    def test_transient_rollback_failure_keeps_authorization(
+        self, any_store, tree, monkeypatch, recovery
+    ):
+        other = _export(tree, "other", "/opt/ufm/files/conf/plugins/tfs")
+        original = _doc(TFS, [other])
+        attempted = dict(_doc(TFS, [_export(tree, "tfs", SHARED)]), retiredExports=["other"])
+        sidecar = _plugin(tree, any_store, TFS, exports=[other])
+        assert sidecar.start()
+        claim = sidecar.claims.claim
+        reload = sidecar.mirror.reload
+        failing = False
+
+        def flaky_claim(classifier, **kwargs):
+            if failing:
+                raise ConnectionError("rollback backend unavailable")
+            return claim(classifier, **kwargs)
+
+        def fail_reload(classifier):
+            nonlocal failing
+            failing = True
+            raise RuntimeError("cannot watch new paths")
+
+        monkeypatch.setattr(sidecar.claims, "claim", flaky_claim)
+        monkeypatch.setattr(sidecar.mirror, "reload", fail_reload)
+        assert not sidecar.reload(attempted)
+        assert sorted(_index(any_store).exports) == ["plugin:tfs/tfs"]
+        assert sidecar.mirror._pending_claim_restore is not None
+
+        # Another reload must not replace the pending transaction while the
+        # backend is unavailable, even if the file is otherwise valid.
+        pending = sidecar.mirror._pending_claim_restore
+        assert not sidecar.reload(attempted)
+        assert sidecar.mirror._pending_claim_restore is pending
+        assert sidecar.mirror.apply_claims() is None
+        assert sidecar.mirror._pending_claim_restore is pending
+
+        failing = False
+        monkeypatch.setattr(sidecar.mirror, "reload", reload)
+        if recovery == "scan":
+            # Restoring the original file does not trigger a changed reload.
+            assert not sidecar.reload(original)
+            assert sidecar.mirror.apply_claims()
+            assert sorted(_index(any_store).exports) == ["plugin:tfs/other"]
+        else:
+            assert sidecar.reload(attempted)
+            assert sorted(_index(any_store).exports) == ["plugin:tfs/tfs"]
+        assert sidecar.mirror._pending_claim_restore is None
+        # Temporary retirement permission never leaks into the user's config.
+        assert "tfs" not in sidecar.mirror._declared.retired_exports
+
     def test_lost_claim_is_logged_and_shown(self, any_store, tree, caplog):
         sidecar = self._sidecar_that_fails_to_reload(any_store, tree, caplog, True)
 
