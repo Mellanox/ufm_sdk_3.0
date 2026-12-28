@@ -28,6 +28,10 @@ metadata:
     helm.sh/hook-weight: "-20"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 rules:
+  # Discovery includes removed entries and older Deployments without metadata
+  # labels. Kubernetes RBAC cannot enforce our label selector: during hooks,
+  # this account can read/scale any Deployment in the namespace, including UFM.
+  # The CLI selection and claimant prefix are application guards, not RBAC isolation.
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get", "list"]
@@ -96,6 +100,18 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with $.Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- if ne $phase "post-delete" }}
       initContainers:
         - name: stop-plugins
@@ -104,6 +120,7 @@ spec:
           command: ["python", "-m", "state_mirror.lifecycle"]
           args:
             - stop
+            - --state-mirror-only
             - --namespace
             - {{ $namespace | quote }}
             - --selector
@@ -113,7 +130,8 @@ spec:
             {{- if eq $phase "pre-upgrade" }}
             {{- range $pluginName := $.Values.plugins.entries | keys | sortAlpha }}
             {{- $plugin := index $.Values.plugins.entries $pluginName }}
-            {{- if or (not (hasKey $plugin "enabled")) $plugin.enabled }}
+            {{- $enabled := or (not (hasKey $plugin "enabled")) $plugin.enabled }}
+            {{- if and $enabled (include "ufm-plugin.usesStateSharing" $plugin) }}
             - --keep-workload
             - {{ printf "%s-plugin-%s" $.Values.ufmFullname ($pluginName | replace "_" "-") | quote }}
             {{- end }}

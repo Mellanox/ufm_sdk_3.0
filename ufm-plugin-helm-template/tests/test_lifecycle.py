@@ -192,3 +192,48 @@ def test_retiring_last_export_still_starts_publisher_to_apply_retirement():
     )
     classifier = yaml.safe_load(cm["data"]["state_mirror.yaml"])
     assert classifier["retiredExports"] == ["config"]
+
+
+def test_all_lifecycle_jobs_honor_chart_scheduling_settings():
+    node_selector = {"pool": "ufm"}
+    tolerations = [
+        {
+            "key": "dedicated",
+            "operator": "Equal",
+            "value": "ufm",
+            "effect": "NoSchedule",
+        }
+    ]
+    affinity = {
+        "nodeAffinity": {
+            "preferredDuringSchedulingIgnoredDuringExecution": [
+                {
+                    "weight": 1,
+                    "preference": {
+                        "matchExpressions": [{"key": "pool", "operator": "In", "values": ["ufm"]}]
+                    },
+                }
+            ]
+        }
+    }
+    docs = render(
+        "--set-json",
+        "nodeSelector=" + json.dumps(node_selector),
+        "--set-json",
+        "tolerations=" + json.dumps(tolerations),
+        "--set-json",
+        "affinity=" + json.dumps(affinity),
+    )
+    for hook in jobs(docs).values():
+        spec = hook["spec"]["template"]["spec"]
+        assert spec["nodeSelector"] == node_selector
+        assert spec["tolerations"] == tolerations
+        assert spec["affinity"] == affinity
+
+
+def test_removing_last_sharing_setting_does_not_keep_the_old_sharer_running():
+    docs = render("--set-json", "plugins.entries.plugin_subs.subscribers=[]")
+    args = jobs(docs)["pre-upgrade"]["spec"]["template"]["spec"]["initContainers"][0]["args"]
+    assert "--state-mirror-only" in args  # avoids stopping ordinary plain plugins
+    assert "ufm-ufm-enterprise-plugin-plugin-subs" not in args
+    assert "ufm-ufm-enterprise-plugin-plugin-both" in args

@@ -12,6 +12,7 @@
 
 """Lifecycle hooks preserve writer access until native sidecars have ended."""
 
+from copy import deepcopy
 from types import SimpleNamespace as NS
 
 import pytest
@@ -28,11 +29,14 @@ from state_mirror.lifecycle import (
 def deployment(name, release="release", **labels):
     labels.update({"instance": release, "component": "plugin"})
     return NS(
-        metadata=NS(name=name, labels={}, resource_version="42", generation=2),
+        metadata=NS(name=name, labels={}, uid=f"{name}-uid", resource_version="42", generation=2),
         status=NS(observed_generation=2, replicas=0),
         spec=NS(
             replicas=0,
-            template=NS(metadata=NS(labels=labels)),
+            template=NS(
+                metadata=NS(labels=labels),
+                spec=NS(init_containers=[NS(name="state-mirror")], containers=[]),
+            ),
             selector=NS(match_labels={"app": name}, match_expressions=[]),
         ),
     )
@@ -51,7 +55,11 @@ class Apps:
         return next(d for d in self.deployments if d.metadata.name == name)
 
     def patch_namespaced_deployment_scale(self, name, namespace, body, **kwargs):
-        assert body == {"metadata": {"resourceVersion": "42"}, "spec": {"replicas": 0}}
+        current = next(d for d in self.deployments if d.metadata.name == name)
+        assert body == {
+            "metadata": {"resourceVersion": current.metadata.resource_version},
+            "spec": {"replicas": 0},
+        }
         assert kwargs["_request_timeout"]
         self.scaled.append(name)
 
@@ -238,3 +246,96 @@ def test_stop_waits_until_deployment_has_status():
     stop_workloads(apps, core, "ns", deployments=("a",), sleep=observe)
     assert len(waits) == 1
     assert len(core.reads) == 1
+
+
+class ConflictingApps(Apps):
+    def __init__(self, conflicts):
+        super().__init__(deployment("a"))
+        self.conflicts = conflicts
+        self.versions = []
+        self.replace_on_conflict = False
+
+    def read_namespaced_deployment(self, *args, **kwargs):
+        return deepcopy(super().read_namespaced_deployment(*args, **kwargs))
+
+    def list_namespaced_deployment(self, *args, **kwargs):
+        return deepcopy(super().list_namespaced_deployment(*args, **kwargs))
+
+    def patch_namespaced_deployment_scale(self, name, namespace, body, **kwargs):
+        self.versions.append(body["metadata"]["resourceVersion"])
+        if self.conflicts:
+            self.conflicts -= 1
+            current = self.deployments[0]
+            current.metadata.resource_version = str(int(current.metadata.resource_version) + 1)
+            if self.replace_on_conflict:
+                current.metadata.uid = "replacement-uid"
+            raise ApiException(status=409)
+        super().patch_namespaced_deployment_scale(name, namespace, body, **kwargs)
+
+
+@pytest.mark.parametrize("selection", [{"deployments": ("a",)}, {"selector": "instance=release"}])
+def test_scale_conflict_rereads_resource_version_and_retries(selection):
+    apps = ConflictingApps(2)
+    waits = []
+    stop_workloads(apps, Core([]), "ns", sleep=waits.append, **selection)
+    assert apps.versions == ["42", "43", "44"]
+    assert apps.scaled == ["a"]
+    assert waits == [0.1, 0.1]
+
+
+def test_scale_conflicts_share_the_original_deadline():
+    apps = ConflictingApps(100)
+    core = Core()
+    now = [0.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    with pytest.raises(LifecycleError, match="timed out"):
+        stop_workloads(
+            apps,
+            core,
+            "ns",
+            deployments=("a",),
+            timeout=0.25,
+            sleep=sleep,
+            monotonic=lambda: now[0],
+        )
+    assert apps.versions == ["42", "43", "44"]
+    assert now[0] == pytest.approx(0.25)
+    assert not apps.scaled
+    assert not core.reads
+
+
+def test_conflict_retry_refuses_replacement_deployment():
+    apps = ConflictingApps(1)
+    apps.replace_on_conflict = True
+    with pytest.raises(LifecycleError, match="was replaced"):
+        stop_workloads(apps, Core(), "ns", deployments=("a",), sleep=lambda seconds: None)
+    assert apps.versions == ["42"]
+    assert not apps.scaled
+
+
+def test_sharing_removal_stops_former_sharer_and_keeps_plain_and_retained_plugins():
+    removed = deployment("sharing-removed")
+    retained = deployment("sharing-retained")
+    plain = deployment("plain")
+    plain.spec.template.spec.init_containers = []
+    apps = Apps(removed, retained, plain)
+    stop_workloads(
+        apps,
+        Core([]),
+        "ns",
+        selector="instance=release,component=plugin",
+        keep=("sharing-retained",),
+        state_mirror_only=True,
+    )
+    assert apps.scaled == ["sharing-removed"]
+
+
+def test_named_plain_workload_is_not_scaled_by_state_mirror_only_stop():
+    plain = deployment("a")
+    plain.spec.template.spec.init_containers = []
+    apps = Apps(plain)
+    stop_workloads(apps, Core(), "ns", deployments=("a",), state_mirror_only=True)
+    assert not apps.scaled

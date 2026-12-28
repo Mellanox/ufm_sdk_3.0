@@ -981,7 +981,10 @@ image does not contain `state_mirror.lifecycle` or the explicit-retirement polic
 On uninstall, a pre-delete Job scales the affected Deployments to zero, waits
 for the Deployment controller and all selected pods (including native sidecars)
 to finish, and only then lets Helm remove application credentials. A timeout or
-API failure fails the hook visibly. Keep hooks enabled and allow enough Helm
+API failure fails the hook visibly. A scale conflict (HTTP 409) re-reads the
+Deployment and retries within the original stop deadline; it refuses a replacement
+UID rather than scaling a different workload under the same name.
+Keep hooks enabled and allow enough Helm
 timeout for application shutdown and StateMirror's final save. This ordering
 cannot guarantee a final save during a backend outage; inspect final-scan logs.
 

@@ -523,7 +523,14 @@ native StateMirror sidecar's final save, while the release's ServiceAccounts and
 Roles still exist. A stop timeout fails the pre-delete hook and leaves the
 release's access in place; inspect the hook logs before retrying. Set
 `stateMirror.lifecycleTimeoutSeconds` above the longest plugin termination grace
-and use a Helm `--timeout` that also allows the hook to schedule and complete.
+and increase Helm's `--timeout` as well. Each hook Job has a deadline of
+`stateMirror.lifecycleTimeoutSeconds + 60` seconds; Helm's timeout must exceed
+that deadline with scheduling margin. Helm's default `--timeout 5m` can be too
+short when lifecycle waits are increased. For a 300-second plugin grace period,
+for example, use `stateMirror.lifecycleTimeoutSeconds=360` (a 420-second Job
+deadline) and `--timeout 10m` on both `helm upgrade` and `helm uninstall`.
+The timeout passed to Helm applies separately to each hook wait; do not rely on
+an old install/upgrade command's timeout when subsequently uninstalling.
 
 On upgrade, the pre-upgrade hook first stops removed or disabled entries before
 their ordinary resources are deleted. It then releases claims for entries absent
@@ -531,6 +538,12 @@ from `plugins.entries`. Entries with `enabled: false` keep their claims. Keep
 `stateMirror.deploymentId`, `stateMirror.image.tag` and backend connection settings
 configured through the upgrade that removes the last entry, so cleanup still
 runs. The hook does not implement migration between deployment IDs or backends.
+
+An enabled entry that removes its last sharing setting is also stopped before
+Helm removes its old StateMirror access. The stop command examines the existing
+Deployment's sidecars, so unrelated plain plugins are left running. Lifecycle
+Jobs inherit the chart-wide `nodeSelector`, `tolerations` and `affinity`; these
+settings must also allow the hook pods to schedule.
 
 On uninstall, the post-delete hook releases claims belonging to this exact
 `<namespace>/<Helm-release>/` claimant prefix. Stored file bodies and manifests
@@ -541,6 +554,15 @@ it must have read/write access to the deployment's shared ownership index.
 Per-plugin credentials are not used for cleanup of removed entries. Redis auth,
 Sentinel auth and TLS Secrets must be externally managed and must remain after
 the plugin release is removed.
+
+The plugin lifecycle Role is broader than UFM's named stop-hook Role. Discovery
+must find removed entries and older Deployments whose metadata lacks labels, so
+it can get/list Deployments and patch `deployments/scale` throughout the namespace.
+In ConfigMap mode it can also get/list/create/update namespace ConfigMaps for
+index access. Kubernetes RBAC cannot enforce the CLI's label selector or claimant
+prefix: the hook ServiceAccount can technically scale UFM or another release's
+Deployment during the hook window. These are application-level selection guards,
+not a namespace isolation boundary; use trusted hook images and namespace access.
 
 If the backend is unavailable, post-delete claim cleanup reports a warning in
 its logs without failing uninstall. The post-delete Job and its logs are retained

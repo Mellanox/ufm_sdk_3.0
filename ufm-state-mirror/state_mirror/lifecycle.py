@@ -80,6 +80,40 @@ def _pod_selector(deployment) -> str:
     return ",".join(terms)
 
 
+def _has_state_mirror(deployment) -> bool:
+    spec = deployment.spec.template.spec
+    return any(
+        container.name == "state-mirror"
+        for container in (spec.init_containers or []) + (spec.containers or [])
+    )
+
+
+def _scale_down(apps, namespace: str, deployment, deadline: Deadline, sleep: Callable) -> None:
+    name = deployment.metadata.name
+    uid = deployment.metadata.uid
+    while True:
+        try:
+            deadline.call(
+                apps.patch_namespaced_deployment_scale,
+                name,
+                namespace,
+                {
+                    "metadata": {"resourceVersion": deployment.metadata.resource_version},
+                    "spec": {"replicas": 0},
+                },
+            )
+            return
+        except Exception as exc:
+            if getattr(exc, "status", None) != 409:
+                raise
+        # Status writes also change resourceVersion. Retry the same workload
+        # with fresh metadata, sharing the original stop deadline.
+        sleep(min(0.1, deadline.remaining()))
+        deployment = deadline.call(apps.read_namespaced_deployment, name, namespace)
+        if deployment.metadata.uid != uid:
+            raise LifecycleError(f"Deployment {name!r} was replaced while stopping")
+
+
 def stop_workloads(
     apps,
     core,
@@ -88,6 +122,7 @@ def stop_workloads(
     selector: str | None = None,
     deployments: tuple[str, ...] = (),
     keep: tuple[str, ...] = (),
+    state_mirror_only: bool = False,
     timeout: float = 120,
     sleep: Callable = time.sleep,
     monotonic: Callable = time.monotonic,
@@ -104,7 +139,11 @@ def stop_workloads(
             )
             for deployment in listing.items:
                 labels = deployment.spec.template.metadata.labels or {}
-                if _matches(selector, labels) and deployment.metadata.name not in keep:
+                if (
+                    _matches(selector, labels)
+                    and deployment.metadata.name not in keep
+                    and (not state_mirror_only or _has_state_mirror(deployment))
+                ):
                     selected[deployment.metadata.name] = deployment
             page = listing.metadata._continue
             if not page:
@@ -113,22 +152,15 @@ def stop_workloads(
         if name in keep:
             continue
         try:
-            selected[name] = deadline.call(apps.read_namespaced_deployment, name, namespace)
+            deployment = deadline.call(apps.read_namespaced_deployment, name, namespace)
+            if not state_mirror_only or _has_state_mirror(deployment):
+                selected[name] = deployment
         except Exception as exc:
             if getattr(exc, "status", None) != 404:
                 raise
     selectors = {name: _pod_selector(deployment) for name, deployment in selected.items()}
     for name, deployment in selected.items():
-        # A resourceVersion guard prevents silently stopping a replacement.
-        deadline.call(
-            apps.patch_namespaced_deployment_scale,
-            name,
-            namespace,
-            {
-                "metadata": {"resourceVersion": deployment.metadata.resource_version},
-                "spec": {"replicas": 0},
-            },
-        )
+        _scale_down(apps, namespace, deployment, deadline, sleep)
         log.info("stopping Deployment %s before removing StateMirror access", name)
     pending = dict(selectors)
     while pending:
@@ -223,6 +255,7 @@ def main(argv=None) -> int:
     stop.add_argument("--selector")
     stop.add_argument("--deployment", action="append", default=[])
     stop.add_argument("--keep-workload", action="append", default=[])
+    stop.add_argument("--state-mirror-only", action="store_true")
     stop.add_argument("--timeout", type=float, default=120)
     for name in ("cleanup-handoff", "ensure-report"):
         command = sub.add_parser(name)
@@ -249,6 +282,7 @@ def main(argv=None) -> int:
                     selector=args.selector,
                     deployments=tuple(args.deployment),
                     keep=tuple(args.keep_workload),
+                    state_mirror_only=args.state_mirror_only,
                     timeout=args.timeout,
                 )
             elif args.command == "cleanup-handoff":
