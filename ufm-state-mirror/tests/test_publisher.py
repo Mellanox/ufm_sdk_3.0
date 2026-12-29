@@ -1744,6 +1744,33 @@ class TestUncertainActivation:
         assert any_store.get(RECORD_KEY) == newer
         assert replacement.can_flush()
 
+    def test_lost_heartbeat_then_failed_removal_recovers(self, any_store, activation, monkeypatch):
+        original, expanded, publisher = activation
+        publisher.reconfigure(expanded)
+        put = any_store.put_if_unchanged
+        faults = ["lost", "refused"]
+
+        def faulty(key, *args, **kwargs):
+            if key == RECORD_KEY and faults:
+                if faults.pop(0) == "lost":
+                    assert put(key, *args, **kwargs)
+                raise ConnectionError("uncertain write")
+            return put(key, *args, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", faulty)
+        monkeypatch.setattr(wire, "utcnow_iso", lambda: "2026-12-29T09:00:00Z")
+        assert not publisher.heartbeat().succeeded
+        retiring = replace(original, retired_exports=("a",))
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(retiring)
+        assert not faults
+        assert publisher.heartbeat().succeeded
+        assert publisher.can_flush()
+        publisher.reconfigure(retiring)
+        assert PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY).exports == (
+            "conf",
+        )
+
     def test_unexpected_same_epoch_record_is_not_overwritten(
         self, any_store, activation, monkeypatch
     ):

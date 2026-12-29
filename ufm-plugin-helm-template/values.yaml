@@ -84,6 +84,8 @@ stateMirror:
   # the longest plugin termination grace, including its final StateMirror save.
   # Keep deploymentId, image and backend configured when removing the last entry.
   lifecycleTimeoutSeconds: 180
+  # Fail a required import wait attempt with diagnostics. Zero waits indefinitely.
+  waitTimeoutSeconds: 0
 
 # Redis/Valkey backend (stateMirror.backend=redis). Same shape as the UFM chart.
 redis:

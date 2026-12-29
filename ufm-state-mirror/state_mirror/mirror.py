@@ -41,6 +41,7 @@ from state_mirror.classifier import (
     ClassifierError,
     Entry,
     Handler,
+    RetirementError,
 )
 from state_mirror.events import listener_from_env
 from state_mirror.handlers import MirrorResult, make_handler
@@ -178,6 +179,8 @@ class Mirror:
         self._resolver = PathResolver(classifier.entries)
         self._lock = threading.Lock()
         self._dirty: set[str] = set()
+        self._local_retry: dict[str, tuple[float, float]] = {}
+        self._retry_cap = 60.0
         # Deletes the sidecar actually *observed* (watchdog delete/move-out),
         # awaiting propagation. Keyed by store key so duplicates collapse and the
         # drift scan can exclude them; value is (entry_path, fs_path). Only keys in
@@ -204,6 +207,8 @@ class Mirror:
     def _mark_dirty(self, entry: Entry) -> None:
         with self._lock:
             self._dirty.add(entry.path)
+            if entry.path in self._local_retry:
+                self._local_retry[entry.path] = (0.0, 0.0)
         if entry.handler is Handler.SQLITE and entry.redis_key:
             try:
                 reappeared = path_exists(entry.path)
@@ -288,6 +293,7 @@ class Mirror:
             return 0
         with self._lock:
             dirty = list(self._dirty)
+            retries = self._local_retry.copy()
             self._dirty = set()
         ops = 0
         aggregate = MirrorResult()
@@ -298,6 +304,10 @@ class Mirror:
             if handler is None:
                 continue
             entry = handler.entry
+            due, delay = retries.get(path, (0.0, 0.0))
+            if rate_limited and now < due:
+                requeue.add(path)
+                continue
             if (
                 rate_limited
                 and entry.rate_limit_ms
@@ -311,7 +321,17 @@ class Mirror:
             aggregate = aggregate.plus(result)
             ops += result.writes
             if result.failures:
-                log.error("event mirror failed for %s; will retry", path)
+                if result.backend_failures:
+                    log.error("event mirror failed for %s; will retry", path)
+                else:
+                    if path not in retries:
+                        log.error("event mirror failed for %s; will retry", path)
+                    delay = min(self._retry_cap, max(1.0, delay * 2))
+                    with self._lock:
+                        # An event arriving during the attempt takes precedence.
+                        self._local_retry[path] = (
+                            (0.0, 0.0) if path in self._dirty else (now + delay, delay)
+                        )
                 requeue.add(path)
             else:
                 self._last_ship[path] = now
@@ -673,6 +693,10 @@ class Mirror:
 
     def _settled(self, handler) -> None:
         """Tell the publisher that ``handler`` published everything it has."""
+        with self._lock:
+            recovered = self._local_retry.pop(handler.entry.path, None)
+        if recovered is not None:
+            log.info("event mirror recovered for %s", handler.entry.path)
         if self._publisher is not None:
             self._publisher.settled(handler.entry)
 
@@ -875,6 +899,11 @@ class Mirror:
         try:
             self._retry_claim_restore()
             result = self._claims.claim(self._declared)
+            self.state.set_retirement_error("")
+        except RetirementError as exc:
+            if self.state.set_retirement_error(str(exc)):
+                log.error("classifier refused: %s", exc)
+            return None
         except Exception as exc:
             self._claim_failed(exc, "ownership claim failed [%s]; will retry")
             return None
@@ -989,8 +1018,9 @@ class Mirror:
         self._retry_claim_restore()
         result = self._claims.claim(declared, dry_run=True)
         self._refuse_blocking(result)
-        result = self._claims.claim(declared)
         try:
+            # The index CAS may have succeeded even if its reply was lost.
+            result = self._claims.claim(declared)
             self._refuse_blocking(result)
             self._set_rejected(result)
             self.reload(active_classifier(declared, result))
@@ -1196,6 +1226,7 @@ class Mirror:
             self._classifier = classifier
             paths = set(self._by_path)
             self._dirty &= paths
+            self._local_retry = {k: v for k, v in self._local_retry.items() if k in paths}
             self._last_ship = {p: t for p, t in self._last_ship.items() if p in paths}
             self._sql_last_poll = {p: t for p, t in self._sql_last_poll.items() if p in paths}
         if previous is not None:
@@ -1461,6 +1492,7 @@ class Mirror:
         return False
 
     def _run(self, scan_interval_s: float, poll_interval_s: float, startup_retry_s: float) -> bool:
+        self._retry_cap = scan_interval_s
         while not self.shutdown.requested:
             if self.startup_once():
                 break

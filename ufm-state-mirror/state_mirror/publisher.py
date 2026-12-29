@@ -877,6 +877,10 @@ class Publisher:
     def _activate_exports(self, names: set[str]) -> None:
         """Register a reload before activation, serialized against epoch takeover."""
         self.reconcile_activation()
+        # A heartbeat may have reached the store without its reply. Refresh
+        # the CAS input for removals as well as additions.
+        if self._check_fence():
+            raise PublisherError("a newer publisher took the epoch before export activation")
         for _attempt in range(_MAX_ATTEMPTS):
             record = replace(self._record, exports=tuple(sorted(names)), activation_id=uuid4().hex)
             try:
@@ -924,7 +928,17 @@ class Publisher:
                 self._record, self._record_stored = current, stored
                 self._pending_activation_restore = None
                 return stored[0] == attempted.to_body()
-            if stored[0] not in (previous.to_body(), attempted.to_body()):
+            # Ignore only heartbeat drift. Epoch, pod, exports and activation
+            # token must still match before undoing the uncertain write.
+            if (
+                current != replace(previous, heartbeat_at=current.heartbeat_at)
+                and current != attempted
+            ):
+                self.fenced = True
+                if self._on_fenced is not None:
+                    self._on_fenced(current.epoch, current.pod_uid)
+                log.error("publisher fenced after unexpected activation readback")
+
                 raise PublisherError(
                     "publisher record changed unexpectedly during activation readback"
                 )

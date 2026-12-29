@@ -56,11 +56,12 @@ def test_stop_happens_before_regular_release_resources_are_removed():
     docs = render()
     hook = jobs(docs)["pre-delete"]
     spec = hook["spec"]["template"]["spec"]
-    stop = spec["initContainers"][0]
+    stop = spec["initContainers"][-1]
     assert stop["command"] == ["python", "-m", "state_mirror.lifecycle"]
     assert stop["args"][0] == "stop"
     assert "--keep-workload" not in stop["args"]
-    assert "app.kubernetes.io/instance=test,app.kubernetes.io/component=plugin" in stop["args"]
+    assert "--deployment" in stop["args"]
+    assert "--selector" not in stop["args"]
     assert hook["spec"]["backoffLimit"] == 0
     sa = next(
         doc
@@ -79,10 +80,10 @@ def test_stop_happens_before_regular_release_resources_are_removed():
 def test_disabled_entries_stop_but_keep_claims_and_other_release_is_untouched():
     hook = jobs(render("--set", "plugins.entries.plugin_both.enabled=false"))["pre-upgrade"]
     spec = hook["spec"]["template"]["spec"]
-    stop_args = spec["initContainers"][0]["args"]
+    stop_args = spec["initContainers"][-1]["args"]
     release_args = spec["containers"][0]["args"]
     assert "ufm-ufm-enterprise-plugin-plugin-both" not in stop_args
-    assert "--keep-workload" not in stop_args
+    assert "ufm-ufm-enterprise-plugin-plugin-subs" in stop_args
     assert "plugin:plugin-both" in release_args
     assert release_args[release_args.index("--claimant-prefix") + 1] == "ufm-enterprise/test/"
 
@@ -90,7 +91,7 @@ def test_disabled_entries_stop_but_keep_claims_and_other_release_is_untouched():
 def test_removing_last_entry_still_stops_old_pods_and_releases_claims():
     hooks = jobs(render("--set-json", "plugins.entries={}"))
     before = hooks["pre-upgrade"]["spec"]["template"]["spec"]
-    assert "--keep-workload" not in before["initContainers"][0]["args"]
+    assert "--keep-workload" not in before["initContainers"][-1]["args"]
     assert "--keep-owner" not in before["containers"][0]["args"]
     assert set(hooks) == {"pre-upgrade", "pre-delete", "post-delete"}
 
@@ -141,12 +142,8 @@ def test_redis_cleanup_uses_external_global_credentials_and_tls():
     assert env["REDIS_PASSWORD"]["valueFrom"]["secretKeyRef"]["name"] == "index-auth"
     assert env["REDIS_SENTINEL_PASSWORD"]["valueFrom"]["secretKeyRef"]["name"] == "sentinel-auth"
     assert spec["volumes"][0]["secret"]["secretName"] == "redis-ca"
-    role = next(
-        doc
-        for doc in docs
-        if doc["kind"] == "Role" and doc["metadata"]["name"] == spec["serviceAccountName"]
-    )
-    assert all("configmaps" not in rule["resources"] for rule in role["rules"])
+    assert spec["automountServiceAccountToken"] is False
+    assert "serviceAccountName" not in spec
     assert not any(doc["kind"] == "Secret" for doc in docs)
 
 
@@ -233,10 +230,10 @@ def test_all_lifecycle_jobs_honor_chart_scheduling_settings():
 
 def test_removing_last_sharing_setting_does_not_keep_the_old_sharer_running():
     docs = render("--set-json", "plugins.entries.plugin_subs.subscribers=[]")
-    args = jobs(docs)["pre-upgrade"]["spec"]["template"]["spec"]["initContainers"][0]["args"]
+    args = jobs(docs)["pre-upgrade"]["spec"]["template"]["spec"]["initContainers"][-1]["args"]
     assert "--state-mirror-only" in args  # avoids stopping ordinary plain plugins
     assert "ufm-ufm-enterprise-plugin-plugin-subs" not in args
-    assert "--keep-workload" not in args
+    assert "ufm-ufm-enterprise-plugin-plugin-both" in args
 
 
 @pytest.mark.parametrize("selector_key", ["app.kubernetes.io/instance", "plugin-name"])
@@ -279,11 +276,54 @@ def test_workload_pod_rules_do_not_block_lifecycle_jobs(selector_key, with_node_
         assert labels["ufm.nvidia.com/helm-release"] == "test"
 
 
-def test_upgrade_quiesces_all_sharers_before_activation_protocol_takeover():
+def test_upgrade_checks_backend_before_selective_stop():
     docs = render()
-    stop = jobs(docs)["pre-upgrade"]["spec"]["template"]["spec"]["initContainers"][0]
+    spec = jobs(docs)["pre-upgrade"]["spec"]["template"]["spec"]
+    check, stop = spec["initContainers"]
+    assert check["args"][-1] == "check-index"
+    assert check["env"] == spec["containers"][0]["env"]
     assert "--state-mirror-only" in stop["args"]
-    # Template images cannot prove which version an old/terminating Pod runs.
-    # Enabled sharers must stop too, including interrupted rolling upgrades.
-    assert "--keep-workload" not in stop["args"]
-    assert "--selector" in stop["args"]
+    assert stop["args"].count("--keep-workload") == 2
+    assert stop["args"][stop["args"].index("--target-image") + 1] == stop["image"]
+    cleanup = spec["containers"][0]["args"]
+    assert cleanup.count("--keep-claimant") == 2
+    assert "ufm-enterprise/test/ufm-ufm-enterprise-plugin-plugin-subs" in cleanup
+
+
+def test_missing_hook_credentials_refused():
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        render(
+            "--set",
+            "stateMirror.backend=redis,redis.external.host=valkey,plugins.entries.plugin_both.stateMirror.redis.existingSecret=user",
+        )
+    assert "redis.external.existingSecret is required for lifecycle hooks" in exc.value.stderr
+
+
+def test_phase_permissions_and_wait_timeout():
+    docs = render("--set", "stateMirror.waitTimeoutSeconds=42")
+    roles = {
+        d["metadata"]["annotations"]["helm.sh/hook"]: d["rules"]
+        for d in docs
+        if d["kind"] == "Role" and "annotations" in d["metadata"]
+    }
+    post = roles["post-delete"]
+    assert len(post) == 1
+    assert post[0]["verbs"] == ["get", "update"]
+    assert post[0]["resourceNames"] == [
+        "state-mirror-ufm-ci-deployment-state-mirror-index-7e04e1e773"
+    ]
+    assert post[0] in roles["pre-upgrade"]
+    for rule in roles["pre-delete"]:
+        if rule["apiGroups"] == ["apps"]:
+            assert "ufm-ufm-enterprise-plugin-plugin-both" in rule["resourceNames"]
+            assert "list" not in rule["verbs"]
+    waits = [
+        c
+        for doc in docs
+        if doc["kind"] == "Deployment"
+        for c in doc["spec"]["template"]["spec"]["initContainers"]
+        if c["name"] == "state-mirror-wait"
+    ]
+    assert waits
+    for wait in waits:
+        assert {"name": "STATE_MIRROR_WAIT_TIMEOUT_SECONDS", "value": "42"} in wait["env"]

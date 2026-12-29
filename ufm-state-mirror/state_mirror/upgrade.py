@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import sys
 import uuid
 from dataclasses import dataclass
@@ -39,7 +40,7 @@ from typing import Optional, Protocol
 from state_mirror import identity, inventory, keys, wire
 from state_mirror.backends import Backend, backend_from_env, build_store
 from state_mirror.classifier import Classifier, Entry
-from state_mirror.index import default_claimant
+from state_mirror.index import Claims, default_claimant
 from state_mirror.k8s_client import configmap_api_from_env, detect_namespace
 from state_mirror.logconfig import setup_logging
 from state_mirror.store import Store
@@ -626,6 +627,16 @@ def _write_preflight_handoff(
     raise UpgradeError("handoff ConfigMap changed during preflight")
 
 
+def _missing_manifest(name: Optional[str]) -> UpgradeError:
+    target = shlex.quote(name) if name else f"-l {shlex.quote(HANDOFF_SELECTOR)}"
+    return UpgradeError(
+        "committed handoff has no durable upgrade manifest. Inspect with "
+        f"kubectl -n {shlex.quote(detect_namespace())} get configmap {target} -o yaml. "
+        "For a live deployment check backend selection and recover the original state. "
+        "Do not delete shared metadata. See StateMirror README, Stale handoff recovery."
+    )
+
+
 def _validate_committed_authority(
     api: ConfigMapApi,
     handoff_name: str,
@@ -638,12 +649,7 @@ def _validate_committed_authority(
         if values.get("STATE_MIRROR_UPGRADE_MODE") != "committed":
             return
         if manifest is None:
-            raise UpgradeError(
-                f"committed handoff has no durable upgrade manifest: ConfigMap {handoff_name!r}. "
-                "If this belongs to an earlier, uninstalled deployment, follow the "
-                "documented stale-handoff recovery procedure; do not remove upgrade "
-                "metadata from a live deployment"
-            )
+            raise _missing_manifest(handoff_name)
         transaction = UpgradeTransaction(
             manifest.source_version,
             manifest.target_version,
@@ -662,13 +668,21 @@ def _check_sharing(
     fail_on_uncovered: bool,
     claimant: str,
 ) -> None:
-    """The two checks of a version 2 classifier, before anything is changed.
+    """Validate identity, export retirement and inventory before writing the handoff.
 
     A different deployment ID than the sidecar last started with, and the old
     keys that no export takes over. Both raise, and the running pod is untouched.
     """
     if classifier.identity is not None:
         identity.check(store, claimant, classifier.identity)
+        claims = Claims.for_classifier(
+            classifier,
+            store,
+            ufm_version="preflight",
+            written_by="preflight",
+            claimant=claimant or default_claimant(classifier),
+        )
+        claims.claim(classifier, dry_run=True)
     inventory.run(
         classifier,
         store,
@@ -895,7 +909,7 @@ def commit(
     write_manifest = False
     if mode == "committed":
         if existing is None:
-            raise UpgradeError("committed handoff has no durable upgrade manifest")
+            raise _missing_manifest(os.environ.get(HANDOFF_NAME_ENV))
         if existing.target_version != target_version or existing.operation_id != operation_id:
             raise UpgradeError("committed handoff conflicts with durable upgrade manifest")
         source_version = existing.source_version

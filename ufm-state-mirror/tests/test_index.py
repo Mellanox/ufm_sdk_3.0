@@ -1464,3 +1464,63 @@ class TestExplicitRetirementGuard:
         assert any_store.get(INDEX_KEY) == before
         assert any_store.get(keys.publisher_key(DEPLOYMENT, PDR)) == record
         assert plugin.files("pdr") == ["a.conf"]
+
+
+def test_retirement_refusal_before_handoff_and_on_start(any_store, tree, caplog):
+    from state_mirror.classifier import RetirementError
+    from state_mirror.upgrade import _check_sharing
+
+    original = _ufm(tree, any_store, exports=[_export(tree, "other", SHARED)])
+    assert original.start()
+    target = _ufm(tree, any_store)
+    before = any_store.get(INDEX_KEY)
+    with pytest.raises(RetirementError, match="other"):
+        _check_sharing(target.mirror._declared, any_store, None, None, False, "ns/ufm/ufm")
+    assert any_store.get(INDEX_KEY) == before
+    for _ in range(3):
+        assert not target.start()
+    assert caplog.text.count("classifier refused") == 1
+    assert not any(target.state.backend_errors.values())
+    code, _, body = handle_request("/ready", target.state)
+    assert code == 503
+    assert b"retiredExports" in body
+    assert b"other" in body
+
+
+def test_rejected_export_removal_requires_retirement_on_reload_and_restart(any_store, tree):
+    exports = [
+        _export(tree, "pdr", SHARED),
+        _export(tree, "other", "/opt/ufm/files/conf/pdr-only"),
+    ]
+    plugin = _plugin(tree, any_store, exports=exports)
+    assert plugin.start()
+    assert _ufm(tree, any_store).start()
+    plugin.mirror.apply_claims()
+    assert _index(any_store).exports["plugin:pdr/pdr"].state == STATE_REJECTED
+    assert not plugin.reload(_doc(PDR, exports[1:]))
+    assert not _plugin(tree, any_store, exports=exports[1:]).start()
+    assert plugin.reload(dict(_doc(PDR, exports[1:]), retiredExports=["pdr"]))
+
+
+def test_lost_reload_claim_reply_restores_original_ownership(any_store, tree, monkeypatch):
+    original = _plugin(tree, any_store)
+    assert original.start()
+    put = any_store.put_if_unchanged
+    lost = []
+
+    def lose_reply(key, *args, **kwargs):
+        saved = put(key, *args, **kwargs)
+        if saved and key == INDEX_KEY and not lost:
+            lost.append(key)
+            raise ConnectionError("lost claim reply")
+        return saved
+
+    monkeypatch.setattr(any_store, "put_if_unchanged", lose_reply)
+    attempted = [
+        _export(tree, "pdr", SHARED),
+        _export(tree, "other", "/opt/ufm/files/conf/pdr-only"),
+    ]
+    assert not original.reload(_doc(PDR, attempted))
+    assert lost
+    assert sorted(_index(any_store).exports) == ["plugin:pdr/pdr"]
+    assert _plugin(tree, any_store).start()

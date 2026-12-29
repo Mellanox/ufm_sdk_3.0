@@ -91,6 +91,10 @@ class ClassifierError(ValueError):
     """
 
 
+class RetirementError(ClassifierError):
+    """The target would silently drop an active export."""
+
+
 class Handler(str, Enum):
     BLOB = "blob"
     ATOMIC_BLOB = "atomic_blob"
@@ -298,7 +302,7 @@ class Classifier:
         """Refuse accidental export loss before changing claims or publication."""
         missing = sorted(set(names) - set(self.retired_exports))
         if missing:
-            raise ClassifierError(
+            raise RetirementError(
                 "export(s) "
                 + ", ".join(missing)
                 + " are absent from this classifier; preserve them or explicitly name them "

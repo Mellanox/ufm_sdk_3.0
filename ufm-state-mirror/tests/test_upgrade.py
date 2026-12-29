@@ -683,15 +683,26 @@ class TestCommit:
             )
         assert store.get(MANIFEST_KEY) is None
 
-    def test_committed_handoff_without_manifest_fails_preflight(self, backend, classifier):
+    def test_committed_handoff_without_manifest_fails_preflight(
+        self, backend, classifier, tmp_path, monkeypatch
+    ):
         store, api = backend
         _preflight(store, api, classifier)
         env = api.objs["ufm-upgrade"]["data"]["upgrade.env"]
         api.objs["ufm-upgrade"]["data"] = {
             "upgrade.env": env.replace("MODE=fresh", "MODE=committed")
         }
-        with pytest.raises(UpgradeError, match="no durable upgrade manifest"):
+        monkeypatch.setenv("POD_NAMESPACE", "demo")
+        monkeypatch.delenv("STATE_MIRROR_NAMESPACE", raising=False)
+        with pytest.raises(UpgradeError, match="kubectl -n demo get configmap ufm-upgrade"):
             _preflight(store, api, classifier)
+        with pytest.raises(UpgradeError, match="kubectl -n demo get configmap"):
+            commit(
+                handoff_dir=_mount_handoff(tmp_path, api),
+                target_version="7.1.0",
+                store=store,
+                configmaps=api,
+            )
 
     def test_committed_handoff_operation_must_match_manifest(self, backend, classifier, tmp_path):
         store, api = backend

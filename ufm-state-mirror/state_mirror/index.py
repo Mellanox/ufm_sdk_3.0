@@ -412,6 +412,18 @@ class Claims:
             log.info("index changed while claiming; reading it again")
         raise IndexUnusable(f"{self._key}: could not write the claim, the index keeps changing")
 
+    def _needs_retirement(self, record: ExportRecord, classifier: Classifier) -> bool:
+        if record.state == STATE_CLAIMED:
+            return True
+        # A rejected export may have a withheld manifest from before it lost
+        # ownership. Never-published conflicts can still be corrected in place.
+        from state_mirror.publisher import read_manifest
+
+        manifest = read_manifest(self._store, classifier.identity, record.export)
+        return bool(
+            manifest and not manifest.provisional and (manifest.files or not manifest.complete)
+        )
+
     def _apply(self, index: Index, classifier: Classifier) -> ClaimResult:
         now = wire.utcnow_iso()
         result = ClaimResult(adopted=self._adopt(index))
@@ -424,8 +436,8 @@ class Claims:
             for record in index.exports.values()
             if record.owner == self.owner
             and record.claimant == self.claimant
-            and record.state == STATE_CLAIMED
             and record.export not in wanted
+            and self._needs_retirement(record, classifier)
         )
         for name, record in list(index.exports.items()):
             if (
@@ -608,7 +620,9 @@ class Claims:
                 return len(exports) + len(subs)
         raise IndexUnusable(f"{self._key}: could not release, the index keeps changing")
 
-    def release_claimants(self, prefix: str, keep_owners: tuple[str, ...] = ()) -> int:
+    def release_claimants(
+        self, prefix: str, keep_owners: tuple[str, ...] = (), keep_claimants: tuple[str, ...] = ()
+    ) -> int:
         """Release removed plugins of exactly one namespace/Helm release.
 
         The trailing slash is mandatory, so release ``a`` cannot match ``ab``.
@@ -625,6 +639,7 @@ class Claims:
                 if record.claimant.startswith(prefix)
                 and record.owner.startswith("plugin:")
                 and record.owner not in keep_owners
+                and record.claimant not in keep_claimants
             ]
             subs = [
                 name
@@ -632,6 +647,7 @@ class Claims:
                 if sub.claimant.startswith(prefix)
                 and sub.subscriber.startswith("plugin:")
                 and sub.subscriber not in keep_owners
+                and sub.claimant not in keep_claimants
             ]
             if not exports and not subs:
                 return 0
@@ -772,9 +788,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     release = sub.add_parser("release", help="remove the claims of an owner; keeps its data")
     release.add_argument("--owner", required=True, help="ufm or plugin:<name>")
     release.add_argument("--claimant", help="only the records of this claimant")
+    sub.add_parser("check-index", help="read and validate the ownership index without changing it")
     releases = sub.add_parser("release-claimants", help="release removed plugins of a Helm release")
     releases.add_argument("--claimant-prefix", required=True, help="<namespace>/<release>/")
     releases.add_argument("--keep-owner", action="append", default=[])
+    releases.add_argument("--keep-claimant", action="append", default=[])
     ident = sub.add_parser(
         "identity",
         help="forget the deployment ID this claimant last started with (after an intended change)",
@@ -798,6 +816,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
     try:
         store = build_store(backend_from_env())
+        if args.command == "check-index":
+            read_index(store, deployment_id)
+            return 0
         if args.command == "show":
             shown = describe(store, deployment_id, stale_after_s=args.stale_after)
             print(json.dumps(shown, indent=2, sort_keys=True))
@@ -811,7 +832,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             written_by="state-mirror:" + os.environ.get("STATE_MIRROR_GIT_SHA", "dev"),
         )
         if args.command == "release-claimants":
-            count = claims.release_claimants(args.claimant_prefix, tuple(args.keep_owner))
+            count = claims.release_claimants(
+                args.claimant_prefix, tuple(args.keep_owner), tuple(args.keep_claimant)
+            )
             print(f"released {count} record(s) under {args.claimant_prefix}")
             return 0
         count = claims.release(args.owner, args.claimant)

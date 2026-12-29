@@ -532,13 +532,15 @@ deadline) and `--timeout 10m` on both `helm upgrade` and `helm uninstall`.
 The timeout passed to Helm applies separately to each hook wait; do not rely on
 an old install/upgrade command's timeout when subsequently uninstalling.
 
-On upgrade, the pre-upgrade hook first stops every existing StateMirror-enabled
-plugin and waits for its Pods to end, including enabled entries whose sharing
-settings remain unchanged. This creates a quiescent boundary before the publisher
-activation protocol changes; the Deployment template image alone cannot identify
-the version running in old or terminating Pods. Expect a plugin interruption
-during upgrade. The hook then releases claims for entries absent from
-`plugins.entries`; entries with `enabled: false` keep their claims. After the hook
+On upgrade the hook reads the ownership index before scaling any Deployment.
+With per-plugin Redis accounts, configure `redis.external.existingSecret` and
+the corresponding Redis username for the hook. It needs read and conditional
+write access to the index. An outage after the check can still interrupt cleanup.
+The hook stops removed, disabled and formerly sharing plugins. Retained sharers
+keep running unless a live or terminating sidecar uses a different image from
+the target. Use immutable image tags so this transition is detectable.
+Cleanup retains disabled owners and the exact claimants of active sharers.
+After the hook
 succeeds, Helm applies the desired Deployment replicas. Keep
 `stateMirror.deploymentId`, `stateMirror.image.tag` and backend connection settings
 configured through the upgrade that removes the last entry, so cleanup still
@@ -567,14 +569,16 @@ Per-plugin credentials are not used for cleanup of removed entries. Redis auth,
 Sentinel auth and TLS Secrets must be externally managed and must remain after
 the plugin release is removed.
 
-The plugin lifecycle Role is broader than UFM's named stop-hook Role. Discovery
-must find removed entries and older Deployments whose metadata lacks labels, so
-it can get/list Deployments and patch `deployments/scale` throughout the namespace.
-In ConfigMap mode it can also get/list/create/update namespace ConfigMaps for
-index access. Kubernetes RBAC cannot enforce the CLI's label selector or claimant
-prefix: the hook ServiceAccount can technically scale UFM or another release's
-Deployment during the hook window. These are application-level selection guards,
-not a namespace isolation boundary; use trusted hook images and namespace access.
+The pre-upgrade Role can discover and scale Deployments across the namespace
+because removed workloads are absent from the target chart. Kubernetes cannot
+enforce the label selector. Use trusted images and restrict namespace access.
+Pre-delete uses named Deployments. ConfigMap cleanup can read and update only
+the deployment's ownership index. Redis post-delete mounts no API token.
+
+Set `stateMirror.waitTimeoutSeconds` to a positive number to end each required
+import wait attempt with the readiness reason in the termination message.
+Kubernetes retries the init container. The plugin stays blocked until its
+required imports synchronize. The default of zero waits indefinitely.
 
 If the backend is unavailable, post-delete claim cleanup reports a warning in
 its logs without failing uninstall. The post-delete Job and its logs are retained

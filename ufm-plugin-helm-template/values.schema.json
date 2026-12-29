@@ -303,6 +303,10 @@
         "viewSizeLimit": {
           "type": "string"
         },
+        "waitTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
         "lifecycleTimeoutSeconds": {
           "type": "integer",
           "minimum": 3,

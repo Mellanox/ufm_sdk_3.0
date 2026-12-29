@@ -2,11 +2,29 @@
 The backend and deployment ID must remain configured through that upgrade. */ -}}
 {{- $sm := .Values.stateMirror | default dict -}}
 {{- if and $sm.deploymentId $sm.image $sm.image.tag }}
+{{- if eq $sm.backend "redis" }}
+{{- $ext := (.Values.redis | default dict).external | default dict }}
+{{- range $plugin := .Values.plugins.entries }}
+{{- $own := ($plugin.stateMirror | default dict).redis | default dict }}
+{{- if and (or $own.username $own.existingSecret) (not $ext.existingSecret) }}
+{{- fail "redis.external.existingSecret is required for lifecycle hooks when plugins use individual Redis credentials" }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- $namespace := include "ufm-plugin.namespace" . }}
-{{- $name := printf "%s-sm-%s" (.Release.Name | trunc 35 | trimSuffix "-") (.Release.Name | sha256sum | trunc 8) }}
+{{- $base := printf "%s-sm-%s" (.Release.Name | trunc 35 | trimSuffix "-") (.Release.Name | sha256sum | trunc 8) }}
 {{- $timeout := $sm.lifecycleTimeoutSeconds | default 180 | int }}
 {{- $selector := printf "app.kubernetes.io/instance=%s,app.kubernetes.io/component=plugin" .Release.Name }}
-{{- $events := "pre-upgrade,pre-delete,post-delete" }}
+{{- $workloads := list }}
+{{- range $pluginName := .Values.plugins.entries | keys | sortAlpha }}
+{{- $workloads = append $workloads (printf "%s-plugin-%s" $.Values.ufmFullname ($pluginName | replace "_" "-")) }}
+{{- end }}
+{{- $key := printf "ufm:%s:state-mirror:index" $sm.deploymentId }}
+{{- $index := printf "state-mirror-%s-%s" (regexReplaceAll "[^a-z0-9]+" $key "-") (sha1sum $key | trunc 10) }}
+{{- range $phase := list "pre-upgrade" "pre-delete" "post-delete" }}
+{{- $name := printf "%s-%s" $base $phase }}
+{{- $access := or (eq $phase "pre-upgrade") (and (eq $phase "pre-delete") (gt (len $workloads) 0)) (and (eq $phase "post-delete") (eq $sm.backend "configmap")) }}
+{{- if $access }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -14,9 +32,9 @@ metadata:
   name: {{ $name }}
   namespace: {{ $namespace }}
   annotations:
-    helm.sh/hook: {{ $events | quote }}
+    helm.sh/hook: {{ $phase | quote }}
     helm.sh/hook-weight: "-30"
-    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -24,29 +42,35 @@ metadata:
   name: {{ $name }}
   namespace: {{ $namespace }}
   annotations:
-    helm.sh/hook: {{ $events | quote }}
+    helm.sh/hook: {{ $phase | quote }}
     helm.sh/hook-weight: "-20"
-    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
 rules:
-  # Discovery includes removed entries and older Deployments without metadata
-  # labels. Kubernetes RBAC cannot enforce our label selector: during hooks,
-  # this account can read/scale any Deployment in the namespace, including UFM.
-  # The CLI selection and claimant prefix are application guards, not RBAC isolation.
+  {{- if ne $phase "post-delete" }}
+  # Only upgrade discovery must include removed workloads.
   - apiGroups: ["apps"]
     resources: ["deployments"]
+    {{- if eq $phase "pre-delete" }}
+    resourceNames: {{ $workloads | toJson }}
+    verbs: ["get"]
+    {{- else }}
     verbs: ["get", "list"]
+    {{- end }}
   - apiGroups: ["apps"]
     resources: ["deployments/scale"]
-    verbs: ["get", "patch"]
+    {{- if eq $phase "pre-delete" }}
+    resourceNames: {{ $workloads | toJson }}
+    {{- end }}
+    verbs: ["patch"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["list"]
-  {{- if eq $sm.backend "configmap" }}
-  # The index name is derived by the engine from the deployment ID. Its
-  # ConfigMap store also verifies labels when listing and replacing objects.
+  {{- end }}
+  {{- if and (ne $phase "pre-delete") (eq $sm.backend "configmap") }}
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "list", "create", "update"]
+    resourceNames: [{{ $index | quote }}]
+    verbs: ["get", "update"]
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -55,9 +79,9 @@ metadata:
   name: {{ $name }}
   namespace: {{ $namespace }}
   annotations:
-    helm.sh/hook: {{ $events | quote }}
+    helm.sh/hook: {{ $phase | quote }}
     helm.sh/hook-weight: "-10"
-    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -66,12 +90,12 @@ subjects:
   - kind: ServiceAccount
     name: {{ $name }}
     namespace: {{ $namespace }}
-{{- range $phase := list "pre-upgrade" "pre-delete" "post-delete" }}
+{{- end }}
 ---
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ printf "%s-%s" $name $phase | trunc 63 | trimSuffix "-" }}
+  name: {{ $name }}
   namespace: {{ $namespace }}
   annotations:
     helm.sh/hook: {{ $phase }}
@@ -95,7 +119,11 @@ spec:
         ufm.nvidia.com/helm-release: {{ $.Release.Name | quote }}
         app.kubernetes.io/component: state-mirror-lifecycle
     spec:
+      {{- if $access }}
       serviceAccountName: {{ $name }}
+      {{- else }}
+      automountServiceAccountToken: false
+      {{- end }}
       restartPolicy: Never
       {{- with $.Values.imagePullSecrets }}
       imagePullSecrets:
@@ -114,8 +142,32 @@ spec:
         nodeAffinity:
           {{- toYaml . | nindent 10 }}
       {{- end }}
-      {{- if ne $phase "post-delete" }}
+      {{- if and $access (ne $phase "post-delete") }}
       initContainers:
+        {{- if eq $phase "pre-upgrade" }}
+        - name: check-index
+          image: {{ printf "%s:%s" $sm.image.repository $sm.image.tag | quote }}
+          imagePullPolicy: {{ $sm.image.pullPolicy }}
+          command: ["python", "-m", "state_mirror.index"]
+          args: ["--deployment-id", {{ $sm.deploymentId | quote }}, "check-index"]
+          env:
+            - name: STATE_MIRROR_LOG_TO_FILE
+              value: "false"
+            {{- include "ufm-plugin.stateMirror.storageEnv" (dict "root" $ "plugin" dict) | nindent 12 }}
+          {{- if and (eq $sm.backend "redis") (($.Values.redis | default dict).tls | default dict).enabled }}
+          volumeMounts:
+            - name: redis-tls
+              mountPath: /opt/ufm/redis-tls
+              readOnly: true
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          resources:
+            {{- toYaml $sm.resources | nindent 12 }}
+        {{- end }}
         - name: stop-plugins
           image: {{ printf "%s:%s" $sm.image.repository $sm.image.tag | quote }}
           imagePullPolicy: {{ $sm.image.pullPolicy }}
@@ -125,10 +177,28 @@ spec:
             - --state-mirror-only
             - --namespace
             - {{ $namespace | quote }}
+            {{- if eq $phase "pre-delete" }}
+            {{- range $workloads }}
+            - --deployment
+            - {{ . | quote }}
+            {{- end }}
+            {{- else }}
             - --selector
             - {{ $selector | quote }}
+            {{- end }}
             - --timeout
             - {{ $timeout | quote }}
+            {{- if eq $phase "pre-upgrade" }}
+            - --target-image
+            - {{ printf "%s:%s" $sm.image.repository $sm.image.tag | quote }}
+            {{- range $pluginName := $.Values.plugins.entries | keys | sortAlpha }}
+            {{- $plugin := index $.Values.plugins.entries $pluginName }}
+            {{- if and (or (not (hasKey $plugin "enabled")) $plugin.enabled) (include "ufm-plugin.usesStateSharing" $plugin) }}
+            - --keep-workload
+            - {{ printf "%s-plugin-%s" $.Values.ufmFullname ($pluginName | replace "_" "-") | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -164,8 +234,14 @@ spec:
             - {{ printf "%s/%s/" $namespace $.Release.Name | quote }}
             {{- if eq $phase "pre-upgrade" }}
             {{- range $pluginName := $.Values.plugins.entries | keys | sortAlpha }}
+            {{- $plugin := index $.Values.plugins.entries $pluginName }}
+            {{- if and (hasKey $plugin "enabled") (not $plugin.enabled) }}
             - --keep-owner
             - {{ printf "plugin:%s" ($pluginName | replace "_" "-") | quote }}
+            {{- else if include "ufm-plugin.usesStateSharing" $plugin }}
+            - --keep-claimant
+            - {{ include "ufm-plugin.stateMirror.claimant" (dict "root" $ "k8sName" ($pluginName | replace "_" "-")) | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
           env:

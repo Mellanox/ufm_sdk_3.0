@@ -87,12 +87,7 @@ def _spec_has_state_mirror(spec) -> bool:
     )
 
 
-def _has_state_mirror(deployment, core, namespace: str, deadline: Deadline) -> bool:
-    if _spec_has_state_mirror(deployment.spec.template.spec):
-        return True
-    # A rolling update may already have a plain template while old Pods still
-    # save state. Inspect every page before deciding this workload is unrelated.
-    selector = _pod_selector(deployment)
+def _pods(core, namespace, selector, deadline):
     page = None
     while True:
         listing = deadline.call(
@@ -102,11 +97,46 @@ def _has_state_mirror(deployment, core, namespace: str, deadline: Deadline) -> b
             limit=100,
             _continue=page,
         )
-        if any(_spec_has_state_mirror(pod.spec) for pod in listing.items):
-            return True
+        yield from listing.items
         page = listing.metadata._continue
         if not page:
+            return
+
+
+def _finished(pod) -> bool:
+    status = getattr(pod, "status", None)
+    if getattr(status, "phase", None) not in ("Failed", "Succeeded"):
+        return False
+    for group in ("init_container", "container", "ephemeral_container"):
+        expected = getattr(pod.spec, group + "s", None) or []
+        statuses = getattr(status, group + "_statuses", None) or []
+        if {c.name for c in statuses} != {c.name for c in expected}:
             return False
+        if any(not c.state or not c.state.terminated for c in statuses):
+            return False
+    return bool(pod.spec.containers)
+
+
+def _has_state_mirror(deployment, core, namespace: str, deadline: Deadline) -> bool:
+    if _spec_has_state_mirror(deployment.spec.template.spec):
+        return True
+    return any(
+        not _finished(pod) and _spec_has_state_mirror(pod.spec)
+        for pod in _pods(core, namespace, _pod_selector(deployment), deadline)
+    )
+
+
+def _needs_transition(deployment, core, namespace, deadline, target_image):
+    # A rolling update may leave Pods from an older activation protocol.
+    if not target_image:
+        return False
+    for pod in _pods(core, namespace, _pod_selector(deployment), deadline):
+        if _finished(pod):
+            continue
+        for container in (pod.spec.init_containers or []) + (pod.spec.containers or []):
+            if container.name == "state-mirror" and container.image != target_image:
+                return True
+    return False
 
 
 def _scale_down(apps, namespace: str, deployment, deadline: Deadline, sleep: Callable) -> None:
@@ -143,6 +173,7 @@ def stop_workloads(
     selector: str | None = None,
     deployments: tuple[str, ...] = (),
     keep: tuple[str, ...] = (),
+    target_image: str | None = None,
     state_mirror_only: bool = False,
     timeout: float = 120,
     sleep: Callable = time.sleep,
@@ -162,7 +193,10 @@ def stop_workloads(
                 labels = deployment.spec.template.metadata.labels or {}
                 if (
                     _matches(selector, labels)
-                    and deployment.metadata.name not in keep
+                    and (
+                        deployment.metadata.name not in keep
+                        or _needs_transition(deployment, core, namespace, deadline, target_image)
+                    )
                     and (
                         not state_mirror_only
                         or _has_state_mirror(deployment, core, namespace, deadline)
@@ -173,10 +207,12 @@ def stop_workloads(
             if not page:
                 break
     for name in deployments:
-        if name in keep:
-            continue
         try:
             deployment = deadline.call(apps.read_namespaced_deployment, name, namespace)
+            if name in keep and not _needs_transition(
+                deployment, core, namespace, deadline, target_image
+            ):
+                continue
             if not state_mirror_only or _has_state_mirror(deployment, core, namespace, deadline):
                 selected[name] = deployment
         except Exception as exc:
@@ -207,11 +243,7 @@ def stop_workloads(
                     or (status.replicas or 0) != 0
                 ):
                     continue
-            pods = deadline.call(
-                core.list_namespaced_pod, namespace, label_selector=pod_selector, limit=1
-            )
-            # Even a terminal pod can have a sidecar/finalizer still finishing.
-            if not pods.items:
+            if all(_finished(pod) for pod in _pods(core, namespace, pod_selector, deadline)):
                 del pending[name]
         if pending:
             sleep(min(1.0, deadline.remaining()))
@@ -281,6 +313,7 @@ def main(argv=None) -> int:
     stop = sub.add_parser("stop")
     stop.add_argument("--selector")
     stop.add_argument("--deployment", action="append", default=[])
+    stop.add_argument("--target-image")
     stop.add_argument("--keep-workload", action="append", default=[])
     stop.add_argument("--state-mirror-only", action="store_true")
     stop.add_argument("--timeout", type=float, default=120)
@@ -309,6 +342,7 @@ def main(argv=None) -> int:
                     selector=args.selector,
                     deployments=tuple(args.deployment),
                     keep=tuple(args.keep_workload),
+                    target_image=args.target_image,
                     state_mirror_only=args.state_mirror_only,
                     timeout=args.timeout,
                 )

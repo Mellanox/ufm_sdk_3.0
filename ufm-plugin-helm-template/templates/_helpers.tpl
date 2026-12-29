@@ -463,6 +463,8 @@ name, k8sName, plugin.
   imagePullPolicy: {{ $sm.image.pullPolicy }}
   command: ["python", "-m", "state_mirror.wait_ready"]
   env:
+    - name: STATE_MIRROR_WAIT_TIMEOUT_SECONDS
+      value: {{ $sm.waitTimeoutSeconds | default 0 | quote }}
     - name: STATE_MIRROR_METRICS_PORT
       value: {{ $sm.metricsPort | quote }}
   securityContext:

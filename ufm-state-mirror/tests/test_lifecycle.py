@@ -408,3 +408,37 @@ def test_plain_template_and_plain_pods_remain_running(selection):
     stop_workloads(apps, core, "ns", state_mirror_only=True, **selection)
     assert apps.scaled == []
     assert len(core.reads) == 1
+
+
+@pytest.mark.parametrize(("image", "expected"), [("target", []), ("old", ["kept"])])
+def test_only_quiesce_legacy_sharer(image, expected):
+    apps = Apps(deployment("kept"))
+    pod = NS(spec=NS(init_containers=[NS(name="state-mirror", image=image)], containers=[]))
+    core = Core([pod], [])
+    stop_workloads(
+        apps,
+        core,
+        "ns",
+        selector="instance=release",
+        keep=("kept",),
+        state_mirror_only=True,
+        target_image="target",
+    )
+    assert apps.scaled == expected
+
+
+def test_failed_pod_still_waits_for_sidecar_but_not_evicted_object():
+    def pod(done):
+        return NS(
+            spec=NS(init_containers=[NS(name="state-mirror")], containers=[NS(name="app")]),
+            status=NS(
+                phase="Failed",
+                init_container_statuses=[NS(name="state-mirror", state=NS(terminated=done))],
+                container_statuses=[NS(name="app", state=NS(terminated=True))],
+            ),
+        )
+
+    core = Core([pod(True), pod(False)], [pod(True)])
+    waits = []
+    stop_workloads(Apps(deployment("old")), core, "ns", deployments=("old",), sleep=waits.append)
+    assert len(waits) == 1

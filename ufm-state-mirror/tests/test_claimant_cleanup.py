@@ -118,3 +118,12 @@ def test_cli_releases_claimants(any_store, monkeypatch, capsys):
         == 0
     )
     assert "released 2 record(s) under ns/release/" in capsys.readouterr().out
+
+
+def test_changed_workload_does_not_keep_previous_claimant(any_store):
+    claims = seed(any_store)
+    kept = ("ns/release/disabled", "ns/release/replacement")
+    assert claims.release_claimants("ns/release/", keep_claimants=kept) == 2
+    index, _ = read_index(any_store, "fabric")
+    assert "plugin:disabled/conf" in index.exports
+    assert "plugin:removed/conf" not in index.exports

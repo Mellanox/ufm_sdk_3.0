@@ -696,3 +696,26 @@ class TestSqliteDeletePolicy:
         m.full_scan()
         m._mark_delete(entry, str(path))
         assert m.state.unexpected_deletes_total == 1
+
+
+def test_local_event_failure_backs_off_until_new_event(fake_redis, tmp_path, caplog):
+    m = _mirror(_dir_classifier(tmp_path), fake_redis)
+    handler = m._handlers[0]
+    calls = []
+
+    def fail():
+        calls.append(1)
+        return MirrorResult(failures=(PermissionError("unreadable"),))
+
+    handler.mirror = fail
+    caplog.set_level("INFO")
+    m._mark_dirty(handler.entry)
+    for tick in range(60):
+        m.drain_once(now=tick / 2)
+    assert len(calls) == 5
+    assert caplog.text.count("event mirror failed") == 1
+    handler.mirror = lambda: MirrorResult(writes=1)
+    m._mark_dirty(handler.entry)
+    assert m.drain_once(now=30) == 1
+    assert caplog.text.count("event mirror recovered") == 1
+    assert not m._local_retry

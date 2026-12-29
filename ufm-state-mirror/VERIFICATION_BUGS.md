@@ -20,6 +20,10 @@ Both isolated branches are named `issue-5539233/verification-bugs`.
 | 5539274 | Restore log reports existing-state reuse; retention and claim recovery documentation | Clean-start steps for both backends, stale-handoff recovery, chart NOTES and troubleshooting documentation |
 | 5544719 | Explicit Sentinel connect/read timeouts; context-local progress before discovery attempts without extra retries; separate master/Sentinel authentication and TLS retained | Consume matching SDK image; no UFM source change |
 
+The guard covers export names only. A replacement classifier that keeps an
+export but omits a member can still remove files from consumer views. Review
+member coverage before takeover. This remains a limitation of #5539271.
+
 The export-retirement policy is explicit authorization: removing an existing export
 without listing it in `retiredExports` is refused. Intentional retirement still
 empties consumer views; already-synchronized readiness remains latched. Missing
@@ -39,9 +43,9 @@ image settings for that upgrade. See both chart READMEs for failure recovery.
 
 ## Automated validation
 
-- SDK: full pytest suite **1,773 passed, four skipped**; focused lifecycle, claimant cleanup, wire, readiness,
+- SDK: full pytest suite **1,788 passed, four skipped**; focused lifecycle, claimant cleanup, wire, readiness,
   retirement and upgrade regressions; Ruff 0.6.9 lint/format.
-- Plugin chart: fifteen lifecycle/render tests; all 66 existing validation checks;
+- Plugin chart: seventeen lifecycle/render tests; all 66 existing validation checks;
   Helm lint; rendered classifiers also exercised by SDK publisher tests.
 - UFM: 156 tests passed, two Linux realtime-signal cases skipped, across lifecycle,
   classifier/sharing/watchdog rendering, handoff/init, skeleton-upgrade and Docker
@@ -88,7 +92,9 @@ Run with pinned image digests and chart packages on both ConfigMap and Redis/Val
    while an imported export changes. Confirm `/healthz` remains 200, restart count
    is unchanged, existing view files survive and synchronization catches up after
    reconnect. Include authenticated/TLS Sentinel where deployed. Capture previous
-   container logs, termination reason and resource metrics for any exit 137;
+   container logs, lastState.terminated reason, signal and timestamps, kubelet
+   kill and grace-period messages, and node OOM logs for each exit 137.
+   Keep #5544719 open until these checks run because
    the later short-lived restarts in the report remain unexplained until verified.
 
 No cluster tests or external manual publication were performed in this workspace.

@@ -14,7 +14,7 @@
 
 Run as an init container after the sidecar, in a pod whose plugin has a
 required import: the plugin starts only after every required import is in
-sync. The wait has no time limit, because the owner may not have published
+sync. By default the wait has no time limit, because the owner may not have published
 yet (UFM not up). The sidecar is guarded meanwhile by its own liveness probe,
 so a stuck sidecar is restarted and does not hold the pod for long.
 """
@@ -59,6 +59,7 @@ def readiness_details(url: str, timeout_s: float = 2.0) -> str:
 def wait(
     url: str,
     *,
+    timeout_s: int = 0,
     check: Callable[[str], bool] = ready,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
@@ -67,6 +68,10 @@ def wait(
     last_log = started
     while not check(url):
         now = monotonic()
+        if timeout_s and now - started >= timeout_s:
+            raise TimeoutError(
+                f"required imports not ready after {timeout_s}s: {readiness_details(url)}"
+            )
         if now - last_log >= LOG_EVERY_S:
             log.info(
                 "waiting for the required imports: %s is not ready after %.0f s",
@@ -76,14 +81,24 @@ def wait(
             if check is ready:
                 log.info("readiness details: %s", readiness_details(url))
             last_log = now
-        sleep(POLL_S)
+        sleep(min(POLL_S, timeout_s - (now - started)) if timeout_s else POLL_S)
     log.info("the sidecar is ready after %.0f s; the plugin can start", monotonic() - started)
 
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     port = os.environ.get("STATE_MIRROR_METRICS_PORT", "9180")
-    wait(f"http://127.0.0.1:{port}/ready")
+    timeout = int(os.environ.get("STATE_MIRROR_WAIT_TIMEOUT_SECONDS", "0"))
+    try:
+        wait(f"http://127.0.0.1:{port}/ready", timeout_s=timeout)
+    except TimeoutError as exc:
+        log.error("%s", exc)
+        try:
+            with open("/dev/termination-log", "w", encoding="utf-8") as termination:
+                termination.write(str(exc)[:4096])
+        except OSError as error:
+            log.warning("cannot write termination message: %s", error)
+        return 1
     return 0
 
 

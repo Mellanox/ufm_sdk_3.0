@@ -64,3 +64,20 @@ def test_reads_incomplete_import_reason_from_http_503(monkeypatch):
     assert "required import config: incomplete at the owner" in wait_ready.readiness_details(
         "http://x/ready"
     )
+
+
+def test_timed_out_attempt_reports_owner_failure(monkeypatch):
+    import pytest
+
+    clock = iter([0, 0, 2, 3])
+    sleeps = []
+    monkeypatch.setattr(wait_ready, "readiness_details", lambda url: "incomplete at the owner")
+    with pytest.raises(TimeoutError, match="incomplete at the owner"):
+        wait_ready.wait(
+            "url",
+            timeout_s=3,
+            check=lambda _: False,
+            sleep=sleeps.append,
+            monotonic=lambda: next(clock),
+        )
+    assert sleeps == [2, 1]

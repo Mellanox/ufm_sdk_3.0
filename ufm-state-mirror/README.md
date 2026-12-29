@@ -931,6 +931,17 @@ Allow enough pod termination time for both the application and the sidecar.
 Only writes visible before the final scan and successfully published are
 expected to survive replacement.
 
+## Stale handoff recovery
+
+When a committed handoff has no matching upgrade manifest, use the read-only
+inspection command in the preflight or commit error. Confirm the namespace,
+release, operation and selected backend. For an installed release, verify the
+Redis endpoint and database or ConfigMap namespace. Restore the original backend
+and matching state from backup if needed. A missing manifest does not prove a
+fresh install. Never delete the shared upgrade manifest to unblock one release.
+For a confirmed uninstalled release with no live writers or transaction, use
+the UFM chart's stale-handoff recovery procedure for that release only.
+
 ## Development
 
 ```bash
@@ -997,11 +1008,15 @@ explicitly authorize their retirement after checking the retained state.
 Legacy images do not register export activation in the publisher record. Before
 starting this image against their retained state, stop the legacy publisher pods
 and wait for them to end. The paired UFM chart uses `Recreate`; the plugin chart's
-pre-upgrade hook stops every existing StateMirror workload, including old pods
-from an interrupted rollout. Custom deployments must provide the same ordering.
+pre-upgrade hook checks live Pod images and stops workloads with older sidecars,
+including terminating Pods from an interrupted rollout. Use immutable tags. Custom deployments must provide the same ordering.
 A concurrent classifier reload in a legacy writer during a mixed-version rolling
 update is unsupported; reading its retained publisher record after shutdown remains
 supported.
+
+The retirement guard compares export names. Keeping an export name while removing
+a member can still remove its files from every consumer view on takeover. Check
+member coverage before changing a classifier or starting a replacement publisher.
 
 An active export cannot also be listed in `retiredExports`. An explicit retirement
 releases its claim and publishes an empty complete manifest, which removes its files
