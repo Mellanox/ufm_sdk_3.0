@@ -221,8 +221,15 @@ paths or use Redis for larger files.
 **Subscriber.** An import is a whole export, narrowed by `include`; it is
 copied into the `state-mirror-views` volume and the plugin container mounts that
 one directory (a `subPath`) read-only at `mountPath`. An export with a `sqlite`
-member cannot be imported, even with an include filter. Upgrade publishers
-first so they publish handler information. Missing handlers also cause a
+member cannot be imported, even with an include filter. When the chart generates the
+classifier, Helm rejects a required subscription to UFM's built-in `sqlite`
+export on install and upgrade, including when the owner defaults to `ufm`.
+An optional subscription leaves the view unchanged and lets the plugin start.
+With `stateMirror.classifierConfigMap`, the supplied classifier chooses the
+source. The chart uses the subscriber values for mounts and startup gating,
+and the engine validates the actual export at runtime.
+
+Upgrade publishers first so they publish handler information. Missing handlers also cause a
 `config` refusal. Limit direct backend reads separately with access controls.
 
 **If the plugin waits in init**, check `kubectl logs <pod> -c state-mirror`
