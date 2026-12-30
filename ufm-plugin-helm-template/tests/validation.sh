@@ -78,6 +78,13 @@ bad "plugin name too long for an owner" "is the owner name of its state" \
   --set-json "plugins.entries={\"$(printf 'a%.0s' $(seq 1 49))\":{\"image\":\"x\",\"tag\":\"1\",\"subscribers\":[$(sub a /opt/a)]}}"
 
 echo "--- 2, 3, 4, 5, 6: subscribers"
+bad "required UFM SQLite on install" "(db): ufm/sqlite cannot be required" \
+  --set-json "${SUBS}=[{\"name\":\"db\",\"export\":\"sqlite\",\"required\":true,\"mountPath\":\"/opt/db\"}]"
+bad "required UFM SQLite on upgrade even with include" "(db): ufm/sqlite cannot be required" \
+  --is-upgrade --set-json "${SUBS}=[{\"name\":\"db\",\"owner\":\"ufm\",\"export\":\"sqlite\",\"include\":[\"a\"],\"required\":true,\"mountPath\":\"/opt/db\"}]"
+good "optional UFM SQLite" --set-json "${SUBS}=[{\"name\":\"db\",\"export\":\"sqlite\",\"required\":false,\"mountPath\":\"/opt/db\"}]"
+good "implicit optional UFM SQLite" --set-json "${SUBS}=[{\"name\":\"db\",\"export\":\"sqlite\",\"mountPath\":\"/opt/db\"}]"
+good "required plugin export named sqlite" --set-json "${SUBS}=[{\"name\":\"db\",\"owner\":\"plugin:other\",\"export\":\"sqlite\",\"required\":true,\"mountPath\":\"/opt/db\"}]"
 bad "two subscribers with one name" "the name \"a\" is used twice" \
   --set-json "${SUBS}=[$(sub a /opt/a),$(sub a /opt/b)]"
 bad "equal mountPath" "overlaps the mountPath" --set-json "${SUBS}=[$(sub a /opt/a),$(sub b /opt/a)]"

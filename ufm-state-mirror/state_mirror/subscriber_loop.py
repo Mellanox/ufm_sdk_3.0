@@ -170,6 +170,7 @@ class ImportStatus:
     last_verified_at: Optional[float] = None
     # Reason of the last check if it failed, else None.
     failure: Optional[str] = None
+    config_detail: Optional[str] = None
     # Failed checks since the last successful one.
     consecutive_failures: int = 0
     failures_total: dict[str, int] = field(default_factory=dict)
@@ -522,6 +523,7 @@ class Subscriber:
             recovered = status.failure
             was_complete = status.complete
             status.failure = None
+            status.config_detail = None
             status.consecutive_failures = 0
             status.last_success_at = self._clock()
             if result is None:
@@ -566,6 +568,11 @@ class Subscriber:
         with self._lock:
             changed = status.failure != reason
             status.failure = reason
+            # Keep metric labels stable. Only surface classifier diagnostics,
+            # never backend exception text, through the readiness endpoint.
+            status.config_detail = (
+                message.removeprefix(f"import {status.name}: ") if reason == REASON_CONFIG else None
+            )
             status.consecutive_failures += 1
             if full:
                 status.full_check_failures_total += 1
@@ -614,6 +621,7 @@ class Subscriber:
                     full_check_failures_total=state.status.full_check_failures_total,
                     last_success_at=state.status.last_success_at,
                     failure=state.status.failure,
+                    config_detail=state.status.config_detail,
                     consecutive_failures=state.status.consecutive_failures,
                     failures_total=dict(state.status.failures_total),
                     passes_total=state.status.passes_total,

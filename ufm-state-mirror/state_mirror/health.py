@@ -735,7 +735,7 @@ def handle_request(path: str, state: HealthState) -> tuple[int, str, bytes]:
             if not status["required"] or status["synced"]:
                 continue
             if status["failure"] is not None:
-                reason = status["failure"]
+                reason = status.get("config_detail") or status["failure"]
             elif snap["imports_unowned"].get(name):
                 reason = "no owner has claimed the export"
             elif status["complete"] is False:

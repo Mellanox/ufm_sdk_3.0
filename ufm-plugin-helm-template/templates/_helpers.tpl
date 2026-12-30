@@ -157,6 +157,9 @@ values). Arguments: root, name, k8sName, plugin.
 {{- $subNames := list -}}
 {{- $mounts := list -}}
 {{- range $i, $sub := $plugin.subscribers -}}
+{{- if and $sub.required (eq ($sub.owner | default "ufm") "ufm") (eq $sub.export "sqlite") -}}
+{{- fail (printf "plugin %s: subscribers[%d] (%s): ufm/sqlite cannot be required because StateMirror cannot import SQLite databases, even with an include filter" $name $i $sub.name) -}}
+{{- end -}}
 {{- if not $sub.mountPath -}}
 {{- fail (printf "plugin %s: subscribers[%d] (%s) needs a mountPath, also when it is not required: the directory the plugin reads the import from" $name $i $sub.name) -}}
 {{- end -}}
