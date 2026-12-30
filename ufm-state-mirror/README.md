@@ -931,6 +931,43 @@ Allow enough pod termination time for both the application and the sidecar.
 Only writes visible before the final scan and successfully published are
 expected to survive replacement.
 
+## Upgrade records for shared backends
+
+The v2 preflight writes the classifier's deployment ID to `upgrade.env`.
+Commit uses that ID after checking the mounted and live handoffs. For Redis
+or Valkey, grant the UFM upgrade account access to both keys for its own
+deployment, in addition to the existing file, inventory and index permissions.
+For `fabric-a` the key rules are
+`%RW~ufm:fabric-a:state-mirror:upgrade-manifest` and
+`%RW~ufm:fabric-a:state-mirror:upgrade-manifest:meta`.
+ConfigMap storage uses one object with the deployment label.
+Classifiers without a deployment ID still use `state-mirror:upgrade-manifest`
+and require a dedicated backend.
+
+### Adopting an existing committed handoff
+
+A first v2 upgrade with no prior handoff can run without global-key access.
+For an older committed handoff with no deployment ID, preflight stops if
+the scoped record is absent. Never infer ownership from the operation ID
+or version alone. Earlier releases could reuse another release's operation.
+
+1. Pause upgrades and back up the backend and the release's handoff ConfigMap.
+   Check the deployment, installed version and migration history against an
+   independent release backup. If ownership is uncertain or the shared record
+   was overwritten, recover the verified state for this release before retrying.
+2. For a verified match, run the new image's preflight once with the same
+   arguments, credentials and namespace as the upgrade hook. Give it temporary
+   read access to the legacy key and its `:meta` companion. Set
+   `STATE_MIRROR_ADOPT_LEGACY_UPGRADE=<deploymentId>:<operation_id>` using
+   the operation from the committed handoff. Use the installed version as
+   the target. Preflight checks the legacy record against the handoff, creates
+   the scoped record conditionally, then updates the handoff. It leaves the
+   global record intact. A retry checks the scoped record first.
+3. Remove the variable and temporary access, then perform the normal upgrade.
+   Complete any in-progress legacy transaction with its original image first.
+   Older images cannot read scoped handoffs. Rolling back the image alone
+   cannot restore the old upgrade state.
+
 ## Stale handoff recovery
 
 When a committed handoff has no matching upgrade manifest, use the read-only

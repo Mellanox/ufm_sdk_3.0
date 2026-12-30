@@ -77,7 +77,7 @@ VIEW_ROOTS_ENV = "STATE_MIRROR_VIEW_ROOTS"
 # None of them can contain ':', so they are safe as backend key segments. The
 # whole string must match: '$' alone would let a trailing newline through, and
 # the newline would become part of every backend key.
-_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$")
+NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$")
 _NAME_RULE = "lowercase letters, digits and '-', 1 to 48 characters"
 _FILE_MODE_RE = re.compile(r"[0-7]{3,4}")
 
@@ -1074,7 +1074,7 @@ class _SharingParser:
         return all(self._doc.get(f) is None or isinstance(self._doc.get(f), list) for f in fields)
 
     def _name(self, raw: Any, field_name: str, ctx: str) -> Optional[str]:
-        if not isinstance(raw, str) or not _NAME_RE.fullmatch(raw):
+        if not isinstance(raw, str) or not NAME_RE.fullmatch(raw):
             self._errors.append(
                 f"{ctx}: '{field_name}' must be {_NAME_RULE}, "
                 f"starting and ending with a letter or digit; got {raw!r}"

@@ -119,6 +119,7 @@ class TestInventory:
             "ufm:cfg:a.conf" + wire.META_SUFFIX,
             identity.key_for(CLAIMANT),
             "state-mirror:upgrade-manifest",
+            "ufm:fabric-a:state-mirror:upgrade-manifest",
             "someone-else:key",
         )
         assert inventory.compute(_classifier(), store).items == ()

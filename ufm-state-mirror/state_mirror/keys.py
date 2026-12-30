@@ -38,6 +38,8 @@ CONTROL_SEGMENT = "state-mirror"
 KIND_MANIFEST = "manifest"
 KIND_PUBLISHER = "publisher"
 KIND_INDEX = "index"
+KIND_UPGRADE = "upgrade-manifest"
+LEGACY_UPGRADE_KEY = "state-mirror:upgrade-manifest"
 
 _NAME = r"[a-z0-9][a-z0-9-]*"
 # Both are used with ``fullmatch``. The rest of an owned key is a file path and
@@ -45,7 +47,9 @@ _NAME = r"[a-z0-9][a-z0-9-]*"
 _OWNED_RE = re.compile(
     rf"ufm:(?P<deployment>{_NAME}):owner:(?P<owner>ufm|plugin:{_NAME}):(?P<rest>.*)", re.DOTALL
 )
-_INDEX_RE = re.compile(rf"ufm:(?P<deployment>{_NAME}):{CONTROL_SEGMENT}:index")
+_CONTROL_RE = re.compile(
+    rf"ufm:(?P<deployment>{_NAME}):{CONTROL_SEGMENT}:(?P<kind>index|upgrade-manifest)(?::meta)?"
+)
 
 
 def owner_prefix(deployment_id: str, owner: str) -> str:
@@ -76,6 +80,12 @@ def events_channel(deployment_id: str, owner: str) -> str:
     return f"{owner_prefix(deployment_id, owner)}{CONTROL_SEGMENT}:events"
 
 
+def upgrade_key(deployment_id: Optional[str]) -> str:
+    if deployment_id is None:
+        return LEGACY_UPGRADE_KEY
+    return f"ufm:{deployment_id}:{CONTROL_SEGMENT}:{KIND_UPGRADE}"
+
+
 def index_key(deployment_id: str) -> str:
     return f"ufm:{deployment_id}:{CONTROL_SEGMENT}:index"
 
@@ -85,7 +95,7 @@ class KeyScope:
     """What a key (or a listing prefix) says about where it belongs."""
 
     deployment_id: str
-    owner: Optional[str] = None  # None for the index
+    owner: Optional[str] = None  # None for deployment-wide controls
     kind: Optional[str] = None  # None for a file body
 
 
@@ -95,9 +105,9 @@ def scope_of(key: str) -> Optional[KeyScope]:
     Returns ``None`` for any other key, which is how the keys of an ``entries``
     classifier are left exactly as they were.
     """
-    match = _INDEX_RE.fullmatch(key)
+    match = _CONTROL_RE.fullmatch(key)
     if match:
-        return KeyScope(match.group("deployment"), kind=KIND_INDEX)
+        return KeyScope(match.group("deployment"), kind=match.group("kind"))
     match = _OWNED_RE.fullmatch(key)
     if not match:
         return None

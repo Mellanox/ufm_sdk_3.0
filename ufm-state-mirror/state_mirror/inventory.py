@@ -45,7 +45,7 @@ REPORT_KEY = "report.json"
 REPORT_LABEL = "state-mirror.nvidia.com/migration-report"
 
 # Keys that belong to StateMirror itself and are not old state.
-_UPGRADE_MANIFEST_KEY = "state-mirror:upgrade-manifest"
+_UPGRADE_MANIFEST_KEY = keys.LEGACY_UPGRADE_KEY
 _IDENTITY_PREFIX = "ufm:state-mirror:identity:"
 
 
