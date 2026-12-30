@@ -82,6 +82,9 @@ bad "required UFM SQLite on install" "(db): ufm/sqlite cannot be required" \
   --set-json "${SUBS}=[{\"name\":\"db\",\"export\":\"sqlite\",\"required\":true,\"mountPath\":\"/opt/db\"}]"
 bad "required UFM SQLite on upgrade even with include" "(db): ufm/sqlite cannot be required" \
   --is-upgrade --set-json "${SUBS}=[{\"name\":\"db\",\"owner\":\"ufm\",\"export\":\"sqlite\",\"include\":[\"a\"],\"required\":true,\"mountPath\":\"/opt/db\"}]"
+good "custom classifier chooses the source for a required mount" \
+  --set plugins.entries.plugin_subs.stateMirror.classifierConfigMap=mine \
+  --set-json "${SUBS}=[{\"name\":\"db\",\"export\":\"sqlite\",\"required\":true,\"mountPath\":\"/opt/db\"}]"
 good "optional UFM SQLite" --set-json "${SUBS}=[{\"name\":\"db\",\"export\":\"sqlite\",\"required\":false,\"mountPath\":\"/opt/db\"}]"
 good "implicit optional UFM SQLite" --set-json "${SUBS}=[{\"name\":\"db\",\"export\":\"sqlite\",\"mountPath\":\"/opt/db\"}]"
 good "required plugin export named sqlite" --set-json "${SUBS}=[{\"name\":\"db\",\"owner\":\"plugin:other\",\"export\":\"sqlite\",\"required\":true,\"mountPath\":\"/opt/db\"}]"

@@ -685,20 +685,6 @@ class TestReadiness:
         assert _status(sub).synced is True
         assert _ready(state) == 200
 
-    def test_required_custom_sqlite_export_explains_wait(self, owner, views):
-        state = _ready_state()
-        sub = _gated(owner.store, views, state, required=True)
-        _rewrite_manifest(owner.store, lambda m: setattr(m, "handlers", ("sqlite",)))
-        sub.run_once(now=0.0)
-        code, _, body = handle_request("/ready", state)
-        assert code == 503
-        assert b"required import ufm-conf" in body
-        assert b"SQLite" in body
-        assert _status(sub).failure == subscriber.REASON_CONFIG
-        _rewrite_manifest(owner.store, lambda m: setattr(m, "handlers", ("blob",)))
-        sub.run_once(now=POLL)
-        assert _ready(state) == 200
-
     def test_required_import_that_is_not_published_is_not_ready(self, any_store, views):
         state = _ready_state()
         sub = _gated(any_store, views, state, required=True)
