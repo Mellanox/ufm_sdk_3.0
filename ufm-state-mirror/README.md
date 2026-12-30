@@ -933,40 +933,39 @@ expected to survive replacement.
 
 ## Upgrade records for shared backends
 
-The v2 preflight writes the classifier's deployment ID to `upgrade.env`.
-Commit uses that ID after checking the mounted and live handoffs. For Redis
-or Valkey, grant the UFM upgrade account access to both keys for its own
-deployment, in addition to the existing file, inventory and index permissions.
-For `fabric-a` the key rules are
+Preflight stores the deployment ID in the release handoff ConfigMap's
+`state-mirror.nvidia.com/deployment` label. Older sidecars can still parse
+`upgrade.env`. Commit verifies the mounted transaction against the live
+handoff. The UFM chart passes its name in `STATE_MIRROR_HANDOFF_CONFIGMAP`
+and, with sharing enabled, the expected `STATE_MIRROR_DEPLOYMENT_ID`.
+
+For Redis or Valkey, grant the UFM upgrade account
 `%RW~ufm:fabric-a:state-mirror:upgrade-manifest` and
-`%RW~ufm:fabric-a:state-mirror:upgrade-manifest:meta`.
-ConfigMap storage uses one object with the deployment label.
-Classifiers without a deployment ID still use `state-mirror:upgrade-manifest`
-and require a dedicated backend.
+`%RW~ufm:fabric-a:state-mirror:upgrade-manifest:meta` for deployment
+`fabric-a`. The entries classifier still needs a dedicated backend and read
+and write access to `state-mirror:upgrade-manifest` and its `:meta`.
 
-### Adopting an existing committed handoff
+### Migrating an existing release
 
-A first v2 upgrade with no prior handoff can run without global-key access.
-For an older committed handoff with no deployment ID, preflight stops if
-the scoped record is absent. Never infer ownership from the operation ID
-or version alone. Earlier releases could reuse another release's operation.
+On a clean UFM install the chart passes `STATE_MIRROR_INITIAL_INSTALL=true`
+to restore. When no files or export manifests were restored, it records the
+initial version under the deployment ID before publication. A restart keeps
+the existing record. An unrelated legacy record cannot set this version.
 
-1. Pause upgrades and back up the backend and the release's handoff ConfigMap.
-   Check the deployment, installed version and migration history against an
-   independent release backup. If ownership is uncertain or the shared record
-   was overwritten, recover the verified state for this release before retrying.
-2. For a verified match, run the new image's preflight once with the same
-   arguments, credentials and namespace as the upgrade hook. Give it temporary
-   read access to the legacy key and its `:meta` companion. Set
-   `STATE_MIRROR_ADOPT_LEGACY_UPGRADE=<deploymentId>:<operation_id>` using
-   the operation from the committed handoff. Use the installed version as
-   the target. Preflight checks the legacy record against the handoff, creates
-   the scoped record conditionally, then updates the handoff. It leaves the
-   global record intact. A retry checks the scoped record first.
-3. Remove the variable and temporary access, then perform the normal upgrade.
-   Complete any in-progress legacy transaction with its original image first.
-   Older images cannot read scoped handoffs. Rolling back the image alone
-   cannot restore the old upgrade state.
+Back up the backend and release handoff together. Finish pending upgrades
+before changing the deployment ID or switching sharing on or off. The first
+upgrade from an unlabelled committed handoff needs temporary read access to
+both legacy keys. Preflight checks the operation and version against the
+legacy record and refuses newer file versions. The normal upgrade creates
+the deployment record and leaves the legacy record intact. Remove temporary
+permissions after migration.
+
+If stored files and a legacy record survive but the release handoff is lost,
+or another release has overwritten the legacy record, recover the matching
+handoff and backend from a verified backup before retrying. A fresh release
+without stored files can start independently. Changing IDs after an identity
+reset or disabling sharing selects the destination's own state. Neither
+operation copies files between deployments.
 
 ## Stale handoff recovery
 
@@ -1068,7 +1067,7 @@ subscribers; it is not treated as an authorized retirement.
 
 ### Release lifecycle and recovery
 
-The matching UFM and plugin charts require StateMirror image `2.0.0-2` or later.
+Lifecycle support requires StateMirror `2.0.0-2` or later. Use `2.0.0-3` or later for deployment-scoped upgrades.
 Build and publish that image before using their new lifecycle hooks. An older
 image does not contain `state_mirror.lifecycle` or the explicit-retirement policy.
 

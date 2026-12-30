@@ -38,7 +38,9 @@ _OWN_KEYS = "own keys"
 _OLD_KEYS = "old keys"
 
 
-def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
+def run(
+    classifier: Classifier, store: Store, ufm_version: str, *, initial_install: bool = False
+) -> int:
     """Restore every entry from the install-wide ``store`` (HLD 5.2.3, 5.3.6)."""
     log.info("restore: %d classifier entries", len(classifier))
     restored, bootstrapped, absent, from_legacy = 0, 0, 0, 0
@@ -83,6 +85,18 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
             log.exception("restore failed for entry %s; failing closed", entry.path)
             return 1
     try:
+        # A clean install has no upgrade handoff. Establish its version before
+        # the first publication so a neighbour's legacy record cannot block it.
+        if (
+            initial_install
+            and classifier.deployment_id
+            and classifier.identity.owner == "ufm"
+            and not (restored or from_legacy or any(manifests.values()))
+        ):
+            from state_mirror.upgrade import initialize_manifest, load_manifest
+
+            if load_manifest(store, classifier.deployment_id) is None:
+                initialize_manifest(store, classifier.deployment_id, ufm_version)
         for export in classifier.exports:
             # What this restore read is what the sidecar may take for restored.
             old_keys = {member.legacy_key for member in export.members if member.legacy_key}
@@ -91,7 +105,7 @@ def run(classifier: Classifier, store: Store, ufm_version: str) -> int:
             ):
                 log.info("recorded the old key(s) of export %s as restored", export.name)
     except Exception:
-        log.exception("cannot record the restore of old keys; failing closed")
+        log.exception("cannot record restored state; failing closed")
         return 1
     if restored or from_legacy:
         log.info(
@@ -213,7 +227,12 @@ def main() -> int:
         store = build_store(backend_from_env())
         if not _sharing_checks(classifier, store):
             return 1
-        rc = run(classifier, store, ufm_version)
+        rc = run(
+            classifier,
+            store,
+            ufm_version,
+            initial_install=os.environ.get("STATE_MIRROR_INITIAL_INSTALL") == "true",
+        )
         if rc == 0:
             from state_mirror.watcher import prepare_watch_dirs
 
