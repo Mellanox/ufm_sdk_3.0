@@ -164,8 +164,36 @@ class K8sConfigMapApi:
             raise
         return True
 
+    def probe_cms(self, label_selector: str) -> None:
+        """Check LIST permission and reachability without walking the inventory."""
+        self._request(
+            self._api.list_namespaced_config_map, self._ns, label_selector=label_selector, limit=1
+        )
+
+    def _metadata_page(self, selector: str, token: str | None):
+        # CoreV1Api hardcodes Accept. Use its configured transport and credentials
+        # with a request-local header so ordinary reads still return file bodies.
+        query = [("labelSelector", selector), ("limit", 128)]
+        if token:
+            query.append(("continue", token))
+        return self._request(
+            self._api.api_client.call_api,
+            "/api/v1/namespaces/{namespace}/configmaps",
+            "GET",
+            path_params={"namespace": self._ns},
+            query_params=query,
+            header_params={
+                "Accept": "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
+            },
+            # An empty PartialObjectMetadataList can have items: null, which
+            # V1ConfigMapList rejects before we can read the continuation token.
+            response_type="object",
+            auth_settings=["BearerToken"],
+            _return_http_data_only=True,
+        )
+
     def list_cms(self, label_selector: str, *, metadata_only: bool = False) -> list[dict]:
-        """Read one consistent snapshot, dropping payloads page by page for inventory."""
+        """Read one consistent snapshot and drop payloads page by page."""
         from kubernetes.client.exceptions import ApiException
 
         from state_mirror.store import KEY_ANNOTATION
@@ -173,16 +201,27 @@ class K8sConfigMapApi:
         result = []
         token = None
         restarts = 0
+        partial = metadata_only
         while True:
             try:
-                page = self._request(
-                    self._api.list_namespaced_config_map,
-                    self._ns,
-                    label_selector=label_selector,
-                    limit=8,
-                    _continue=token,
-                )
+                if partial:
+                    page = self._metadata_page(label_selector, token)
+                else:
+                    page = self._request(
+                        self._api.list_namespaced_config_map,
+                        self._ns,
+                        label_selector=label_selector,
+                        limit=8,
+                        _continue=token,
+                    )
             except ApiException as exc:
+                if partial and exc.status == 406:
+                    # Older servers may only support full ConfigMaps. Keep
+                    # those pages small, since each object can approach 1 MiB.
+                    partial = False
+                    result.clear()
+                    token = None
+                    continue
                 if exc.status != 410 or not token or restarts >= 2:
                     raise
                 # Continuing with a replacement token would mix two snapshots.
@@ -190,15 +229,23 @@ class K8sConfigMapApi:
                 token = None
                 restarts += 1
                 continue
+            if partial:
+                token = page["metadata"].get("continue")
+                items = page["items"]
+                if items is None:
+                    items = []
+                page_annotations = (cm["metadata"].get("annotations") for cm in items)
+            else:
+                token = page.metadata._continue
+                if metadata_only:
+                    page_annotations = (cm.metadata.annotations for cm in page.items)
             if metadata_only:
-                for cm in page.items:
-                    annotations = cm.metadata.annotations or {}
+                for annotations in page_annotations:
                     result.append(
-                        {"annotations": {KEY_ANNOTATION: annotations.get(KEY_ANNOTATION)}}
+                        {"annotations": {KEY_ANNOTATION: (annotations or {}).get(KEY_ANNOTATION)}}
                     )
             else:
                 result.extend(self._to_dict(cm) for cm in page.items)
-            token = page.metadata._continue
             del page
             if not token:
                 return result

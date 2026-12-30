@@ -34,7 +34,7 @@ from typing import Any, Optional, Protocol
 from state_mirror import restore_owner, wire
 from state_mirror.classifier import Baseline, Entry
 from state_mirror.redis_errors import LOCAL_IO_REASON
-from state_mirror.store import Store
+from state_mirror.store import ConfigMapStore, Store
 
 log = logging.getLogger(__name__)
 
@@ -511,15 +511,26 @@ class BaseHandler:
             wire.verify_identity(meta, key, self.identity)
 
     def _push_if_changed(self, key: str, body: bytes, file: Optional[PublishedFile] = None) -> bool:
-        meta = self.store.get_meta(key)
-        if (
-            meta is not None
-            and meta.content_hash == wire.content_hash(body)
-            and (file is None or self._describes(meta, file))
-        ):
-            return False
-        self._push(key, body, file)
-        return True
+        digest = file.content_hash if file else wire.content_hash(body)
+        for _ in range(3):
+            if isinstance(self.store, ConfigMapStore):
+                meta, version = self.store.metadata_for_write(key)
+            else:
+                meta = self.store.get_meta(key)
+            if (
+                meta is not None
+                and meta.content_hash == digest
+                and (file is None or self._describes(meta, file))
+            ):
+                return False
+            if not isinstance(self.store, ConfigMapStore):
+                self._push(key, body, file)
+                return True
+            # Recheck the current contents after a concurrent create or replace.
+            desired = self._metadata(body, file)
+            if self.store.put_at_version(key, body, desired, version):
+                return True
+        raise wire.WireError(f"{key}: concurrent ConfigMap updates", reason="conflict")
 
     def _describes(self, meta: wire.Meta, file: PublishedFile) -> bool:
         """Whether stored metadata names ``file`` as the publisher will list it.
@@ -541,6 +552,9 @@ class BaseHandler:
         ) and (meta.dirs or None) == file.dirs_map()
 
     def _push(self, key: str, body: bytes, file: Optional[PublishedFile] = None) -> None:
+        self.store.put(key, body, self._metadata(body, file))
+
+    def _metadata(self, body: bytes, file: Optional[PublishedFile]) -> wire.Meta:
         if file is None:
             meta = wire.build_meta(
                 body,
@@ -565,7 +579,7 @@ class BaseHandler:
                 epoch=epoch,
                 revision=revision,
             )
-        self.store.put(key, body, meta)
+        return meta
 
     @staticmethod
     def _read_file_and_status(path: str) -> tuple[bytes, os.stat_result]:

@@ -42,6 +42,9 @@ class FakeConfigMaps:
         self.next_resource_version = 1
         self.before_cas = None
 
+    def probe_cms(self, label_selector):
+        self.list_cms(label_selector, metadata_only=True)
+
     def read_cm(self, name):
         value = self.objs.get(name)
         return copy.deepcopy(value) if value is not None else None

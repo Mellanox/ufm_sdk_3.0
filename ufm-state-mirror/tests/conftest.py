@@ -233,6 +233,9 @@ class FakeConfigMapApi:
         self.events_muted = False  # a write is not announced: an event that was lost
         self.closed = False
 
+    def probe_cms(self, label_selector):
+        self.list_cms(label_selector, metadata_only=True)
+
     def read_cm(self, name):
         obj = self.objs.get(name)
         if obj is None:
