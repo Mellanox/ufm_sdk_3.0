@@ -397,7 +397,7 @@ class TestPreflight:
     def test_partial_manifest_fails_closed(self, backend, classifier, deployment):
         key = MANIFEST_KEY
         if deployment:
-            key = "ufm:fabric-a:state-mirror:upgrade-manifest"
+            key = "ufm:fabric-a:owner:ufm:state-mirror:upgrade-manifest"
             classifier = _sharing(deployment)
         store, api = backend
         body = b"{}"

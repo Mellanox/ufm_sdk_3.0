@@ -312,9 +312,9 @@ def test_protocol_symbols_exported():
 
 
 def test_upgrade_manifest_is_a_deployment_control_object():
-    key = "ufm:fabric-a:state-mirror:upgrade-manifest"
+    key = "ufm:fabric-a:owner:ufm:state-mirror:upgrade-manifest"
     labels = store_mod.configmap_labels(key)
     assert labels[store_mod.DEPLOYMENT_LABEL] == "fabric-a"
     assert labels[store_mod.KIND_LABEL] == "upgrade-manifest"
-    assert store_mod.OWNER_LABEL not in labels
+    assert labels[store_mod.OWNER_LABEL] == "ufm"
     assert f"{store_mod.DEPLOYMENT_LABEL}=fabric-a" in store_mod.list_selector(key)

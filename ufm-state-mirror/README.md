@@ -939,10 +939,10 @@ Preflight stores the deployment ID in the release handoff ConfigMap's
 handoff. The UFM chart passes its name in `STATE_MIRROR_HANDOFF_CONFIGMAP`
 and, with sharing enabled, the expected `STATE_MIRROR_DEPLOYMENT_ID`.
 
-For Redis or Valkey, grant the UFM upgrade account
-`%RW~ufm:fabric-a:state-mirror:upgrade-manifest` and
-`%RW~ufm:fabric-a:state-mirror:upgrade-manifest:meta` for deployment
-`fabric-a`. The entries classifier still needs a dedicated backend and read
+For Redis or Valkey, the UFM owner permission `~ufm:fabric-a:owner:ufm:*`
+covers `ufm:fabric-a:owner:ufm:state-mirror:upgrade-manifest` and its `:meta`
+companion. Older inventory readers recognize both as owner keys.
+The entries classifier still needs a dedicated backend and read
 and write access to `state-mirror:upgrade-manifest` and its `:meta`.
 
 ### Migrating an existing release

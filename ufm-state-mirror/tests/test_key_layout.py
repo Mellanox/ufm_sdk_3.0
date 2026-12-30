@@ -111,10 +111,13 @@ class TestKeyLayout:
                 "ufm:fabric-a:owner:plugin:ndt:state-mirror:publisher",
                 keys.KeyScope("fabric-a", "plugin:ndt", keys.KIND_PUBLISHER),
             ),
-            (keys.upgrade_key("fabric-a"), keys.KeyScope("fabric-a", kind=keys.KIND_UPGRADE)),
             (
-                "ufm:fabric-a:state-mirror:upgrade-manifest:meta",
-                keys.KeyScope("fabric-a", kind=keys.KIND_UPGRADE),
+                keys.upgrade_key("fabric-a"),
+                keys.KeyScope("fabric-a", "ufm", kind=keys.KIND_UPGRADE),
+            ),
+            (
+                "ufm:fabric-a:owner:ufm:state-mirror:upgrade-manifest:meta",
+                keys.KeyScope("fabric-a", "ufm", kind=keys.KIND_UPGRADE),
             ),
             ("ufm:fabric-a:state-mirror:index", keys.KeyScope("fabric-a", kind=keys.KIND_INDEX)),
         ],

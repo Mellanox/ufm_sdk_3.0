@@ -47,9 +47,7 @@ _NAME = r"[a-z0-9][a-z0-9-]*"
 _OWNED_RE = re.compile(
     rf"ufm:(?P<deployment>{_NAME}):owner:(?P<owner>ufm|plugin:{_NAME}):(?P<rest>.*)", re.DOTALL
 )
-_CONTROL_RE = re.compile(
-    rf"ufm:(?P<deployment>{_NAME}):{CONTROL_SEGMENT}:(?P<kind>index|upgrade-manifest)(?::meta)?"
-)
+_INDEX_RE = re.compile(rf"ufm:(?P<deployment>{_NAME}):{CONTROL_SEGMENT}:index")
 
 
 def owner_prefix(deployment_id: str, owner: str) -> str:
@@ -83,7 +81,8 @@ def events_channel(deployment_id: str, owner: str) -> str:
 def upgrade_key(deployment_id: Optional[str]) -> str:
     if deployment_id is None:
         return LEGACY_UPGRADE_KEY
-    return f"ufm:{deployment_id}:{CONTROL_SEGMENT}:{KIND_UPGRADE}"
+    # Older inventories skip every owner key, including unknown controls.
+    return f"{owner_prefix(deployment_id, 'ufm')}{CONTROL_SEGMENT}:{KIND_UPGRADE}"
 
 
 def index_key(deployment_id: str) -> str:
@@ -105,9 +104,9 @@ def scope_of(key: str) -> Optional[KeyScope]:
     Returns ``None`` for any other key, which is how the keys of an ``entries``
     classifier are left exactly as they were.
     """
-    match = _CONTROL_RE.fullmatch(key)
+    match = _INDEX_RE.fullmatch(key)
     if match:
-        return KeyScope(match.group("deployment"), kind=match.group("kind"))
+        return KeyScope(match.group("deployment"), kind=KIND_INDEX)
     match = _OWNED_RE.fullmatch(key)
     if not match:
         return None
@@ -115,6 +114,11 @@ def scope_of(key: str) -> Optional[KeyScope]:
     kind = None
     if rest == f"{CONTROL_SEGMENT}:publisher":
         kind = KIND_PUBLISHER
+    elif match.group("owner") == "ufm" and rest in (
+        f"{CONTROL_SEGMENT}:{KIND_UPGRADE}",
+        f"{CONTROL_SEGMENT}:{KIND_UPGRADE}:meta",
+    ):
+        kind = KIND_UPGRADE
     elif rest.startswith(f"{CONTROL_SEGMENT}:manifest:"):
         kind = KIND_MANIFEST
     return KeyScope(match.group("deployment"), match.group("owner"), kind)
