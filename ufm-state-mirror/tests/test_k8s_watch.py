@@ -70,6 +70,7 @@ class _ApiServer:
 
     def __init__(self):
         self.requests = []
+        self.accepts = []
         self.pages = []
         self.stalled = []
         self.resume = threading.Event()
@@ -86,6 +87,7 @@ class _ApiServer:
                     return
                 url = urlparse(self.path)
                 query = {name: values[0] for name, values in parse_qs(url.query).items()}
+                server.accepts.append(self.headers.get("Accept"))
                 server.requests.append((url.path, query))
                 if server.pages:
                     self._send(*server.pages.pop(0))
@@ -195,7 +197,8 @@ def test_inventory_restarts_expired_snapshot_and_discards_payloads(server, api):
     ]
     queries = [q for _, q in server.requests]
     assert [q.get("continue") for q in queries] == [None, "expired", None, "next"]
-    assert all(q["limit"] == "8" and q["labelSelector"] == SELECTOR for q in queries)
+    assert all("as=PartialObjectMetadataList" in value for value in server.accepts)
+    assert all(q["limit"] == "128" and q["labelSelector"] == SELECTOR for q in queries)
     server.pages = [_page("handoff")]
     assert api.list_cms(SELECTOR)[0]["data"]["upgrade.env"] == "preserved"
 
@@ -316,3 +319,19 @@ def test_source_yields_the_key_of_the_manifest(server, api):
         "state-mirror.nvidia.com/deployment=fabric-a,"
         "state-mirror.nvidia.com/kind=manifest"
     )
+
+
+def test_probe_only_reads_one_page(server, api):
+    from state_mirror.store import ConfigMapStore
+
+    server.pages = [_page("first", "next"), (503, {"code": 503})]
+    ConfigMapStore(api).probe()
+    assert len(server.requests) == 1
+    assert server.requests[0][1]["limit"] == "1"
+
+
+def test_metadata_unsupported_falls_back_to_small_full_pages(server, api):
+    server.pages = [(406, {"code": 406}), _page("first", "next"), _page("last")]
+    assert len(api.list_cms(SELECTOR, metadata_only=True)) == 2
+    assert [q["limit"] for _, q in server.requests] == ["128", "8", "8"]
+    assert "PartialObjectMetadataList" not in server.accepts[-1]

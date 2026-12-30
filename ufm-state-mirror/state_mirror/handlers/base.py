@@ -34,7 +34,7 @@ from typing import Any, Optional, Protocol
 from state_mirror import restore_owner, wire
 from state_mirror.classifier import Baseline, Entry
 from state_mirror.redis_errors import LOCAL_IO_REASON
-from state_mirror.store import Store
+from state_mirror.store import ConfigMapStore, Store
 
 log = logging.getLogger(__name__)
 
@@ -188,6 +188,9 @@ class BaseHandler:
         # Set by a full scan: also compare with what the backend holds, where a
         # handler would otherwise skip the entry as unchanged.
         self.verify_stored = False
+        # Directory event passes compare local descriptors with the last
+        # successful ConfigMap publication. Never cache bodies or write tokens.
+        self._verified_children: dict[str, PublishedFile] = {}
         # The entry whose export root is checked. It is this entry, except for the
         # handler that reads the old key of a member: that one has no export, and
         # takes the boundary of the member it stands in for.
@@ -361,15 +364,15 @@ class BaseHandler:
         fs_path: str,
         child: Optional[str] = None,
         status: Optional[os.stat_result] = None,
-    ) -> bool:
+    ) -> Optional[bool]:
         """Write ``body`` if it changed and report the file to the publisher.
 
         ``child`` is the path below a directory entry. ``status`` is the
         ``fstat`` of the descriptor ``body`` was read from, so the mode and
         owner describe the same file as the body even when the path is
-        removed or replaced after the read. Returns whether a body was
-        written. The file is reported whether or not it changed, so the export
-        manifest lists every file that is in the backend.
+        removed or replaced after the read. Returns True for a write,
+        False for a backend comparison and None for a local match.
+        Report every file so the publisher can reconcile member changes.
         """
         if self.publication is None:
             return self._push_if_changed(key, body)
@@ -394,9 +397,24 @@ class BaseHandler:
             gid=status.st_gid,
             dirs=self._dirs_above(child),
         )
+        remember = child is not None and isinstance(self.store, ConfigMapStore)
+        if remember:
+            # Forget the old result before a write that might fail after
+            # reaching the server. Retrying must resolve an ambiguous result.
+            previous = self._verified_children.pop(key, None)
+            if not self.verify_stored and previous == file:
+                self.publication.published(file)
+                self._verified_children[key] = file
+                return None
         sent = self._push_if_changed(key, body, file)
         self.publication.published(file)
+        if remember and len(self._verified_children) < 1024:
+            self._verified_children[key] = file
         return sent
+
+    def invalidate_children(self) -> None:
+        """A directory delete can remove a subtree from the manifest."""
+        self._verified_children.clear()
 
     def _dirs_above(self, child: Optional[str]) -> tuple[tuple[str, int, int, int], ...]:
         """Mode and owner of the directories between the member root and ``child``."""
@@ -511,15 +529,26 @@ class BaseHandler:
             wire.verify_identity(meta, key, self.identity)
 
     def _push_if_changed(self, key: str, body: bytes, file: Optional[PublishedFile] = None) -> bool:
-        meta = self.store.get_meta(key)
-        if (
-            meta is not None
-            and meta.content_hash == wire.content_hash(body)
-            and (file is None or self._describes(meta, file))
-        ):
-            return False
-        self._push(key, body, file)
-        return True
+        digest = file.content_hash if file else wire.content_hash(body)
+        for _ in range(3):
+            if isinstance(self.store, ConfigMapStore):
+                meta, version = self.store.metadata_for_write(key)
+            else:
+                meta = self.store.get_meta(key)
+            if (
+                meta is not None
+                and meta.content_hash == digest
+                and (file is None or self._describes(meta, file))
+            ):
+                return False
+            if not isinstance(self.store, ConfigMapStore):
+                self._push(key, body, file)
+                return True
+            # Recheck the current contents after a concurrent create or replace.
+            desired = self._metadata(body, file)
+            if self.store.put_at_version(key, body, desired, version):
+                return True
+        raise wire.WireError(f"{key}: concurrent ConfigMap updates", reason="conflict")
 
     def _describes(self, meta: wire.Meta, file: PublishedFile) -> bool:
         """Whether stored metadata names ``file`` as the publisher will list it.
@@ -541,6 +570,9 @@ class BaseHandler:
         ) and (meta.dirs or None) == file.dirs_map()
 
     def _push(self, key: str, body: bytes, file: Optional[PublishedFile] = None) -> None:
+        self.store.put(key, body, self._metadata(body, file))
+
+    def _metadata(self, body: bytes, file: Optional[PublishedFile]) -> wire.Meta:
         if file is None:
             meta = wire.build_meta(
                 body,
@@ -565,7 +597,7 @@ class BaseHandler:
                 epoch=epoch,
                 revision=revision,
             )
-        self.store.put(key, body, meta)
+        return meta
 
     @staticmethod
     def _read_file_and_status(path: str) -> tuple[bytes, os.stat_result]:

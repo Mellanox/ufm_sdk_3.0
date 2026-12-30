@@ -357,6 +357,8 @@ class ConfigMapApi(Protocol):
 
     def list_cms(self, label_selector: str, *, metadata_only: bool = False) -> list[dict]: ...
 
+    def probe_cms(self, label_selector: str) -> None: ...
+
     def watch_cms(self, label_selector: str, *, timeout_s: float) -> Iterator[Optional[dict]]:
         """Watch the objects ``label_selector`` selects, for at most ``timeout_s``.
 
@@ -463,6 +465,22 @@ class ConfigMapStore(Store):
             if not resource_version:
                 raise wire.WireError(f"{key}: ConfigMap is missing resourceVersion")
 
+        return self.put_at_version(key, body, meta, resource_version)
+
+    def metadata_for_write(self, key: str) -> tuple[Optional[Meta], Optional[str]]:
+        """One read for the content comparison and the subsequent conditional write."""
+        current = self._read(key)
+        if current is None:
+            return None, None
+        version = current.get("resource_version")
+        if not version:
+            raise wire.WireError(f"{key}: ConfigMap is missing resourceVersion")
+        return self._meta_of(current), version
+
+    def put_at_version(
+        self, key: str, body: bytes, meta: Meta, resource_version: Optional[str]
+    ) -> bool:
+        """Create when absent, otherwise replace the exact version just read."""
         data, binary_data = self._encoded_fields(key, body, meta)
         try:
             return self._api.write_cm_cas(
@@ -509,7 +527,7 @@ class ConfigMapStore(Store):
         """Prove API/RBAC reachability without mutating cluster state."""
         selector = f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}"
         try:
-            self._api.list_cms(selector, metadata_only=True)
+            self._api.probe_cms(selector)
         except Exception as exc:
             reason = classify_k8s_error(exc)
             raise wire.WireError(f"configmap probe failed: {exc}", reason=reason) from exc

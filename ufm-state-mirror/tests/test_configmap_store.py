@@ -63,11 +63,13 @@ def _install_fake_kubernetes(monkeypatch):
 class _VersionedCoreV1:
     def __init__(self):
         self.current = None
+        self.reads = 0
         self.replaced_versions = []
         self.conflict_once = False
 
     def read_namespaced_config_map(self, name, namespace, *, _request_timeout):
         assert _request_timeout == (5, 10)
+        self.reads += 1
         if self.current is None:
             raise _ApiException(404)
         return self.current
@@ -95,6 +97,26 @@ def _put(store, key, body, handler="blob", ufm_version="7.0.1"):
 
 
 class TestK8sConfigMapApiWrites:
+    def test_publish_reuses_read_and_refreshes_only_after_conflict(self, monkeypatch):
+        from state_mirror.classifier import Entry
+        from state_mirror.handlers.blob import BlobHandler
+
+        _install_fake_kubernetes(monkeypatch)
+        core = _VersionedCoreV1()
+        store = ConfigMapStore(K8sConfigMapApi(core, "ufm"))
+        entry = Entry.from_dict({"path": "/data/file", "handler": "blob", "redis_key": "ufm:file"})
+        handler = BlobHandler(entry, store, "7.0", "test")
+        assert handler._push_if_changed("ufm:file", b"one")
+        assert core.reads == 1
+        assert not handler._push_if_changed("ufm:file", b"one")
+        assert core.reads == 2
+        assert not core.replaced_versions
+        core.conflict_once = True
+        assert handler._push_if_changed("ufm:file", b"two")
+        assert core.reads == 4
+        assert core.replaced_versions == ["1", "2"]
+        assert store.get("ufm:file")[0] == b"two"
+
     def test_create_then_resource_versioned_replace_with_conflict_retry(self, monkeypatch):
         _install_fake_kubernetes(monkeypatch)
         core = _VersionedCoreV1()

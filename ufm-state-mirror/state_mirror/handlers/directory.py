@@ -355,6 +355,8 @@ class DirectoryHandler(BaseHandler):
             os.close(parent_fd)
 
     def mirror(self) -> MirrorResult:
+        if self.verify_stored:
+            self.invalidate_children()
         writes = 0
         reads = 0
         failures: list[BaseException] = []
@@ -373,10 +375,11 @@ class DirectoryHandler(BaseHandler):
                 try:
                     body, status = self._read_file_nofollow(relpath)
                     key = self._key_for_rel(relpath)
-                    if self._ship(key, body, full, child=relpath, status=status):
+                    sent = self._ship(key, body, full, child=relpath, status=status)
+                    if sent:
                         log.info("mirror: shipped %s -> %s", full, key)
                         writes += 1
-                    else:
+                    elif sent is False:
                         reads += 1
                     if hasattr(self, "_mirror_failures"):
                         self._mirror_failures.pop(full, None)

@@ -43,6 +43,11 @@ The same image runs in two roles inside the UFM pod:
   transaction and verified on restore (hash/size/format), failing closed.
 - **Change detection**: event-driven via [`watchdog`](https://pythonhosted.org/watchdog/);
   a periodic full scan reconciles anything events miss.
+  For a shared ConfigMap directory, an event pass compares file contents,
+  modes and ownership locally with up to 1,024 previously verified children.
+  A match skips the Kubernetes read. Observed deletions invalidate the
+  comparison, and full scans always check the backend. A missing backend
+  object can therefore take until the next full scan to be repaired.
 - **Redis discovery**: Sentinel-aware (`redis_client.master_for`) so writes
   follow failovers automatically.
 - **Storage backends** (pluggable `Store`, install-wide — HLD 5.2.3): exactly
@@ -558,7 +563,9 @@ same user or group.
 
 The imports run in their own thread (`state_mirror.subscriber_loop`), apart
 from the publishing loop, so a slow read for an import does not delay
-publishing.
+publishing. With ConfigMaps, a pass fetches up to four changed file bodies
+concurrently. The pass verifies and stages all downloads before updating the
+view. Redis imports keep their sequential reads.
 
 - **Poll**, every `STATE_MIRROR_IMPORT_POLL_SECONDS` (default 2): read the
   owner's manifest. If it is the manifest that was applied last, nothing else
