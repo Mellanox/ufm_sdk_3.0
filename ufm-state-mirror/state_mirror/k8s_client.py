@@ -185,7 +185,9 @@ class K8sConfigMapApi:
             header_params={
                 "Accept": "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
             },
-            response_type="V1ConfigMapList",
+            # An empty PartialObjectMetadataList can have items: null, which
+            # V1ConfigMapList rejects before we can read the continuation token.
+            response_type="object",
             auth_settings=["BearerToken"],
             _return_http_data_only=True,
         )
@@ -227,15 +229,23 @@ class K8sConfigMapApi:
                 token = None
                 restarts += 1
                 continue
+            if partial:
+                token = page["metadata"].get("continue")
+                items = page["items"]
+                if items is None:
+                    items = []
+                page_annotations = (cm["metadata"].get("annotations") for cm in items)
+            else:
+                token = page.metadata._continue
+                if metadata_only:
+                    page_annotations = (cm.metadata.annotations for cm in page.items)
             if metadata_only:
-                for cm in page.items:
-                    annotations = cm.metadata.annotations or {}
+                for annotations in page_annotations:
                     result.append(
-                        {"annotations": {KEY_ANNOTATION: annotations.get(KEY_ANNOTATION)}}
+                        {"annotations": {KEY_ANNOTATION: (annotations or {}).get(KEY_ANNOTATION)}}
                     )
             else:
                 result.extend(self._to_dict(cm) for cm in page.items)
-            token = page.metadata._continue
             del page
             if not token:
                 return result

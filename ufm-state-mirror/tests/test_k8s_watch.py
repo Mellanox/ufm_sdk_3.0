@@ -185,6 +185,29 @@ def _page(key, token=None):
     return 200, {"metadata": {"continue": token}, "items": [item]}
 
 
+def _empty_metadata_page(token=None):
+    return 200, {
+        "apiVersion": "meta.k8s.io/v1",
+        "kind": "PartialObjectMetadataList",
+        "metadata": {"resourceVersion": "100", "continue": token},
+        "items": None,
+    }
+
+
+def test_inventory_accepts_null_items_on_first_install(server, api):
+    server.pages = [_empty_metadata_page()]
+    assert api.list_cms(SELECTOR, metadata_only=True) == []
+    assert len(server.requests) == 1
+
+
+def test_inventory_continues_past_null_items(server, api):
+    server.pages = [_page("first", "a"), _empty_metadata_page("b"), _page("last")]
+    assert api.list_cms(SELECTOR, metadata_only=True) == [
+        {"annotations": {"state-mirror.nvidia.com/key": key}} for key in ("first", "last")
+    ]
+    assert [q.get("continue") for _, q in server.requests] == [None, "a", "b"]
+
+
 def test_inventory_restarts_expired_snapshot_and_discards_payloads(server, api):
     server.pages = [
         _page("stale", "expired"),
