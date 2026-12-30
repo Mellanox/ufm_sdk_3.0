@@ -732,6 +732,11 @@ class TestReadiness:
 
         assert _status(sub).failure is None
         assert _status(sub).complete is False
+        assert (
+            b"required import ufm-conf: incomplete at the owner"
+            in handle_request("/ready", state)[2]
+        )
+        assert 'state_mirror_import_incomplete{import="ufm-conf"} 1' in render_metrics(state)
         assert sorted(_snapshot(views / "conf")) == ["a.conf", "tree/x"]
         assert _ready(state) == 503
 

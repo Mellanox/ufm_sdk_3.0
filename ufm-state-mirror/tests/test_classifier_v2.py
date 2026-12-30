@@ -771,3 +771,16 @@ class TestExamples:
         c = Classifier.load_file(os.path.join(EXAMPLES, "classifier-v2-import-only.yaml"))
         assert c.entries == []
         assert c.imports[0].include == ("opensm.conf",)
+
+
+class TestExplicitRetirement:
+    def test_retirement_names_are_loaded(self):
+        classifier = Classifier.from_dict(_ufm_doc(retiredExports=["old-conf"]))
+        assert classifier.retired_exports == ("old-conf",)
+        classifier.require_retirement(["old-conf"])
+        with pytest.raises(ClassifierError, match="retiredExports"):
+            classifier.require_retirement(["opensm"])
+
+    @pytest.mark.parametrize("retired", ["opensm", ["opensm"], ["old", "old"], [4], ["../x"]])
+    def test_invalid_retirement_is_refused(self, retired):
+        _rejects(_ufm_doc(retiredExports=retired), "retiredExports")

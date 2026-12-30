@@ -130,3 +130,42 @@ class TestWireErrorReason:
         with pytest.raises(wire.WireError) as ei:
             wire.read_and_verify(fake_redis, "ufm:state:a")
         assert ei.value.reason is None
+
+
+class TestConcurrentRead:
+    def test_write_between_metadata_guard_and_transaction_reads_matching_pair(self, fake_redis):
+        _put(fake_redis, "object", b"old")
+        original_pipeline = fake_redis.pipeline
+
+        def concurrent_pipeline(transaction=True):
+            fake_redis.pipeline = original_pipeline
+            _put(fake_redis, "object", b"new")
+            return original_pipeline(transaction=transaction)
+
+        fake_redis.pipeline = concurrent_pipeline
+        body, meta = wire.read_and_verify(fake_redis, "object")
+        assert body == b"new"
+        assert meta.content_hash == wire.content_hash(b"new")
+
+    def test_delete_between_guard_and_transaction_is_absent(self, fake_redis):
+        _put(fake_redis, "object", b"old")
+        original_pipeline = fake_redis.pipeline
+
+        def concurrent_pipeline(transaction=True):
+            fake_redis.store.clear()
+            return original_pipeline(transaction=transaction)
+
+        fake_redis.pipeline = concurrent_pipeline
+        assert wire.read_and_verify(fake_redis, "object") is None
+
+    def test_transaction_still_refuses_orphan_body(self, fake_redis):
+        _put(fake_redis, "object", b"old")
+        original_pipeline = fake_redis.pipeline
+
+        def concurrent_pipeline(transaction=True):
+            del fake_redis.store[wire.meta_key("object")]
+            return original_pipeline(transaction=transaction)
+
+        fake_redis.pipeline = concurrent_pipeline
+        with pytest.raises(wire.WireError, match="body exists without metadata"):
+            wire.read_and_verify(fake_redis, "object")

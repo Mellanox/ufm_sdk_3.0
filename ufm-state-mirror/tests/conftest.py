@@ -13,6 +13,7 @@
 """Shared fixtures for the state_mirror unit tests."""
 
 import fnmatch
+import logging
 import queue
 import re
 
@@ -32,12 +33,22 @@ class _Pipe:
     def delete(self, key):
         self._ops.append(("del", key))
 
+    def get(self, key):
+        self._ops.append(("get", key))
+        return self
+
     def execute(self):
+        results = []
         for op in self._ops:
             if op[0] == "set":
                 self._store[op[1]] = op[2]
-            else:
+                results.append(True)
+            elif op[0] == "del":
                 self._store.pop(op[1], None)
+                results.append(1)
+            else:
+                results.append(self._store.get(op[1]))
+        return results
 
 
 def redis_match(key, pattern):
@@ -353,3 +364,13 @@ def cm_store(cm_api):
 def any_store(request, fake_redis, cm_api):
     """The same test against both backends."""
     return RedisStore(fake_redis) if request.param == "redis" else ConfigMapStore(cm_api)
+
+
+@pytest.fixture(autouse=True)
+def _restore_root_logging():
+    """CLI tests can install a handler pointing to a temporary capture stream."""
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    yield
+    root.handlers[:] = handlers
+    root.setLevel(level)

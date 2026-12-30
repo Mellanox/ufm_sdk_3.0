@@ -7,14 +7,31 @@ plugin brings its own (stateMirror.classifierConfigMap). */}}
 {{- $sm := $plugin.stateMirror | default dict }}
 {{- if and $enabled $plugin.image $plugin.tag (include "ufm-plugin.usesStateSharing" $plugin) (not $sm.classifierConfigMap) }}
 {{- $k8sName := $name | replace "_" "-" }}
+{{- $args := dict "root" $ "name" $name "k8sName" $k8sName "plugin" $plugin }}
+{{- $cmName := include "ufm-plugin.stateMirror.classifierName" $args }}
+{{- $classifier := include "ufm-plugin.stateMirror.classifier" $args }}
+{{- if $.Release.IsUpgrade }}
+{{- with lookup "v1" "ConfigMap" $namespace $cmName }}
+{{- $previous := fromYaml (required "missing live state_mirror.yaml" (get (.data | default dict) "state_mirror.yaml")) }}
+{{- if $previous.Error }}{{ fail (printf "plugin %s: invalid live classifier: %s" $name $previous.Error) }}{{ end }}
+{{- $target := fromYaml $classifier }}
+{{- $allowed := $target.retiredExports | default list }}
+{{- range $target.exports }}{{ $allowed = append $allowed .name }}{{ end }}
+{{- range $previous.exports }}
+{{- if not (has .name $allowed) }}
+{{- fail (printf "plugin %s: keep export %s or list it in plugins.entries.%s.stateMirror.retiredExports" $name .name $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "ufm-plugin.stateMirror.classifierName" (dict "root" $ "k8sName" $k8sName "plugin" $plugin) }}
+  name: {{ $cmName }}
   namespace: {{ $namespace }}
 data:
   state_mirror.yaml: |
-    {{- include "ufm-plugin.stateMirror.classifier" (dict "root" $ "name" $name "k8sName" $k8sName "plugin" $plugin) | nindent 4 }}
+    {{- $classifier | nindent 4 }}
 {{- end }}
 {{- end }}

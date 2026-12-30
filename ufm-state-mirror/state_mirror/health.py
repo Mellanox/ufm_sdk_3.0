@@ -107,6 +107,7 @@ class HealthState:
         self.claim_rejections_total = 0
         self.imports_unowned: dict[str, int] = {}
         self.claims_blocking = False
+        self.retirement_error = ""
         # Exports that restore still reads from the keys of the ``entries``
         # classifier, because they were not yet published completely (1.3).
         self.legacy_migration_pending = 0
@@ -217,6 +218,12 @@ class HealthState:
             self.claim_rejections_total += new_rejections
             self.claims_blocking = blocking
             self._update_imports_gate()
+
+    def set_retirement_error(self, message: str) -> bool:
+        with self._lock:
+            changed = self.retirement_error != message
+            self.retirement_error = message
+            return changed
 
     def forget_export(self, export: str) -> None:
         with self._lock:
@@ -358,6 +365,7 @@ class HealthState:
                 self.readiness_latched
                 and self.imports_ready
                 and not self.publisher_fenced
+                and not self.retirement_error
                 and not self.claims_blocking
             )
 
@@ -438,6 +446,12 @@ def _render_imports(snap: dict, now: float, lines: list[str]) -> None:
         "gauge",
         "1 if the manifest that was applied last is complete (0 also before the first pass)",
         lambda status: int(bool(status["complete"])),
+    )
+    series(
+        "state_mirror_import_incomplete",
+        "gauge",
+        "1 if the owner published an incomplete manifest; required initial sync waits",
+        lambda status: int(status["complete"] is False),
     )
     series(
         "state_mirror_import_failing",
@@ -547,6 +561,7 @@ def render_metrics(state: HealthState, now: float | None = None) -> str:
         snap["readiness_latched"]
         and snap["imports_ready"]
         and not snap["publisher_fenced"]
+        and not snap["retirement_error"]
         and not snap["claims_blocking"]
     )
     gauge("state_mirror_ready", "1 if the sidecar is ready", int(ready))
@@ -714,7 +729,21 @@ def handle_request(path: str, state: HealthState) -> tuple[int, str, bytes]:
     if path == "/ready":
         if state.is_ready():
             return 200, "text/plain", b"ready\n"
-        return 503, "text/plain", b"not ready\n"
+        snap = state.snapshot()
+        reasons = [snap["retirement_error"] + "\n"] if snap["retirement_error"] else []
+        for name, status in sorted(snap["imports"].items()):
+            if not status["required"] or status["synced"]:
+                continue
+            if status["failure"] is not None:
+                reason = status["failure"]
+            elif snap["imports_unowned"].get(name):
+                reason = "no owner has claimed the export"
+            elif status["complete"] is False:
+                reason = "incomplete at the owner"
+            else:
+                reason = "waiting for the first complete export"
+            reasons.append(f"required import {name}: {reason}\n")
+        return 503, "text/plain", ("not ready\n" + "".join(reasons)).encode()
     if path == "/healthz":
         if state.is_alive():
             return 200, "text/plain", b"ok\n"

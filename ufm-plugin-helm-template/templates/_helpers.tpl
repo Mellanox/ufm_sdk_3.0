@@ -47,7 +47,7 @@ classifier ConfigMap. Argument: the plugin's values.
 */}}
 {{- define "ufm-plugin.usesStateSharing" -}}
 {{- $sm := .stateMirror | default dict -}}
-{{- if or .publishers .subscribers $sm.classifierConfigMap -}}y{{- end -}}
+{{- if or .publishers .subscribers $sm.classifierConfigMap $sm.retiredExports -}}y{{- end -}}
 {{- end }}
 
 {{- define "ufm-plugin.anyStateSharing" -}}
@@ -195,6 +195,9 @@ k8sName, plugin.
 {{- define "ufm-plugin.stateMirror.classifier" -}}
 {{- $id := required "stateMirror.deploymentId is required when a plugin uses state sharing" (.root.Values.stateMirror | default dict).deploymentId -}}
 {{- $doc := dict "schemaVersion" 2 "deploymentId" $id "owner" (printf "plugin:%s" .k8sName) -}}
+{{- with (.plugin.stateMirror | default dict).retiredExports -}}
+{{- $_ := set $doc "retiredExports" . -}}
+{{- end -}}
 {{- $name := .name -}}
 {{- if .plugin.publishers -}}
 {{- $exports := list -}}
@@ -415,7 +418,7 @@ name, k8sName, plugin.
          published yet. With a required import the startup probe checks only
          that the sidecar runs, so its liveness probe guards it from then on,
          and the wait for /ready is the state-mirror-wait init container's,
-         which has no time limit. */}}
+         which defaults to unlimited unless waitTimeoutSeconds is set. */}}
   {{- $requiredImport := false -}}
   {{- range .plugin.subscribers -}}
   {{- if .required -}}{{- $requiredImport = true -}}{{- end -}}
@@ -460,6 +463,8 @@ name, k8sName, plugin.
   imagePullPolicy: {{ $sm.image.pullPolicy }}
   command: ["python", "-m", "state_mirror.wait_ready"]
   env:
+    - name: STATE_MIRROR_WAIT_TIMEOUT_SECONDS
+      value: {{ $sm.waitTimeoutSeconds | default 0 | int64 | quote }}
     - name: STATE_MIRROR_METRICS_PORT
       value: {{ $sm.metricsPort | quote }}
   securityContext:

@@ -129,6 +129,12 @@ class _Running:
         assert self.status.passes_total >= 1
         return self
 
+    def wait_for_applied_file(self, name, expected):
+        # The file becomes visible before checkpointing and pass accounting.
+        # Wait for the responsible pass to finish before sampling its counters.
+        _wait(lambda: (self.view / name).read_bytes() == expected)
+        _wait(self.wakeup.idle)
+
     @property
     def status(self):
         return self.sub.status()["ufm-conf"]
@@ -215,13 +221,13 @@ class TestEvents:
         # An event that does arrive, to know the others were handled before it.
         (owner.root / "a.conf").write_bytes(b"two")
         owner.publish()
-        _wait(lambda: (running.view / "a.conf").read_bytes() == b"two")
+        running.wait_for_applied_file("a.conf", b"two")
         assert running.status.passes_total == passes + 1
 
     def test_change_announced_and_then_checked_again_is_applied_once(self, owner, running):
         (owner.root / "a.conf").write_bytes(b"two")
         owner.publish()
-        _wait(lambda: (running.view / "a.conf").read_bytes() == b"two")
+        running.wait_for_applied_file("a.conf", b"two")
         passes = running.status.passes_total
         inode = os.stat(running.view / "a.conf").st_ino
 
@@ -543,7 +549,10 @@ class TestListener:
 
         assert calls.count(("yield", None)) == 1
 
-    def test_connection_that_failed_is_not_reported_as_connected_while_waiting(self):
+    def test_connection_that_failed_is_not_reported_as_connected_while_waiting(self, monkeypatch):
+        monkeypatch.setattr(events, "RETRY_MIN_S", 1.0)
+        monkeypatch.setattr(events, "RETRY_MAX_S", 1.0)
+
         class Failing(events.EventSource):
             name = "failing"
 

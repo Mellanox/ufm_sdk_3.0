@@ -925,6 +925,7 @@ class TestIncompleteManifest:
                 "schemaVersion": 2,
                 "deploymentId": "fabric-a",
                 "owner": "ufm",
+                "retiredExports": ["conf"],
                 "exports": [
                     {
                         "name": "other",
@@ -950,6 +951,7 @@ class TestIncompleteManifest:
                 "schemaVersion": 2,
                 "deploymentId": "fabric-a",
                 "owner": "ufm",
+                "retiredExports": ["conf"],
                 "exports": [
                     {
                         "name": "other",

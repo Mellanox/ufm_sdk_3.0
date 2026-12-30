@@ -31,6 +31,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from state_mirror.progress import backend_progress
+
 log = logging.getLogger(__name__)
 
 
@@ -104,6 +106,26 @@ class RedisConfig:
         return kwargs
 
 
+def _sentinel_retry():
+    """Keep the mirror loop alive between bounded Sentinel attempts.
+
+    redis-py discovers the master by querying Sentinel nodes sequentially. Even
+    with finite per-node timeouts, a whole discovery pass can exceed the loop's
+    liveness window. Use the public retry hook to report progress before each
+    connection/command attempt, preserving redis-py's default of zero retries.
+    The context-local callback is absent in background event listeners.
+    """
+    from redis.backoff import NoBackoff
+    from redis.retry import Retry
+
+    class ProgressRetry(Retry):
+        def call_with_retry(self, do, fail):
+            backend_progress()
+            return super().call_with_retry(do, fail)
+
+    return ProgressRetry(NoBackoff(), 0)
+
+
 def master_client(config: RedisConfig):
     """Return a redis client bound to the current master.
 
@@ -117,7 +139,14 @@ def master_client(config: RedisConfig):
     if config.sentinel_hosts:
         from redis.sentinel import Sentinel
 
-        sentinel_kwargs: dict[str, Any] = {}
+        # Passing an explicit dictionary disables redis-py's automatic copying
+        # of socket_* options to Sentinel. Keep timeouts explicit, and do not
+        # copy the master account into these separate discovery connections.
+        sentinel_kwargs: dict[str, Any] = {
+            "socket_timeout": config.socket_timeout,
+            "socket_connect_timeout": config.socket_connect_timeout,
+            "retry": _sentinel_retry(),
+        }
         if config.sentinel_username:
             sentinel_kwargs["username"] = config.sentinel_username
         if config.sentinel_password:

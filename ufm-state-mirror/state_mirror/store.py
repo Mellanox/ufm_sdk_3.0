@@ -522,7 +522,7 @@ class ConfigMapStore(Store):
         binary_data = {BODY_FIELD: b64}
         total = len(b64) + sum(len(field) + len(value) for field, value in data.items())
         if total > self._max:
-            log.error("%s encoded object %d bytes exceeds limit %d", key, total, self._max)
+            log.debug("%s encoded object %d bytes exceeds limit %d", key, total, self._max)
             raise wire.WireError(
                 f"{key}: encoded object {total} bytes exceeds ConfigMap limit {self._max}",
                 reason="toolarge",

@@ -771,7 +771,7 @@ class TestUfmPriority:
         plugin = _plugin(tree, any_store, PDR, exports=exports)
         assert plugin.start()
 
-        assert plugin.reload(_doc(PDR, exports[1:]))
+        assert plugin.reload(dict(_doc(PDR, exports[1:]), retiredExports=["pdr"]))
         plugin.mirror.full_scan()
 
         manifest = plugin.manifest("pdr")
@@ -1063,7 +1063,9 @@ class TestReload:
         sidecar = _plugin(tree, any_store, TFS, exports=[other])
         sidecar.start()
 
-        assert sidecar.reload(_doc(TFS, [_export(tree, "tfs", SHARED)]))
+        assert sidecar.reload(
+            dict(_doc(TFS, [_export(tree, "tfs", SHARED)]), retiredExports=["other"])
+        )
 
         index = _index(any_store)
         assert sorted(index.exports) == ["plugin:tfs/tfs"]
@@ -1092,8 +1094,141 @@ class TestFailedReloadRollback:
 
         sidecar.mirror.reload = reload_fails
         caplog.clear()
-        assert not sidecar.reload(_doc(TFS, [_export(tree, "tfs", SHARED)]))
+        assert not sidecar.reload(
+            dict(_doc(TFS, [_export(tree, "tfs", SHARED)]), retiredExports=["other"])
+        )
         return sidecar
+
+    @pytest.mark.parametrize("recovery", ["scan", "reload"])
+    def test_transient_rollback_failure_keeps_authorization(
+        self, any_store, tree, monkeypatch, recovery
+    ):
+        other = _export(tree, "other", "/opt/ufm/files/conf/plugins/tfs")
+        original = _doc(TFS, [other])
+        attempted = dict(_doc(TFS, [_export(tree, "tfs", SHARED)]), retiredExports=["other"])
+        sidecar = _plugin(tree, any_store, TFS, exports=[other])
+        assert sidecar.start()
+        claim = sidecar.claims.claim
+        reload = sidecar.mirror.reload
+        failing = False
+
+        def flaky_claim(classifier, **kwargs):
+            if failing:
+                raise ConnectionError("rollback backend unavailable")
+            return claim(classifier, **kwargs)
+
+        def fail_reload(classifier):
+            nonlocal failing
+            failing = True
+            raise RuntimeError("cannot watch new paths")
+
+        monkeypatch.setattr(sidecar.claims, "claim", flaky_claim)
+        monkeypatch.setattr(sidecar.mirror, "reload", fail_reload)
+        assert not sidecar.reload(attempted)
+        assert sorted(_index(any_store).exports) == ["plugin:tfs/tfs"]
+        assert sidecar.mirror._pending_claim_restore is not None
+
+        # Another reload must not replace the pending transaction while the
+        # backend is unavailable, even if the file is otherwise valid.
+        pending = sidecar.mirror._pending_claim_restore
+        assert not sidecar.reload(attempted)
+        assert sidecar.mirror._pending_claim_restore is pending
+        assert sidecar.mirror.apply_claims() is None
+        assert sidecar.mirror._pending_claim_restore is pending
+
+        failing = False
+        monkeypatch.setattr(sidecar.mirror, "reload", reload)
+        if recovery == "scan":
+            # Restoring the original file does not trigger a changed reload.
+            assert not sidecar.reload(original)
+            assert sidecar.mirror.apply_claims()
+            assert sorted(_index(any_store).exports) == ["plugin:tfs/other"]
+        else:
+            assert sidecar.reload(attempted)
+            assert sorted(_index(any_store).exports) == ["plugin:tfs/tfs"]
+        assert sidecar.mirror._pending_claim_restore is None
+        # Temporary retirement permission never leaks into the user's config.
+        assert "tfs" not in sidecar.mirror._declared.retired_exports
+
+    def test_lost_activation_reply_completes_without_claim_rollback(
+        self, any_store, tree, monkeypatch
+    ):
+        other = _export(tree, "other", "/opt/ufm/files/conf/plugins/tfs")
+        sidecar = _plugin(tree, any_store, TFS, exports=[other])
+        assert sidecar.start()
+        record_key = keys.publisher_key(DEPLOYMENT, TFS)
+        put = any_store.put_if_unchanged
+        saved = []
+        rolled_back = []
+        restore = sidecar.mirror._restore_claims
+
+        def restore_claims(attempted):
+            rolled_back.append(attempted)
+            return restore(attempted)
+
+        def lose_reply(key, expected, body, meta, **kwargs):
+            if key == record_key and "tfs" in json.loads(body).get("exports", []) and not saved:
+                assert put(key, expected, body, meta, **kwargs)
+                saved.append(True)
+                raise ConnectionError("activation reply lost")
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", lose_reply)
+        monkeypatch.setattr(sidecar.mirror, "_restore_claims", restore_claims)
+        assert sidecar.reload(_doc(TFS, [other, _export(tree, "tfs", SHARED)]))
+        assert saved == [True]
+        assert rolled_back == []
+        assert sorted(_index(any_store).exports) == ["plugin:tfs/other", "plugin:tfs/tfs"]
+        assert {export.name for export in sidecar.mirror._declared.exports} == {"other", "tfs"}
+        assert sidecar.files("tfs") == ["a.conf"]
+
+    def test_activation_recovery_precedes_claim_rollback_and_original_restart(
+        self, any_store, tree, monkeypatch
+    ):
+        other = _export(tree, "other", "/opt/ufm/files/conf/plugins/tfs")
+        original = _doc(TFS, [other])
+        attempted = dict(_doc(TFS, [_export(tree, "tfs", SHARED)]), retiredExports=["other"])
+        sidecar = _plugin(tree, any_store, TFS, exports=[other])
+        assert sidecar.start()
+        record_key = keys.publisher_key(DEPLOYMENT, TFS)
+        put = any_store.put_if_unchanged
+        get = any_store.get
+        outage = {"saved": False, "unreadable": False}
+
+        def lose_reply(key, expected, body, meta, **kwargs):
+            if (
+                key == record_key
+                and "tfs" in json.loads(body).get("exports", [])
+                and not outage["saved"]
+            ):
+                assert put(key, expected, body, meta, **kwargs)
+                outage.update(saved=True, unreadable=True)
+                raise ConnectionError("activation reply lost")
+            return put(key, expected, body, meta, **kwargs)
+
+        def readback(key):
+            if key == record_key and outage["unreadable"]:
+                raise ConnectionError("activation readback unavailable")
+            return get(key)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", lose_reply)
+        monkeypatch.setattr(any_store, "get", readback)
+        assert not sidecar.reload(attempted)
+        assert sorted(_index(any_store).exports) == ["plugin:tfs/tfs"]
+        assert sidecar.publisher._pending_activation_restore is not None
+        assert sidecar.mirror._pending_claim_restore is not None
+        assert sidecar.mirror.apply_claims() is None
+
+        outage["unreadable"] = False
+        assert not sidecar.reload(original)
+        assert sidecar.mirror.apply_claims()
+        assert sidecar.publisher._pending_activation_restore is None
+        assert sidecar.mirror._pending_claim_restore is None
+        assert sorted(_index(any_store).exports) == ["plugin:tfs/other"]
+        assert PublisherRecord.from_body(any_store.get(record_key)[0], record_key).exports == (
+            "other",
+        )
+        assert _plugin(tree, any_store, TFS, exports=[other]).start()
 
     def test_lost_claim_is_logged_and_shown(self, any_store, tree, caplog):
         sidecar = self._sidecar_that_fails_to_reload(any_store, tree, caplog, True)
@@ -1313,3 +1448,92 @@ class TestCommand:
         monkeypatch.delenv("CLASSIFIER_PATH", raising=False)
         assert index_mod.main(["show"]) == 2
         assert "no deployment ID" in capsys.readouterr().err
+
+
+class TestExplicitRetirementGuard:
+    def test_missing_export_does_not_release_claims(self, any_store, tree):
+        exports = [
+            _export(tree, "pdr", SHARED),
+            _export(tree, "other", "/opt/ufm/files/conf/pdr-only"),
+        ]
+        plugin = _plugin(tree, any_store, PDR, exports=exports)
+        assert plugin.start()
+        before = any_store.get(INDEX_KEY)
+        record = any_store.get(keys.publisher_key(DEPLOYMENT, PDR))
+        assert not plugin.reload(_doc(PDR, exports[1:]))
+        assert any_store.get(INDEX_KEY) == before
+        assert any_store.get(keys.publisher_key(DEPLOYMENT, PDR)) == record
+        assert plugin.files("pdr") == ["a.conf"]
+
+
+@pytest.mark.parametrize("release_claims", [False, True])
+def test_retirement_refusal_before_handoff_and_on_start(any_store, tree, caplog, release_claims):
+    from state_mirror.classifier import RetirementError
+    from state_mirror.upgrade import _check_sharing
+
+    original = _ufm(tree, any_store, exports=[_export(tree, "other", SHARED)])
+    assert original.start()
+    if release_claims:
+        any_store.delete(INDEX_KEY)
+    target = _ufm(tree, any_store)
+    before = any_store.get(INDEX_KEY)
+    with pytest.raises(RetirementError, match="other"):
+        _check_sharing(target.mirror._declared, any_store, None, None, False, "ns/ufm/ufm")
+    assert any_store.get(INDEX_KEY) == before
+    for _ in range(3):
+        assert not target.start()
+    assert caplog.text.count("classifier refused") == 1
+    assert not any(target.state.backend_errors.values())
+    code, _, body = handle_request("/ready", target.state)
+    assert code == 503
+    assert b"retiredExports" in body
+    assert b"other" in body
+
+
+def test_rejected_export_removal_requires_retirement_on_reload_and_restart(any_store, tree):
+    exports = [
+        _export(tree, "pdr", SHARED),
+        _export(tree, "other", "/opt/ufm/files/conf/pdr-only"),
+    ]
+    plugin = _plugin(tree, any_store, exports=exports)
+    assert plugin.start()
+    assert _ufm(tree, any_store).start()
+    plugin.mirror.apply_claims()
+    assert _index(any_store).exports["plugin:pdr/pdr"].state == STATE_REJECTED
+    assert not plugin.reload(_doc(PDR, exports[1:]))
+    assert not _plugin(tree, any_store, exports=exports[1:]).start()
+    assert plugin.reload(dict(_doc(PDR, exports[1:]), retiredExports=["pdr"]))
+
+
+@pytest.mark.parametrize("restart", ["immediate", "shutdown", "kill"])
+def test_lost_reload_claim_reply_restores_original_ownership(any_store, tree, monkeypatch, restart):
+    original = _plugin(tree, any_store)
+    assert original.start()
+    put = any_store.put_if_unchanged
+    lost = []
+
+    def lose_reply(key, *args, **kwargs):
+        if lost and key == INDEX_KEY and restart != "immediate":
+            raise ConnectionError("rollback unavailable")
+        saved = put(key, *args, **kwargs)
+        if saved and key == INDEX_KEY and not lost:
+            lost.append(key)
+            raise ConnectionError("lost claim reply")
+        return saved
+
+    monkeypatch.setattr(any_store, "put_if_unchanged", lose_reply)
+    attempted = [
+        _export(tree, "pdr", SHARED),
+        _export(tree, "other", "/opt/ufm/files/conf/pdr-only"),
+    ]
+    assert not original.reload(_doc(PDR, attempted))
+    assert lost
+    monkeypatch.setattr(any_store, "put_if_unchanged", put)
+    if restart != "immediate":
+        assert "plugin:pdr/other" in _index(any_store).exports
+    if restart == "shutdown":
+        assert original.mirror._final_scan()
+    if restart != "kill":
+        assert sorted(_index(any_store).exports) == ["plugin:pdr/pdr"]
+    assert _plugin(tree, any_store).start()
+    assert sorted(_index(any_store).exports) == ["plugin:pdr/pdr"]

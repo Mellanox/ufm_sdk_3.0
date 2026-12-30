@@ -352,3 +352,35 @@ class TestResetCommand:
     def test_reset_needs_a_claimant(self, monkeypatch, fake_redis):
         monkeypatch.delenv("STATE_MIRROR_CLAIMANT", raising=False)
         assert self._run(monkeypatch, fake_redis, "identity", "--reset") == 2
+
+
+def test_report_update_preserves_helm_bootstrap_retention(store):
+    """Helm reads live keep metadata before deleting omitted bootstrap resources."""
+    annotations = {
+        "helm.sh/resource-policy": "keep",
+        "meta.helm.sh/release-name": "ufm",
+        "meta.helm.sh/release-namespace": "ns",
+    }
+    labels = {"app.kubernetes.io/managed-by": "Helm", inventory.REPORT_LABEL: "true"}
+
+    class ReportApi:
+        def __init__(self):
+            self.report = {
+                "labels": labels.copy(),
+                "annotations": annotations.copy(),
+                "data": {},
+                "binary_data": {},
+            }
+
+        def read_cm(self, name):
+            return self.report
+
+        def write_cm(self, name, **kwargs):
+            self.report = kwargs
+
+    api = ReportApi()
+    for _ in range(2):  # restore and preflight both rewrite the inventory
+        inventory.run(_classifier(), store, report_configmap="report", configmaps=api)
+        assert api.report["annotations"] == annotations
+        assert api.report["labels"] == labels
+        assert inventory.REPORT_KEY in api.report["data"]

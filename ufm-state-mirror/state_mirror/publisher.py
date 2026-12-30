@@ -53,11 +53,12 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
+from uuid import uuid4
 
 from state_mirror import keys, wire
-from state_mirror.classifier import Classifier, Export, Handler
+from state_mirror.classifier import Classifier, Export, Handler, RetirementError
 from state_mirror.handlers.base import MirrorResult, PublishedFile
 from state_mirror.store import Store
 
@@ -80,6 +81,10 @@ _MAX_ATTEMPTS = 10
 
 class PublisherError(wire.WireError):
     """A control object is malformed or belongs to someone else."""
+
+
+class PublisherRetirementError(PublisherError, RetirementError):
+    """A stored publication would be removed without authorization."""
 
 
 def _dumps(payload: dict[str, Any]) -> bytes:
@@ -174,6 +179,11 @@ class Manifest:
     # a legacy manifest whose contents cannot be classified by an importer.
     handlers: Optional[tuple[str, ...]] = None
 
+    # A reload prepared this new export, but no publication has committed.
+    # It can survive an aborted reload or a crash before the first scan. Unlike
+    # an established incomplete export, it has never described stored state.
+    provisional: bool = False
+
     @property
     def published_files(self) -> dict[str, ManifestFile]:
         """What a reader of the export may see: nothing while it is withheld."""
@@ -200,6 +210,8 @@ class Manifest:
                 item["key"] = entry.key
             files[path] = item
         payload: dict[str, Any] = {}
+        if self.provisional:
+            payload["provisional"] = True
         if self.handlers is not None:
             payload["handlers"] = list(self.handlers)
         if self.deleted:
@@ -261,7 +273,19 @@ class Manifest:
         withheld = data.get("withheld", False)
         if not isinstance(withheld, bool):
             raise PublisherError(f"{key}: 'withheld' must be true or false")
+        provisional = data.get("provisional", False)
+        if not isinstance(provisional, bool):
+            raise PublisherError(f"{key}: 'provisional' must be true or false")
+        if provisional and (
+            files
+            or deleted
+            or _int(data, "revision", key) != 0
+            or data.get("complete") is True
+            or data.get("legacy_migrated") is True
+        ):
+            raise PublisherError(f"{key}: a provisional manifest cannot contain published state")
         return Manifest(
+            provisional=provisional,
             deployment_id=_str(data, "deployment_id", key),
             owner=_str(data, "owner", key),
             export=_str(data, "export", key),
@@ -305,19 +329,28 @@ class PublisherRecord:
     started_at: str
     heartbeat_at: str
     state_mirror_version: str
+    # Exports activated by this epoch, registered before their first publish.
+    # None denotes a legacy record without the activation barrier.
+    exports: Optional[tuple[str, ...]] = None
+    # A fresh token on activation/undo prevents an uncertain, delayed CAS from
+    # succeeding after rollback, even if all timestamps fall in the same second.
+    activation_id: str = ""
 
     def to_body(self) -> bytes:
-        return _dumps(
-            {
-                "schema_version": PUBLISHER_SCHEMA_VERSION,
-                "epoch": self.epoch,
-                "claimant": self.claimant,
-                "pod_uid": self.pod_uid,
-                "started_at": self.started_at,
-                "heartbeat_at": self.heartbeat_at,
-                "state_mirror_version": self.state_mirror_version,
-            }
-        )
+        payload = {
+            "schema_version": PUBLISHER_SCHEMA_VERSION,
+            "epoch": self.epoch,
+            "claimant": self.claimant,
+            "pod_uid": self.pod_uid,
+            "started_at": self.started_at,
+            "heartbeat_at": self.heartbeat_at,
+            "state_mirror_version": self.state_mirror_version,
+        }
+        if self.exports is not None:
+            payload["exports"] = list(self.exports)
+        if self.activation_id:
+            payload["activation_id"] = self.activation_id
+        return _dumps(payload)
 
     @staticmethod
     def from_body(raw: bytes, key: str) -> "PublisherRecord":
@@ -329,6 +362,8 @@ class PublisherRecord:
             started_at=data.get("started_at") or "",
             heartbeat_at=data.get("heartbeat_at") or "",
             state_mirror_version=data.get("state_mirror_version") or "unknown",
+            exports=_key_list(data.get("exports"), key, "exports"),
+            activation_id=_str(data, "activation_id", key) if "activation_id" in data else "",
         )
 
 
@@ -581,6 +616,7 @@ class Publisher:
             name: _legacy_members(state.export) for name, state in self._exports.items()
         }
         self._entries = list(classifier.entries)
+        self._retired_exports = classifier.retired_exports
         for state in self._exports.values():
             state.member_paths = _member_paths(classifier, state.export.name)
         # A classifier without exports (imports only). The publisher then only
@@ -595,6 +631,11 @@ class Publisher:
         self.fenced = False
         self._record: Optional[PublisherRecord] = None
         self._record_stored: Optional[tuple[bytes, wire.Meta]] = None
+        # Previous, attempted and rollback records survive an unavailable
+        # readback. Claims and later writes must reconcile this transaction first.
+        self._pending_activation_restore: Optional[
+            tuple[PublisherRecord, PublisherRecord, PublisherRecord]
+        ] = None
         # Bodies to delete: backend key -> monotonic time from which it may go.
         self._garbage: dict[str, float] = {}
 
@@ -628,6 +669,8 @@ class Publisher:
                 else "nothing to retire",
             )
             return
+        # A smaller or older classifier cannot declare missing exports empty.
+        self._validate_left(left)
         # The manifest of a removed export counts too: it is written once more,
         # and its epoch must not go down.
         highest = max(
@@ -636,6 +679,10 @@ class Publisher:
             default=0,
         )
         epoch = self._take_epoch(highest)
+        # A reload may have registered another export after our first snapshot.
+        # The record CAS validated its retirement; include its manifest in the
+        # epoch stamp so an already in-flight old commit cannot publish it later.
+        left = self._find_left()
         for name, state in self._exports.items():
             # No record yet (a first start, or a manifest from before the
             # record): restore ran with this classifier just before.
@@ -650,7 +697,9 @@ class Publisher:
             # export that this one no longer has, and nothing would undo it.
             state.withheld = manifest.withheld
             state.member_paths = frozenset(manifest.deleted)
-            self._stamp_manifest(state, manifest, epoch)
+            self._stamp_manifest(
+                state, manifest, epoch, provisional=manifest.provisional, retiring=True
+            )
             if self._retire(name, state):
                 retired[name] = state
         self._retired = retired
@@ -661,6 +710,49 @@ class Publisher:
             epoch,
             len(self._exports),
         )
+
+    def _validate_left(self, left) -> None:
+        self._require_retirement(
+            name
+            for name, (_state, manifest) in left.items()
+            if not manifest.provisional and (manifest.files or not manifest.complete)
+        )
+
+    def _validate_holder(self, holder, left=None) -> None:
+        self._require_retirement(set(holder.exports or ()) - set(self._exports))
+        if holder.exports is None:
+            # A legacy writer has no activation barrier. Its prepared
+            # exports cannot be assumed abandoned while it can publish.
+            self._require_retirement(
+                name
+                for name, (_state, manifest) in (
+                    self._find_left() if left is None else left
+                ).items()
+                if manifest.provisional
+            )
+
+    def validate_retirement(self) -> None:
+        """Read-only preflight. Startup repeats these checks during takeover."""
+        left = self._find_left()
+        self._validate_left(left)
+        stored = self._store.get(self._record_key)
+        if stored is not None:
+            wire.verify_identity(stored[1], self._record_key, self.identity)
+            holder = PublisherRecord.from_body(stored[0], self._record_key)
+            self._validate_holder(holder, left)
+
+    def _require_retirement(self, names, classifier=None) -> None:
+        allowed = set(
+            classifier.retired_exports if classifier is not None else self._retired_exports
+        )
+        missing = sorted(set(names) - allowed - self._rejected)
+        if missing:
+            raise PublisherRetirementError(
+                "export(s) "
+                + ", ".join(missing)
+                + " are absent from this classifier; preserve them or explicitly name them "
+                "in retiredExports to retire them and empty subscriber views"
+            )
 
     def _drop_uncovered(self, state: _ExportState) -> None:
         """Take out of the file list what no member of the export covers.
@@ -779,7 +871,12 @@ class Publisher:
             previous = 0
             if stored is not None:
                 wire.verify_identity(stored[1], self._record_key, self.identity)
-                previous = PublisherRecord.from_body(stored[0], self._record_key).epoch
+                holder = PublisherRecord.from_body(stored[0], self._record_key)
+                previous = holder.epoch
+                # Activation and takeover CAS the same record. If the live pod
+                # activated an export after our manifest reads, refuse before
+                # fencing it; if takeover wins, activation must fail instead.
+                self._validate_holder(holder)
             now = wire.utcnow_iso()
             record = PublisherRecord(
                 epoch=max(previous, at_least) + 1,
@@ -788,6 +885,7 @@ class Publisher:
                 started_at=now,
                 heartbeat_at=now,
                 state_mirror_version=self._written_by,
+                exports=tuple(sorted(self._exports)),
             )
             written = self._put_control(
                 self._record_key, stored, record.to_body(), PUBLISHER_HANDLER
@@ -798,6 +896,91 @@ class Publisher:
             log.info("publisher record changed while taking the epoch; reading it again")
         raise PublisherError(f"{self._record_key}: could not take an epoch, record keeps changing")
 
+    def _activate_exports(self, names: set[str]) -> None:
+        """Register a reload before activation, serialized against epoch takeover."""
+        self.reconcile_activation()
+        # A heartbeat may have reached the store without its reply. Refresh
+        # the CAS input for removals as well as additions.
+        if self._check_fence():
+            raise PublisherError("a newer publisher took the epoch before export activation")
+        for _attempt in range(_MAX_ATTEMPTS):
+            record = replace(self._record, exports=tuple(sorted(names)), activation_id=uuid4().hex)
+            try:
+                written = self._put_control(
+                    self._record_key, self._record_stored, record.to_body(), PUBLISHER_HANDLER
+                )
+            except Exception:
+                previous = PublisherRecord.from_body(self._record_stored[0], self._record_key)
+                rollback = replace(previous, activation_id=uuid4().hex)
+                self._pending_activation_restore = previous, record, rollback
+                if self.reconcile_activation(complete=True):
+                    return
+                raise
+            if written is not None:
+                self._record, self._record_stored = record, written
+                return
+            if self._check_fence():
+                raise PublisherError("a newer publisher took the epoch before export activation")
+        raise PublisherError(
+            f"{self._record_key}: could not activate exports, record keeps changing"
+        )
+
+    def reconcile_activation(self, complete: bool = False) -> bool:
+        """Confirm an uncertain activation or undo it before rolling claims back.
+
+        Only the still-running reload may complete activation. Later callers
+        retain the old classifier and CAS-undo its registration instead. A total
+        backend outage keeps this pending; it is never reported as rolled back.
+        """
+        if self._pending_activation_restore is None:
+            return False
+        previous, attempted, rollback = self._pending_activation_restore
+        undo_error = None
+        for _attempt in range(_MAX_ATTEMPTS):
+            stored = _read(self._store, self._record_key)
+            if stored is None:
+                raise PublisherError("publisher record disappeared during activation readback")
+            wire.verify_identity(stored[1], self._record_key, self.identity)
+            current = PublisherRecord.from_body(stored[0], self._record_key)
+            if current.epoch > previous.epoch:
+                self._pending_activation_restore = None
+                self._check_fence(stored)
+                raise PublisherError("a newer publisher took the epoch during activation readback")
+            if stored[0] == rollback.to_body() or (complete and stored[0] == attempted.to_body()):
+                self._record, self._record_stored = current, stored
+                self._pending_activation_restore = None
+                return stored[0] == attempted.to_body()
+            # Ignore only heartbeat drift. Epoch, pod, exports and activation
+            # token must still match before undoing the uncertain write.
+            if (
+                current != replace(previous, heartbeat_at=current.heartbeat_at)
+                and current != attempted
+            ):
+                self.fenced = True
+                if self._on_fenced is not None:
+                    self._on_fenced(current.epoch, current.pod_uid)
+                log.error("publisher fenced after unexpected activation readback")
+
+                raise PublisherError(
+                    "publisher record changed unexpectedly during activation readback"
+                )
+            if undo_error is not None:
+                # One confirmation read is enough; leave uncertain undo work
+                # pending rather than repeatedly issuing failing writes.
+                raise undo_error
+            try:
+                written = self._put_control(
+                    self._record_key, stored, rollback.to_body(), PUBLISHER_HANDLER
+                )
+            except Exception as exc:
+                undo_error = exc
+                continue
+            if written is not None:
+                self._record, self._record_stored = rollback, written
+                self._pending_activation_restore = None
+                return False
+        raise PublisherError("could not reconcile activation: publisher record keeps changing")
+
     def _stamp_manifest(
         self,
         state: _ExportState,
@@ -805,6 +988,8 @@ class Publisher:
         epoch: int,
         restored: Optional[set[str]] = None,
         replace_restored: bool = False,
+        provisional: bool = False,
+        retiring: bool = False,
     ) -> None:
         """Rewrite the manifest with ``epoch``; same files, same revision.
 
@@ -818,6 +1003,16 @@ class Publisher:
         manifest write.
         """
         for _attempt in range(_MAX_ATTEMPTS):
+            # A prepared export can become established after the startup read.
+            # Revalidate on every CAS retry before a smaller classifier stamps
+            # or retires state published by the previous pod in that window.
+            if (
+                retiring
+                and manifest is not None
+                and not manifest.provisional
+                and (manifest.files or not manifest.complete)
+            ):
+                self._require_retirement((state.export.name,))
             if manifest is not None and manifest.epoch > epoch:
                 raise PublisherError(
                     f"{state.manifest_key}: written with epoch {manifest.epoch} by a newer "
@@ -832,7 +1027,14 @@ class Publisher:
                 state.complete = manifest.complete
             if restored is not None and (replace_restored or state.restored is None):
                 state.restored = set(restored)
-            body = self._manifest(state, epoch, state.revision).to_body()
+            # Only a newly created, never-published reload manifest may carry
+            # this mark. A CAS collision can reveal an established manifest;
+            # never relabel that manifest as provisional, even if it is empty.
+            prepared = self._manifest(state, epoch, state.revision)
+            body = replace(
+                prepared,
+                provisional=provisional and (manifest is None or manifest.provisional),
+            ).to_body()
             written = self._put_control(state.manifest_key, state.stored, body, MANIFEST_HANDLER)
             if written is not None:
                 state.stored = written
@@ -854,9 +1056,10 @@ class Publisher:
         caller with a liveness deadline can show that the reload is still moving.
 
         A new export gets its manifest stamped with the current epoch before
-        anything is published to it. This is the only step that can fail, and it
-        runs first: on a failure the publisher is unchanged and the caller keeps
-        the previous classifier.
+        anything is published to it. The prepared export set is then registered
+        in the publisher record before activation, serializing it with takeover.
+        Both operations can fail; they run before changing the active exports,
+        so the caller keeps the previous classifier on failure.
 
         Files that the new classifier no longer names leave the manifest with the
         next write, so subscribers stop seeing them. Their bodies stay in the
@@ -866,12 +1069,16 @@ class Publisher:
         :meth:`set_rejected`) keeps its file list: its manifest is written with
         ``withheld``, so readers see no files and restore still finds them.
         """
+        self.reconcile_activation()
+        if self.fenced:
+            raise PublisherError("a fenced publisher cannot reload its exports")
         if classifier.identity != self.identity:
             raise PublisherError(
                 f"a reload cannot change the deployment or the owner "
                 f"({self.identity} to {classifier.identity})"
             )
         wanted = {export.name: export for export in classifier.exports}
+        self._require_retirement(set(self._exports) - set(wanted), classifier)
         if self.retire_only and wanted:
             raise PublisherError(
                 "this publisher was started without exports; restart the pod to publish exports"
@@ -908,11 +1115,15 @@ class Publisher:
                     self.epoch,
                     restored=set() if new else None,
                     replace_restored=new,
+                    provisional=True,
                 )
                 self._take_restore_record(name, state)
             added[name] = state
             if progress is not None:
                 progress()
+
+        if self.started and set(wanted) != set(self._exports):
+            self._activate_exports(set(wanted))
 
         removed = [name for name in self._exports if name not in wanted]
         for name in removed:
@@ -939,6 +1150,7 @@ class Publisher:
             self._narrow(state, wanted[name])
             self._exports[name] = state
         self._entries = list(classifier.entries)
+        self._retired_exports = classifier.retired_exports
         for name, state in sorted(self._exports.items()):
             if self._not_restored(name, state) and state.unmigrated:
                 log.warning(
@@ -1415,6 +1627,10 @@ class Publisher:
 
     def commit(self) -> MirrorResult:
         """Write the manifest of every export whose file list changed."""
+        try:
+            self.reconcile_activation()
+        except Exception as exc:
+            return MirrorResult(failures=(exc,))
         writes = 0
         failures: list[BaseException] = []
         for state in [*self._exports.values(), *self._retired.values()]:
@@ -1516,13 +1732,15 @@ class Publisher:
 
     def can_flush(self) -> bool:
         """Confirm the epoch before writing even the first body on shutdown."""
+        self.reconcile_activation()
         return self.started and not self.fenced and not self._check_fence()
 
-    def _check_fence(self) -> bool:
+    def _check_fence(self, stored: Optional[tuple[bytes, wire.Meta]] = None) -> bool:
         """Read the publisher record; fence this publisher if a newer one holds it."""
         if self.retire_only and self._record is None:
             return False
-        stored = _read(self._store, self._record_key)
+        if stored is None:
+            stored = _read(self._store, self._record_key)
         if stored is None:
             return False
         record = PublisherRecord.from_body(stored[0], self._record_key)
@@ -1564,8 +1782,9 @@ class Publisher:
         """
         if self.fenced or not self.started or self._record is None:
             return MirrorResult()
-        self._record.heartbeat_at = wire.utcnow_iso()
         try:
+            self.reconcile_activation()
+            self._record.heartbeat_at = wire.utcnow_iso()
             written = self._put_control(
                 self._record_key, self._record_stored, self._record.to_body(), PUBLISHER_HANDLER
             )

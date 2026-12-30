@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
@@ -1284,3 +1285,573 @@ class TestEntriesClassifierHasNoPublisher:
         assert sorted(fake_redis.store) == ["ufm:state:a", "ufm:state:a:meta"]
         assert state.publisher_epoch == 0
         assert state.export_revisions == {}
+
+
+class TestPreparedReloadManifests:
+    """An aborted reload must not establish exports that it never published."""
+
+    @staticmethod
+    def classifier(root, *names):
+        return Classifier.from_dict(
+            {
+                "schemaVersion": 2,
+                "deploymentId": "fabric-a",
+                "owner": "ufm",
+                "exports": [
+                    {
+                        "name": name,
+                        "root": str(root / name),
+                        "sharedRoot": f"/opt/ufm/files/{name}",
+                        "members": [{"path": "a.conf", "handler": "blob"}],
+                    }
+                    for name in names
+                ],
+            }
+        )
+
+    @staticmethod
+    def publisher(classifier, store):
+        return Publisher(classifier, store, ufm_version=UFM_VERSION, written_by=WRITTEN_BY)
+
+    def fail_second_add(self, publisher, monkeypatch):
+        load = publisher._load
+
+        def failed_load(state):
+            if state.export.name == "b":
+                raise wire.WireError("backend unavailable while preparing b")
+            return load(state)
+
+        monkeypatch.setattr(publisher, "_load", failed_load)
+
+    def test_partial_reload_can_restart_original_classifier(self, any_store, tmp_path, monkeypatch):
+        original = self.classifier(tmp_path, "conf")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        self.fail_second_add(publisher, monkeypatch)
+        with pytest.raises(wire.WireError, match="preparing b"):
+            publisher.reconfigure(self.classifier(tmp_path, "conf", "a", "b"))
+        prepared = read_manifest(any_store, UFM, "a")
+        assert prepared.provisional
+        assert not prepared.complete
+        assert not prepared.files
+        assert set(publisher._exports) == {"conf"}
+
+        replacement = self.publisher(original, any_store)
+        replacement.start()
+        # Even a crash before the retirement write must permit another restart.
+        assert read_manifest(any_store, UFM, "a").provisional
+        replacement = self.publisher(original, any_store)
+        replacement.start()
+        assert replacement.commit().succeeded
+        retired = read_manifest(any_store, UFM, "a")
+        assert retired.complete
+        assert not retired.provisional
+        assert not retired.files
+
+    def test_successful_publication_establishes_even_empty_incomplete_export(
+        self, any_store, tmp_path
+    ):
+        original = self.classifier(tmp_path, "conf")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        publisher.reconfigure(self.classifier(tmp_path, "conf", "a"))
+        assert read_manifest(any_store, UFM, "a").provisional
+        publisher._exports["a"].dirty = True
+        assert publisher.commit().succeeded
+        established = read_manifest(any_store, UFM, "a")
+        assert not established.provisional
+        assert not established.complete
+        assert not established.files
+        with pytest.raises(PublisherError, match="retiredExports"):
+            self.publisher(original, any_store).start()
+
+    def test_start_with_added_export_establishes_its_manifest(self, any_store, tmp_path):
+        original = self.classifier(tmp_path, "conf")
+        expanded = self.classifier(tmp_path, "conf", "a")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        publisher.reconfigure(expanded)
+        self.publisher(expanded, any_store).start()
+        assert not read_manifest(any_store, UFM, "a").provisional
+        with pytest.raises(PublisherError, match="retiredExports"):
+            self.publisher(original, any_store).start()
+
+    def test_start_rechecks_retirement_when_provisional_manifest_is_published(
+        self, any_store, tmp_path, monkeypatch
+    ):
+        original = self.classifier(tmp_path, "conf")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        publisher.reconfigure(self.classifier(tmp_path, "conf", "a"))
+        assert read_manifest(any_store, UFM, "a").provisional
+
+        replacement = self.publisher(original, any_store)
+        record_before = any_store.get(RECORD_KEY)
+        take_epoch = replacement._take_epoch
+        established = []
+
+        def publish_before_taking_epoch(highest):
+            # The replacement has read the provisional manifest and passed
+            # its retirement check, but the current publisher still owns the
+            # epoch and may finish its first publication before being fenced.
+            publisher._exports["a"].dirty = True
+            assert publisher.commit().succeeded
+            established.append(read_manifest(any_store, UFM, "a"))
+            assert not established[0].provisional
+            assert not established[0].complete
+            return take_epoch(highest)
+
+        monkeypatch.setattr(replacement, "_take_epoch", publish_before_taking_epoch)
+        with pytest.raises(PublisherError, match="retiredExports"):
+            replacement.start()
+        assert read_manifest(any_store, UFM, "a") == established[0]
+        assert any_store.get(RECORD_KEY) == record_before
+        assert publisher.can_flush()
+        assert not publisher.fenced
+        # The live publisher must still be able to save after refusal.
+        publisher._exports["a"].dirty = True
+        assert publisher.commit().succeeded
+        assert read_manifest(any_store, UFM, "a").revision == established[0].revision + 1
+
+    def test_reload_registration_wins_stale_takeover_cas(self, any_store, tmp_path, monkeypatch):
+        original = self.classifier(tmp_path, "conf")
+        expanded = self.classifier(tmp_path, "conf", "a")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        replacement = self.publisher(original, any_store)
+        put = any_store.put_if_unchanged
+        registrations = []
+
+        def reload_before_takeover(key, expected, body, meta, **kwargs):
+            if (
+                key == RECORD_KEY
+                and json.loads(body)["epoch"] > publisher.epoch
+                and not registrations
+            ):
+                registrations.append(True)
+                publisher.reconfigure(expanded)
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", reload_before_takeover)
+        with pytest.raises(PublisherError, match="retiredExports"):
+            replacement.start()
+        assert registrations == [True]
+        record = PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY)
+        assert record.epoch == publisher.epoch
+        assert set(record.exports) == {"conf", "a"}
+        assert publisher.can_flush()
+        publisher._exports["a"].dirty = True
+        assert publisher.commit().succeeded
+        assert read_manifest(any_store, UFM, "a").revision == 1
+
+    def test_takeover_wins_reload_registration_cas(self, any_store, tmp_path, monkeypatch):
+        original = self.classifier(tmp_path, "conf")
+        expanded = self.classifier(tmp_path, "conf", "a")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        replacement = self.publisher(original, any_store)
+        put = any_store.put_if_unchanged
+        takeovers = []
+
+        def takeover_before_registration(key, expected, body, meta, **kwargs):
+            if key == RECORD_KEY:
+                payload = json.loads(body)
+                if (
+                    payload["epoch"] == publisher.epoch
+                    and "a" in payload.get("exports", [])
+                    and not takeovers
+                ):
+                    takeovers.append(True)
+                    replacement.start()
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", takeover_before_registration)
+        with pytest.raises(PublisherError):
+            publisher.reconfigure(expanded)
+        assert takeovers == [True]
+        assert publisher.fenced
+        assert set(publisher._exports) == {"conf"}
+        assert not publisher.can_flush()
+        assert replacement.can_flush()
+        replacement._exports["conf"].dirty = True
+        assert replacement.commit().succeeded
+        assert read_manifest(any_store, UFM, "conf").epoch == replacement.epoch
+
+    def test_takeover_retires_export_registered_after_manifest_snapshot(
+        self, any_store, tmp_path, monkeypatch
+    ):
+        original = self.classifier(tmp_path, "conf")
+        expanded = self.classifier(tmp_path, "conf", "a")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        retiring = replace(original, retired_exports=("a",))
+        replacement = self.publisher(retiring, any_store)
+        take_epoch = replacement._take_epoch
+        pending = []
+
+        def activate_after_manifest_snapshot(highest):
+            # start() already enumerated omitted manifests. Add an export and
+            # pause its first commit just after the live writer's fence check.
+            publisher.reconfigure(expanded)
+            state = publisher._exports["a"]
+            state.dirty = True
+            assert state.unconfirmed
+            assert not publisher._check_fence()
+            state.unconfirmed = False
+            pending.append(state)
+            return take_epoch(highest)
+
+        monkeypatch.setattr(replacement, "_take_epoch", activate_after_manifest_snapshot)
+        replacement.start()
+        assert set(replacement._retired) == {"a"}
+        # Resume the old commit after takeover. The refreshed omitted-manifest
+        # stamp must reject this write even though its fence check passed.
+        assert not publisher._commit_export(pending[0])
+        assert publisher.fenced
+        assert replacement.commit().succeeded
+        retired = read_manifest(any_store, UFM, "a")
+        assert retired.epoch == replacement.epoch
+        assert retired.complete
+        assert not retired.files
+        assert not retired.provisional
+
+    def test_quiescent_upgrade_accepts_retained_legacy_record(self, any_store, tmp_path):
+        original = self.classifier(tmp_path, "conf")
+        legacy = self.publisher(original, any_store)
+        legacy.start()
+        body, meta = any_store.get(RECORD_KEY)
+        payload = json.loads(body)
+        payload.pop("exports")
+        legacy_body = json.dumps(payload).encode()
+        any_store.put(
+            RECORD_KEY,
+            legacy_body,
+            wire.build_meta(legacy_body, meta.handler, UFM_VERSION, WRITTEN_BY, identity=UFM),
+        )
+
+        # The upgrade hook has ended the old pods: no legacy writes overlap
+        # takeover. Retaining their record must not require manual deletion.
+        replacement = self.publisher(original, any_store)
+        replacement.start()
+        assert replacement.epoch > legacy.epoch
+        assert replacement.can_flush()
+        replacement._exports["conf"].dirty = True
+        assert replacement.commit().succeeded
+        assert read_manifest(any_store, UFM, "conf").epoch == replacement.epoch
+
+    def test_failed_registration_does_not_activate_export(self, any_store, tmp_path, monkeypatch):
+        original = self.classifier(tmp_path, "conf")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        record_before = any_store.get(RECORD_KEY)
+        put = any_store.put_if_unchanged
+
+        def fail_registration(key, expected, body, meta, **kwargs):
+            if key == RECORD_KEY and "a" in json.loads(body).get("exports", []):
+                raise ConnectionError("cannot register active exports")
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", fail_registration)
+        with pytest.raises(ConnectionError, match="cannot register"):
+            publisher.reconfigure(self.classifier(tmp_path, "conf", "a"))
+        restored = PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY)
+        previous = PublisherRecord.from_body(record_before[0], RECORD_KEY)
+        assert restored.exports == previous.exports
+        assert restored.epoch == previous.epoch
+        assert restored.activation_id != previous.activation_id
+        assert set(publisher._exports) == {"conf"}
+        assert read_manifest(any_store, UFM, "a").provisional
+        assert publisher.can_flush()
+        self.publisher(original, any_store).start()
+
+    @pytest.mark.parametrize("newer_epoch", [False, True])
+    def test_cas_collision_never_marks_existing_manifest_provisional(
+        self, any_store, tmp_path, monkeypatch, newer_epoch
+    ):
+        original = self.classifier(tmp_path, "conf")
+        publisher = self.publisher(original, any_store)
+        publisher.start()
+        self.fail_second_add(publisher, monkeypatch)
+        put = any_store.put_if_unchanged
+        added_key = keys.manifest_key("fabric-a", "ufm", "a")
+        raced = []
+
+        def racing_put(key, expected, body, meta, **kwargs):
+            if key == added_key and expected is None and not raced:
+                payload = json.loads(body)
+                payload.pop("provisional")
+                payload["epoch"] += int(newer_epoch)
+                other_body = json.dumps(payload).encode()
+                other_meta = wire.build_meta(
+                    other_body, meta.handler, UFM_VERSION, WRITTEN_BY, identity=UFM
+                )
+                assert put(key, None, other_body, other_meta)
+                raced.append(any_store.get(key))
+                return False
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", racing_put)
+        with pytest.raises(PublisherError if newer_epoch else wire.WireError):
+            publisher.reconfigure(self.classifier(tmp_path, "conf", "a", "b"))
+        assert not read_manifest(any_store, UFM, "a").provisional
+        if newer_epoch:
+            assert any_store.get(added_key) == raced[0]
+        with pytest.raises(PublisherError, match="retiredExports"):
+            self.publisher(original, any_store).start()
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"provisional": "true"},
+            {"revision": 1},
+            {"complete": True},
+            {"deleted": ["a.conf"]},
+            {"legacy_migrated": True},
+            {"files": {"a.conf": {"hash": "abc", "size": 1, "mode": 420, "revision": 1}}},
+        ],
+    )
+    def test_provisional_marker_cannot_hide_published_state(self, change):
+        body = Manifest("fabric-a", "ufm", "a", 1, 0, "prefix:", WRITTEN_BY).to_body()
+        payload = dict(json.loads(body), provisional=True)
+        payload.update(change)
+        with pytest.raises(PublisherError, match="provisional"):
+            Manifest.from_body(json.dumps(payload).encode(), "manifest-key")
+
+
+class TestPublisherRecordExports:
+    def test_legacy_record_has_unknown_exports(self):
+        record = PublisherRecord(1, "claimant", "pod", "start", "beat", WRITTEN_BY)
+        assert "exports" not in json.loads(record.to_body())
+        assert PublisherRecord.from_body(record.to_body(), RECORD_KEY).exports is None
+
+    def test_known_exports_round_trip_and_empty_set_stays_known(self):
+        for exports in ((), ("conf", "a")):
+            record = PublisherRecord(1, "claimant", "pod", "start", "beat", WRITTEN_BY, exports)
+            assert json.loads(record.to_body())["exports"] == list(exports)
+            assert PublisherRecord.from_body(record.to_body(), RECORD_KEY).exports == exports
+
+    @pytest.mark.parametrize("exports", ["conf", [""], [1], {}])
+    def test_invalid_export_names_refuse_record(self, exports):
+        body = json.loads(PublisherRecord(1, "c", "p", "s", "b", "w").to_body())
+        body["exports"] = exports
+        with pytest.raises(PublisherError, match="exports"):
+            PublisherRecord.from_body(json.dumps(body).encode(), RECORD_KEY)
+
+
+class TestUncertainActivation:
+    @pytest.fixture
+    def activation(self, any_store, tmp_path):
+        original = TestPreparedReloadManifests.classifier(tmp_path, "conf")
+        expanded = TestPreparedReloadManifests.classifier(tmp_path, "conf", "a")
+        publisher = TestPreparedReloadManifests.publisher(original, any_store)
+        publisher.start()
+        return original, expanded, publisher
+
+    @staticmethod
+    def lose_activation_reply(store, monkeypatch, *, unreadable=False):
+        put = store.put_if_unchanged
+        get = store.get
+        outage = {"unreadable": False, "saved": False}
+
+        def uncertain_put(key, expected, body, meta, **kwargs):
+            if (
+                key == RECORD_KEY
+                and "a" in json.loads(body).get("exports", [])
+                and not outage["saved"]
+            ):
+                assert put(key, expected, body, meta, **kwargs)
+                outage["saved"] = True
+                outage["unreadable"] = unreadable
+                raise ConnectionError("activation reply lost")
+            return put(key, expected, body, meta, **kwargs)
+
+        def uncertain_get(key):
+            if key == RECORD_KEY and outage["unreadable"]:
+                raise ConnectionError("activation readback unavailable")
+            return get(key)
+
+        monkeypatch.setattr(store, "put_if_unchanged", uncertain_put)
+        monkeypatch.setattr(store, "get", uncertain_get)
+        return outage
+
+    @pytest.mark.parametrize(
+        "operation", ["commit", "heartbeat", "can_flush", "reconfigure", "_activate_exports"]
+    )
+    def test_pending_activation_blocks_writes(self, any_store, activation, monkeypatch, operation):
+        original, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        writes = []
+        monkeypatch.setattr(
+            any_store, "put_if_unchanged", lambda *args, **kwargs: writes.append(args)
+        )
+        call = getattr(publisher, operation)
+        if operation in ("commit", "heartbeat"):
+            assert isinstance(call().failures[0], ConnectionError)
+        else:
+            args = {"reconfigure": (original,), "_activate_exports": ({"other"},)}
+            with pytest.raises(ConnectionError):
+                call(*args.get(operation, ()))
+        assert outage["unreadable"]
+        assert publisher._pending_activation_restore
+        assert not writes
+
+    def test_unexpected_same_epoch_fences(self, any_store, activation, monkeypatch):
+        _, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        outage["unreadable"] = False
+        stored = any_store.get(RECORD_KEY)
+        changed = replace(PublisherRecord.from_body(stored[0], RECORD_KEY), pod_uid="other")
+        assert publisher._put_control(RECORD_KEY, stored, changed.to_body(), stored[1].handler)
+        fenced = []
+        publisher._on_fenced = lambda epoch, uid: fenced.append((epoch, uid))
+        with pytest.raises(PublisherError, match="unexpectedly"):
+            publisher.reconcile_activation()
+        assert publisher.fenced
+        assert fenced == [(changed.epoch, "other")]
+
+    def test_saved_registration_with_lost_reply_completes(self, any_store, activation, monkeypatch):
+        _original, expanded, publisher = activation
+        self.lose_activation_reply(any_store, monkeypatch)
+        publisher.reconfigure(expanded)
+        assert set(publisher._exports) == {"conf", "a"}
+        record = PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY)
+        assert set(record.exports) == {"conf", "a"}
+        assert publisher._pending_activation_restore is None
+        publisher._exports["a"].dirty = True
+        assert publisher.commit().succeeded
+        assert not read_manifest(any_store, UFM, "a").provisional
+
+    def test_unavailable_readback_is_undone_before_restart(
+        self, any_store, activation, monkeypatch
+    ):
+        original, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        assert publisher._pending_activation_restore is not None
+        assert set(publisher._exports) == {"conf"}
+        outage["unreadable"] = False
+        publisher.reconcile_activation()
+        record = PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY)
+        assert record.exports == ("conf",)
+        assert publisher._pending_activation_restore is None
+        assert read_manifest(any_store, UFM, "a").provisional
+        TestPreparedReloadManifests.publisher(original, any_store).start()
+
+    def test_undo_with_lost_reply_is_confirmed(self, any_store, activation, monkeypatch):
+        _original, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        outage["unreadable"] = False
+        put = any_store.put_if_unchanged
+        lost_undo = []
+
+        def lose_undo_reply(key, expected, body, meta, **kwargs):
+            if key == RECORD_KEY and json.loads(body).get("exports") == ["conf"] and not lost_undo:
+                assert put(key, expected, body, meta, **kwargs)
+                lost_undo.append(True)
+                raise ConnectionError("undo reply lost")
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", lose_undo_reply)
+        publisher.reconcile_activation()
+        assert lost_undo == [True]
+        assert publisher._pending_activation_restore is None
+        assert PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY).exports == (
+            "conf",
+        )
+
+    def test_newer_publisher_is_preserved_during_reconciliation(
+        self, any_store, activation, monkeypatch
+    ):
+        _original, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        outage["unreadable"] = False
+        replacement = TestPreparedReloadManifests.publisher(expanded, any_store)
+        replacement.start()
+        newer = any_store.get(RECORD_KEY)
+        with pytest.raises(PublisherError):
+            publisher.reconcile_activation()
+        assert publisher.fenced
+        assert any_store.get(RECORD_KEY) == newer
+        assert replacement.can_flush()
+
+    def test_lost_heartbeat_then_failed_removal_recovers(self, any_store, activation, monkeypatch):
+        original, expanded, publisher = activation
+        publisher.reconfigure(expanded)
+        put = any_store.put_if_unchanged
+        faults = ["lost", "refused"]
+
+        def faulty(key, *args, **kwargs):
+            if key == RECORD_KEY and faults:
+                if faults.pop(0) == "lost":
+                    assert put(key, *args, **kwargs)
+                raise ConnectionError("uncertain write")
+            return put(key, *args, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", faulty)
+        monkeypatch.setattr(wire, "utcnow_iso", lambda: "2026-12-29T09:00:00Z")
+        assert not publisher.heartbeat().succeeded
+        retiring = replace(original, retired_exports=("a",))
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(retiring)
+        assert not faults
+        assert publisher.heartbeat().succeeded
+        assert publisher.can_flush()
+        publisher.reconfigure(retiring)
+        assert PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY).exports == (
+            "conf",
+        )
+
+    def test_unexpected_same_epoch_record_is_not_overwritten(
+        self, any_store, activation, monkeypatch
+    ):
+        _original, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        outage["unreadable"] = False
+        body, meta = any_store.get(RECORD_KEY)
+        unexpected = replace(PublisherRecord.from_body(body, RECORD_KEY), pod_uid="another-pod")
+        other_body = unexpected.to_body()
+        any_store.put(
+            RECORD_KEY,
+            other_body,
+            wire.build_meta(other_body, meta.handler, UFM_VERSION, WRITTEN_BY, identity=UFM),
+        )
+        saved = any_store.get(RECORD_KEY)
+        with pytest.raises(PublisherError):
+            publisher.reconcile_activation()
+        assert any_store.get(RECORD_KEY) == saved
+
+    def test_rollback_nonce_rejects_delayed_original_registration(
+        self, any_store, activation, monkeypatch
+    ):
+        original, expanded, publisher = activation
+        put = any_store.put_if_unchanged
+        delayed = []
+
+        def delay_registration(key, expected, body, meta, **kwargs):
+            if key == RECORD_KEY and "a" in json.loads(body).get("exports", []):
+                delayed.append((key, expected, body, meta, kwargs))
+                raise ConnectionError("registration delivery is delayed")
+            return put(key, expected, body, meta, **kwargs)
+
+        monkeypatch.setattr(any_store, "put_if_unchanged", delay_registration)
+        with pytest.raises(ConnectionError, match="delayed"):
+            publisher.reconfigure(expanded)
+        assert len(delayed) == 1
+        key, expected, body, meta, kwargs = delayed[0]
+        assert not put(key, expected, body, meta, **kwargs)
+        assert PublisherRecord.from_body(any_store.get(RECORD_KEY)[0], RECORD_KEY).exports == (
+            "conf",
+        )
+        assert publisher._pending_activation_restore is None
+        TestPreparedReloadManifests.publisher(original, any_store).start()

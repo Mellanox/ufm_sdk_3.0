@@ -114,7 +114,7 @@ The same image runs in two roles inside the UFM pod:
 
 | Path | Meaning |
 |------|---------|
-| `/ready` | 200 once restore/initial-scan done, the watcher is armed and every `required` import is in sync (gates UFM startup). See "Readiness and imports". |
+| `/ready` | 200 once restore/initial-scan done, the watcher is armed and every `required` import is in sync (used by the chart's startup wait container). See "Readiness and imports". |
 | `/healthz` | Liveness of the mirror loop. Deliberately does **not** fail on Redis-unreachable, and not on an import that fails or lags. |
 | `/metrics` | Prometheus text exposition (below). |
 
@@ -790,6 +790,17 @@ exports:
 | `REDIS_USERNAME`, `REDIS_PASSWORD` | _(none)_ | Auth of the Redis connection. Without a user name the default user is used. A per-owner ACL user needs the user name. |
 | `REDIS_SENTINEL_USERNAME`, `REDIS_SENTINEL_PASSWORD` | _(none)_ | Auth of the Sentinel connection only (a separate account from the data connection). |
 | `REDIS_USE_TLS`, `REDIS_CA_CERT` | `false` / _(none)_ | TLS. |
+| `REDIS_SOCKET_TIMEOUT`, `REDIS_CONNECT_TIMEOUT` | `5.0` / `5.0` seconds | Read and connect timeouts for both the master and each Sentinel connection. Use positive, finite values with headroom for a complete attempt inside the 30-second liveness window. |
+
+Sentinel discovery queries nodes sequentially. Each connection and command attempt
+reports progress to the calling mirror loop before bounded I/O, preserving the
+zero-retry policy. A discovery pass can therefore span multiple per-node timeouts
+without a false liveness failure. Background import/event threads do not refresh
+the mirror loop's heartbeat. Master and Sentinel credentials remain separate;
+existing TLS settings are retained. When adjusting timeouts, leave headroom for
+connection setup, authentication and command reads together inside the 30-second
+liveness window. Increasing liveness probe delays is not the repair for an
+unbounded Sentinel connection.
 
 ## Inventory of the old keys
 
@@ -920,6 +931,17 @@ Allow enough pod termination time for both the application and the sidecar.
 Only writes visible before the final scan and successfully published are
 expected to survive replacement.
 
+## Stale handoff recovery
+
+When a committed handoff has no matching upgrade manifest, use the read-only
+inspection command in the preflight or commit error. Confirm the namespace,
+release, operation and selected backend. For an installed release, verify the
+Redis endpoint and database or ConfigMap namespace. Restore the original backend
+and matching state from backup if needed. A missing manifest does not prove a
+fresh install. Never delete the shared upgrade manifest to unblock one release.
+For a confirmed uninstalled release with no live writers or transaction, use
+the UFM chart's stale-handoff recovery procedure for that release only.
+
 ## Development
 
 ```bash
@@ -931,3 +953,122 @@ ruff check .
 ```
 
 See `BUILD.md` for the image build and release flow.
+
+
+### Incomplete exports and required-import startup
+
+The Helm chart's `state-mirror-wait` init container gates application startup until
+every required import completes its first synchronization. Setting `required: true`
+keeps `/ready` at HTTP 503 until synchronization; readiness alone does not prevent
+application startup. Custom deployments must run `python -m state_mirror.wait_ready`
+in an init container after the StateMirror sidecar, or provide an equivalent startup
+gate before the application reads its imported view.
+If an owner cannot read or publish a file, the export remains incomplete. Available
+files can still be copied, but an incomplete manifest never authorizes deleting an
+unlisted file from the view. Correct the owner's permissions or publishing error;
+changing the import to `required: false` explicitly permits starting without the full
+configuration and is not a general repair.
+
+The owner's log identifies the failing path and export once per distinct error until
+a successful read resets it; every failed pass still contributes to error metrics.
+The subscriber logs an incomplete export on transition, exposes
+`state_mirror_import_incomplete{import="<name>"}`, and includes required-import reasons
+in the HTTP 503 body of `/ready`. The startup wait container prints those details
+while waiting. By default the wait is unlimited. Set the plugin chart's
+`stateMirror.waitTimeoutSeconds` to 1–86400 to fail each timed-out attempt
+with the readiness reason. The application still waits for required imports.
+
+### Explicitly retiring an export
+
+Omitting a previously published export from a smaller classifier is refused before
+its claims are released or its publisher epoch is taken. This prevents an old or
+misconfigured pod from emptying plugin views. To deliberately retire an export,
+remove it from `exports` and name it in the schema-version-2 classifier:
+
+```yaml
+retiredExports:
+  - old-export
+```
+
+An export registered by a live publisher requires explicit retirement even when
+its current file list is empty. Reload activation and replacement startup coordinate
+through the publisher record: refusing an omitted export leaves the live publisher's
+epoch unchanged, so it can continue saving. Failed preparation of a new export does
+not activate it and remains recoverable with the original classifier.
+
+If a registration write loses its acknowledgement, the running reload reads it
+back and completes when its exact intended record is stored. Otherwise it
+conditionally restores the previous registration before rolling back claims.
+Unreadable or uncertain undo work stays pending and is retried before further
+reloads, claim changes, heartbeats or manifest commits. Rollback uses a fresh operation token,
+so a delayed request cannot reapply the abandoned registration. A newer epoch is
+never overwritten. If the process dies before this uncertainty can be resolved,
+the stored registration remains authoritative: retain the attempted exports or
+explicitly authorize their retirement after checking the retained state.
+
+Legacy images do not register export activation in the publisher record. Before
+starting this image against their retained state, stop the legacy publisher pods
+and wait for them to end. The paired UFM chart uses `Recreate`; the plugin chart's
+pre-upgrade hook checks live Pod images and stops workloads with older sidecars,
+including terminating Pods from an interrupted rollout. Use immutable tags. Custom deployments must provide the same ordering.
+A concurrent classifier reload in a legacy writer during a mixed-version rolling
+update is unsupported; reading its retained publisher record after shutdown remains
+supported.
+
+The retirement guard compares export names. Keeping an export name while removing
+a member can still remove its files from every consumer view on takeover. Check
+member coverage before changing a classifier or starting a replacement publisher.
+
+An active export cannot also be listed in `retiredExports`. An explicit retirement
+releases its claim and publishes an empty complete manifest, which removes its files
+from subscriber views; stored bodies are retained. Coordinate dependent plugins
+before doing this. Readiness of an application that already synchronized remains
+latched, so readiness alone does not establish that its configuration is still present.
+A classifier may contain only `retiredExports` to retire the owner's last export.
+Manual claim release is different: it does not publish an empty manifest. A rejected
+ownership claim likewise keeps its saved file list for restore and withholds it from
+subscribers; it is not treated as an authorized retirement.
+
+### Release lifecycle and recovery
+
+The matching UFM and plugin charts require StateMirror image `2.0.0-2` or later.
+Build and publish that image before using their new lifecycle hooks. An older
+image does not contain `state_mirror.lifecycle` or the explicit-retirement policy.
+
+On uninstall, a pre-delete Job scales the affected Deployments to zero, waits
+for the Deployment controller and all selected pods (including native sidecars)
+to finish, and only then lets Helm remove application credentials. A timeout or
+API failure fails the hook visibly. A scale conflict (HTTP 409) re-reads the
+Deployment and retries within the original stop deadline; it refuses a replacement
+UID rather than scaling a different workload under the same name.
+Keep hooks enabled and allow enough Helm
+timeout for application shutdown and StateMirror's final save. This ordering
+cannot guarantee a final save during a backend outage; inspect final-scan logs.
+
+Plugin cleanup releases claims and subscriptions with a CAS scoped to exactly
+one namespace/release prefix; it never deletes application bodies:
+
+```bash
+python -m state_mirror.index --deployment-id <id> release-claimants \
+  --claimant-prefix '<namespace>/<release>/' --keep-owner plugin:<retained-name>
+```
+
+Repeat `--keep-owner` for every retained entry, including disabled plugins.
+Without any `--keep-owner`, all plugin claims of that release are released.
+Run only after the corresponding removed writers have stopped, with the same
+backend and credentials used for the deployment index. The manual single-owner
+form remains available; scope it to the exact claimant:
+
+```bash
+python -m state_mirror.index --deployment-id <id> release \
+  --owner plugin:<name> --claimant '<namespace>/<release>/<workload>'
+```
+
+Uninstall intentionally retains stored application state. A later install can
+restore earlier users, tokens, partitions and plugin files. The restore log
+explicitly reports reuse of existing backend state. For the complete ConfigMap
+and Redis clean-start procedure, including legacy objects, claimant identity
+records and upgrade metadata, see [Starting clean in the UFM chart README](https://github.com/Mellanox/UFM/blob/master/k8s/helm/ufm-enterprise/README.md#starting-clean).
+The same README describes recovery when a previous uninstall left a committed
+handoff pointing to a replaced backend. Never suppress that check for a live
+or interrupted upgrade by deleting its metadata.

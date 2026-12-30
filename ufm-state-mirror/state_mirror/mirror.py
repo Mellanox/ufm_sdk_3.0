@@ -31,6 +31,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import suppress
+from dataclasses import replace
 from typing import Optional
 
 from state_mirror import identity, inventory
@@ -40,6 +41,7 @@ from state_mirror.classifier import (
     ClassifierError,
     Entry,
     Handler,
+    RetirementError,
 )
 from state_mirror.events import listener_from_env
 from state_mirror.handlers import MirrorResult, make_handler
@@ -149,6 +151,7 @@ class Mirror:
         self._classifier = classifier
         # Set for a version 2 classifier: the claims of this sidecar in the index.
         self._claims = claims
+        self._pending_claim_restore: Classifier | None = None
         self._idle_logged = False
         self._conflicts: set[str] = set()
         # Exports of a refused classifier change that another owner holds.
@@ -176,6 +179,8 @@ class Mirror:
         self._resolver = PathResolver(classifier.entries)
         self._lock = threading.Lock()
         self._dirty: set[str] = set()
+        self._local_retry: dict[str, tuple[float, float]] = {}
+        self._retry_cap = 60.0
         # Deletes the sidecar actually *observed* (watchdog delete/move-out),
         # awaiting propagation. Keyed by store key so duplicates collapse and the
         # drift scan can exclude them; value is (entry_path, fs_path). Only keys in
@@ -202,6 +207,8 @@ class Mirror:
     def _mark_dirty(self, entry: Entry) -> None:
         with self._lock:
             self._dirty.add(entry.path)
+            if entry.path in self._local_retry:
+                self._local_retry[entry.path] = (0.0, 0.0)
         if entry.handler is Handler.SQLITE and entry.redis_key:
             try:
                 reappeared = path_exists(entry.path)
@@ -286,6 +293,7 @@ class Mirror:
             return 0
         with self._lock:
             dirty = list(self._dirty)
+            retries = self._local_retry.copy()
             self._dirty = set()
         ops = 0
         aggregate = MirrorResult()
@@ -296,6 +304,10 @@ class Mirror:
             if handler is None:
                 continue
             entry = handler.entry
+            due, delay = retries.get(path, (0.0, 0.0))
+            if rate_limited and now < due:
+                requeue.add(path)
+                continue
             if (
                 rate_limited
                 and entry.rate_limit_ms
@@ -309,7 +321,12 @@ class Mirror:
             aggregate = aggregate.plus(result)
             ops += result.writes
             if result.failures:
-                log.error("event mirror failed for %s; will retry", path)
+                if result.backend_failures:
+                    log.error("event mirror failed for %s; will retry", path)
+                else:
+                    if path not in retries:
+                        log.error("event mirror failed for %s; will retry", path)
+                    self._backoff(path, now, delay)
                 requeue.add(path)
             else:
                 self._last_ship[path] = now
@@ -624,6 +641,12 @@ class Mirror:
             return key.startswith(handler.entry.redis_key_prefix)
         return key == handler.entry.redis_key
 
+    def _backoff(self, path, now, delay):
+        delay = min(self._retry_cap, max(1.0, delay * 2))
+        with self._lock:
+            # An event arriving during the attempt takes precedence.
+            self._local_retry[path] = (0.0, 0.0) if path in self._dirty else (now + delay, delay)
+
     def poll_sqlite(self, now: float | None = None) -> int:
         if self._fenced():
             return 0
@@ -642,12 +665,20 @@ class Mirror:
             last = self._sql_last_poll.get(path)
             if last is not None and (now - last) < interval_s:
                 continue
+            with self._lock:
+                due, delay = self._local_retry.get(path, (0.0, 0.0))
+            if now < due:
+                continue
             self._sql_last_poll[path] = now
             self.state.heartbeat()
             result = self._mirror_handler(handler)
             self._record_result(result)
             aggregate = aggregate.plus(result)
             sent += result.writes
+            if not result.failures:
+                self._settled(handler)
+            elif not result.backend_failures:
+                self._backoff(path, now, delay)
             if handler.last_snapshot_seconds is not None:
                 self.state.set_snapshot_duration(
                     os.path.basename(path), handler.last_snapshot_seconds
@@ -663,14 +694,27 @@ class Mirror:
 
     def _mirror_handler(self, handler) -> MirrorResult:
         try:
-            return handler.mirror()
+            result = handler.mirror()
+            if result.succeeded:
+                handler._last_local_error = None
+            return result
         except Exception as exc:
             reason = _reason(exc)
-            log.exception("mirror failed for %s [%s]", handler.entry.path, reason)
+            signature = (reason, type(exc), str(exc))
+            if (
+                MirrorResult.failure_affects_backend(exc)
+                or getattr(handler, "_last_local_error", None) != signature
+            ):
+                log.exception("mirror failed for %s [%s]", handler.entry.path, reason)
+                handler._last_local_error = signature
             return MirrorResult(failures=(exc,))
 
     def _settled(self, handler) -> None:
         """Tell the publisher that ``handler`` published everything it has."""
+        with self._lock:
+            recovered = self._local_retry.pop(handler.entry.path, None)
+        if recovered is not None:
+            log.info("event mirror recovered for %s", handler.entry.path)
         if self._publisher is not None:
             self._publisher.settled(handler.entry)
 
@@ -871,7 +915,14 @@ class Mirror:
         if self._claims is None or self._fenced():
             return True
         try:
+            self._retry_claim_restore()
             result = self._claims.claim(self._declared)
+            if self._publisher is None or self._publisher.started:
+                self.state.set_retirement_error("")
+        except RetirementError as exc:
+            if self.state.set_retirement_error(str(exc)):
+                log.error("classifier refused: %s", exc)
+            return None
         except Exception as exc:
             self._claim_failed(exc, "ownership claim failed [%s]; will retry")
             return None
@@ -983,16 +1034,18 @@ class Mirror:
                 "the deployment and the owner cannot change while running; "
                 "restart the pod to apply this classifier"
             )
+        self._retry_claim_restore()
         result = self._claims.claim(declared, dry_run=True)
         self._refuse_blocking(result)
-        result = self._claims.claim(declared)
         try:
+            # The index CAS may have succeeded even if its reply was lost.
+            result = self._claims.claim(declared)
             self._refuse_blocking(result)
             self._set_rejected(result)
             self.reload(active_classifier(declared, result))
         except Exception:
             self._set_rejected(None)
-            self._restore_claims()
+            self._restore_claims(declared)
             raise
         self._declared = declared
         self._report_claims(result)
@@ -1043,7 +1096,7 @@ class Mirror:
                 reason, backend_unreachable=MirrorResult.failure_affects_backend(exc)
             )
 
-    def _restore_claims(self) -> None:
+    def _restore_claims(self, attempted: Classifier) -> None:
         """Put the claims of the classifier in use back after a reload failed.
 
         The index already had the new claims, so the exports the change removed
@@ -1051,14 +1104,34 @@ class Mirror:
         so: this sidecar keeps publishing that export until the claim check of
         the next full scan drops it.
         """
+        previous_names = {export.name for export in self._declared.exports}
+        introduced = {export.name for export in attempted.exports} - previous_names
+        self._pending_claim_restore = replace(
+            self._declared,
+            retired_exports=tuple(set(self._declared.retired_exports) | introduced),
+        )
         try:
-            result = self._claims.claim(self._declared)
+            self._retry_claim_restore()
         except Exception:
             log.exception(
                 "could not put the previous ownership claims back after a failed "
                 "classifier reload; the next full scan claims again"
             )
+
+    def _retry_claim_restore(self) -> None:
+        """Keep rollback authorization until the backend has restored the claims.
+
+        Reconcile this transaction before another reload or normal claim pass;
+        only exports introduced by the failed reload may be retired implicitly.
+        """
+        if self._publisher is not None:
+            self._publisher.reconcile_activation()
+            if self._publisher.fenced:
+                raise ReloadRejected("a newer publisher owns this epoch; claims are not restored")
+        if self._pending_claim_restore is None:
             return
+        result = self._claims.claim(self._pending_claim_restore)
+        self._pending_claim_restore = None
         if result.rejected:
             log.error(
                 "could not put the previous ownership claims back after a failed "
@@ -1172,6 +1245,7 @@ class Mirror:
             self._classifier = classifier
             paths = set(self._by_path)
             self._dirty &= paths
+            self._local_retry = {k: v for k, v in self._local_retry.items() if k in paths}
             self._last_ship = {p: t for p, t in self._last_ship.items() if p in paths}
             self._sql_last_poll = {p: t for p, t in self._sql_last_poll.items() if p in paths}
         if previous is not None:
@@ -1326,6 +1400,11 @@ class Mirror:
             return True
         try:
             self._publisher.start()
+            self.state.set_retirement_error("")
+        except RetirementError as exc:
+            if self.state.set_retirement_error(str(exc)):
+                log.error("classifier refused: %s", exc)
+            return False
         except Exception as exc:
             reason = _reason(exc)
             log.exception("publisher could not take its epoch [%s]", reason)
@@ -1416,6 +1495,8 @@ class Mirror:
             if self._publisher is not None and not self._publisher.can_flush():
                 log.warning("shutdown: no active publisher epoch, skipping final writes")
                 return False
+            if self._pending_claim_restore is not None:
+                self._retry_claim_restore()
             self.drain_once(now=time.monotonic(), rate_limited=False)
             result = self.full_scan()
             # A refused conditional write can leave a manifest pending without
@@ -1437,6 +1518,7 @@ class Mirror:
         return False
 
     def _run(self, scan_interval_s: float, poll_interval_s: float, startup_retry_s: float) -> bool:
+        self._retry_cap = scan_interval_s
         while not self.shutdown.requested:
             if self.startup_once():
                 break

@@ -260,8 +260,11 @@ def _write_report(configmaps, name: str, inventory: Inventory, now) -> None:
             return
         configmaps.write_cm(
             name,
-            labels={REPORT_LABEL: "true"},
-            annotations={},
+            # A chart can bootstrap this report with Helm ownership/retention
+            # metadata. Losing its live keep annotation lets Helm delete it
+            # when the bootstrap disappears from the next upgrade manifest.
+            labels={**((existing or {}).get("labels") or {}), REPORT_LABEL: "true"},
+            annotations=dict((existing or {}).get("annotations") or {}),
             data={REPORT_KEY: inventory.to_json(generated_at=stamp)},
             binary_data={},
         )

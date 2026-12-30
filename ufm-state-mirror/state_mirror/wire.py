@@ -408,10 +408,21 @@ def read_and_verify(client: Any, body_key: str) -> Optional[tuple[bytes, Meta]]:
 
     try:
         backend_progress()
-        body = client.get(body_key)
+        # Keep the cheap format guard above, but reread metadata together with
+        # the body. Atomic writes alone cannot make two separate GETs coherent.
+        pipe = client.pipeline(transaction=True)
+        pipe.get(meta_key(body_key))
+        pipe.get(body_key)
+        raw_meta, body = pipe.execute()
     except Exception as exc:
         reason = classify_redis_error(exc)
         raise WireError(f"{body_key}: body read failed: {exc}", reason=reason) from exc
+    if raw_meta is None:
+        if body is not None:
+            raise WireError(f"{body_key}: body exists without metadata")
+        return None
+    meta = Meta.from_json(raw_meta)
+    _ensure_supported_format(meta, body_key)
     return verify_body(body, meta, body_key), meta
 
 
