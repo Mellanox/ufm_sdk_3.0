@@ -326,12 +326,7 @@ class Mirror:
                 else:
                     if path not in retries:
                         log.error("event mirror failed for %s; will retry", path)
-                    delay = min(self._retry_cap, max(1.0, delay * 2))
-                    with self._lock:
-                        # An event arriving during the attempt takes precedence.
-                        self._local_retry[path] = (
-                            (0.0, 0.0) if path in self._dirty else (now + delay, delay)
-                        )
+                    self._backoff(path, now, delay)
                 requeue.add(path)
             else:
                 self._last_ship[path] = now
@@ -646,6 +641,12 @@ class Mirror:
             return key.startswith(handler.entry.redis_key_prefix)
         return key == handler.entry.redis_key
 
+    def _backoff(self, path, now, delay):
+        delay = min(self._retry_cap, max(1.0, delay * 2))
+        with self._lock:
+            # An event arriving during the attempt takes precedence.
+            self._local_retry[path] = (0.0, 0.0) if path in self._dirty else (now + delay, delay)
+
     def poll_sqlite(self, now: float | None = None) -> int:
         if self._fenced():
             return 0
@@ -664,12 +665,20 @@ class Mirror:
             last = self._sql_last_poll.get(path)
             if last is not None and (now - last) < interval_s:
                 continue
+            with self._lock:
+                due, delay = self._local_retry.get(path, (0.0, 0.0))
+            if now < due:
+                continue
             self._sql_last_poll[path] = now
             self.state.heartbeat()
             result = self._mirror_handler(handler)
             self._record_result(result)
             aggregate = aggregate.plus(result)
             sent += result.writes
+            if not result.failures:
+                self._settled(handler)
+            elif not result.backend_failures:
+                self._backoff(path, now, delay)
             if handler.last_snapshot_seconds is not None:
                 self.state.set_snapshot_duration(
                     os.path.basename(path), handler.last_snapshot_seconds
@@ -685,10 +694,19 @@ class Mirror:
 
     def _mirror_handler(self, handler) -> MirrorResult:
         try:
-            return handler.mirror()
+            result = handler.mirror()
+            if result.succeeded:
+                handler._last_local_error = None
+            return result
         except Exception as exc:
             reason = _reason(exc)
-            log.exception("mirror failed for %s [%s]", handler.entry.path, reason)
+            signature = (reason, type(exc), str(exc))
+            if (
+                MirrorResult.failure_affects_backend(exc)
+                or getattr(handler, "_last_local_error", None) != signature
+            ):
+                log.exception("mirror failed for %s [%s]", handler.entry.path, reason)
+                handler._last_local_error = signature
             return MirrorResult(failures=(exc,))
 
     def _settled(self, handler) -> None:
@@ -899,7 +917,8 @@ class Mirror:
         try:
             self._retry_claim_restore()
             result = self._claims.claim(self._declared)
-            self.state.set_retirement_error("")
+            if self._publisher is None or self._publisher.started:
+                self.state.set_retirement_error("")
         except RetirementError as exc:
             if self.state.set_retirement_error(str(exc)):
                 log.error("classifier refused: %s", exc)
@@ -1381,6 +1400,11 @@ class Mirror:
             return True
         try:
             self._publisher.start()
+            self.state.set_retirement_error("")
+        except RetirementError as exc:
+            if self.state.set_retirement_error(str(exc)):
+                log.error("classifier refused: %s", exc)
+            return False
         except Exception as exc:
             reason = _reason(exc)
             log.exception("publisher could not take its epoch [%s]", reason)
@@ -1471,6 +1495,8 @@ class Mirror:
             if self._publisher is not None and not self._publisher.can_flush():
                 log.warning("shutdown: no active publisher epoch, skipping final writes")
                 return False
+            if self._pending_claim_restore is not None:
+                self._retry_claim_restore()
             self.drain_once(now=time.monotonic(), rate_limited=False)
             result = self.full_scan()
             # A refused conditional write can leave a manifest pending without

@@ -13,6 +13,7 @@
 """Shared fixtures for the state_mirror unit tests."""
 
 import fnmatch
+import logging
 import queue
 import re
 
@@ -363,3 +364,13 @@ def cm_store(cm_api):
 def any_store(request, fake_redis, cm_api):
     """The same test against both backends."""
     return RedisStore(fake_redis) if request.param == "redis" else ConfigMapStore(cm_api)
+
+
+@pytest.fixture(autouse=True)
+def _restore_root_logging():
+    """CLI tests can install a handler pointing to a temporary capture stream."""
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    yield
+    root.handlers[:] = handlers
+    root.setLevel(level)

@@ -23,13 +23,14 @@ The backend and deployment ID must remain configured through that upgrade. */ -}
 {{- $index := printf "state-mirror-%s-%s" (regexReplaceAll "[^a-z0-9]+" $key "-") (sha1sum $key | trunc 10) }}
 {{- range $phase := list "pre-upgrade" "pre-delete" "post-delete" }}
 {{- $name := printf "%s-%s" $base $phase }}
-{{- $access := or (eq $phase "pre-upgrade") (and (eq $phase "pre-delete") (gt (len $workloads) 0)) (and (eq $phase "post-delete") (eq $sm.backend "configmap")) }}
+{{- $access := or (eq $phase "pre-upgrade") (eq $phase "pre-delete") (and (eq $phase "post-delete") (eq $sm.backend "configmap")) }}
+{{- /* Each phase replaces any credentials left by a failed earlier Job. */ -}}
 {{- if $access }}
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ $name }}
+  name: {{ $base }}
   namespace: {{ $namespace }}
   annotations:
     helm.sh/hook: {{ $phase | quote }}
@@ -39,7 +40,7 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ $name }}
+  name: {{ $base }}
   namespace: {{ $namespace }}
   annotations:
     helm.sh/hook: {{ $phase | quote }}
@@ -47,6 +48,7 @@ metadata:
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
 rules:
   {{- if ne $phase "post-delete" }}
+  {{- if or (eq $phase "pre-upgrade") $workloads }}
   # Only upgrade discovery must include removed workloads.
   - apiGroups: ["apps"]
     resources: ["deployments"]
@@ -62,6 +64,7 @@ rules:
     resourceNames: {{ $workloads | toJson }}
     {{- end }}
     verbs: ["patch"]
+  {{- end }}
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["list"]
@@ -76,7 +79,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ $name }}
+  name: {{ $base }}
   namespace: {{ $namespace }}
   annotations:
     helm.sh/hook: {{ $phase | quote }}
@@ -85,10 +88,10 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ $name }}
+  name: {{ $base }}
 subjects:
   - kind: ServiceAccount
-    name: {{ $name }}
+    name: {{ $base }}
     namespace: {{ $namespace }}
 {{- end }}
 ---
@@ -120,7 +123,7 @@ spec:
         app.kubernetes.io/component: state-mirror-lifecycle
     spec:
       {{- if $access }}
-      serviceAccountName: {{ $name }}
+      serviceAccountName: {{ $base }}
       {{- else }}
       automountServiceAccountToken: false
       {{- end }}
@@ -178,6 +181,8 @@ spec:
             - --namespace
             - {{ $namespace | quote }}
             {{- if eq $phase "pre-delete" }}
+            - --verify-stopped-selector
+            - {{ $selector | quote }}
             {{- range $workloads }}
             - --deployment
             - {{ . | quote }}

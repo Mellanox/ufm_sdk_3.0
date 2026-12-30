@@ -413,12 +413,28 @@ class Claims:
         raise IndexUnusable(f"{self._key}: could not write the claim, the index keeps changing")
 
     def _needs_retirement(self, record: ExportRecord, classifier: Classifier) -> bool:
+        from state_mirror.publisher import PublisherRecord, read_manifest
+
         if record.state == STATE_CLAIMED:
-            return True
+            # A killed reload can leave a claim behind before activation.
+            # Require positive evidence from the same writer protocol.
+            identity = classifier.identity
+            key = keys.publisher_key(identity.deployment_id, identity.owner)
+            stored = self._store.get(key)
+            if stored is None:
+                return True
+            wire.verify_identity(stored[1], key, identity)
+            holder = PublisherRecord.from_body(stored[0], key)
+            if (
+                holder.claimant != self.claimant
+                or holder.exports is None
+                or record.export in holder.exports
+            ):
+                return True
+            manifest = read_manifest(self._store, identity, record.export)
+            return manifest is not None and not manifest.provisional
         # A rejected export may have a withheld manifest from before it lost
         # ownership. Never-published conflicts can still be corrected in place.
-        from state_mirror.publisher import read_manifest
-
         manifest = read_manifest(self._store, classifier.identity, record.export)
         return bool(
             manifest and not manifest.provisional and (manifest.files or not manifest.complete)

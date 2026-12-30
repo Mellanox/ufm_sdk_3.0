@@ -974,8 +974,9 @@ a successful read resets it; every failed pass still contributes to error metric
 The subscriber logs an incomplete export on transition, exposes
 `state_mirror_import_incomplete{import="<name>"}`, and includes required-import reasons
 in the HTTP 503 body of `/ready`. The startup wait container prints those details
-while waiting. The wait remains unbounded so a delayed owner can recover without
-starting the application with missing configuration.
+while waiting. By default the wait is unlimited. Set the plugin chart's
+`stateMirror.waitTimeoutSeconds` to 1–86400 to fail each timed-out attempt
+with the readiness reason. The application still waits for required imports.
 
 ### Explicitly retiring an export
 

@@ -58,7 +58,7 @@ from typing import Any, Callable, Optional
 from uuid import uuid4
 
 from state_mirror import keys, wire
-from state_mirror.classifier import Classifier, Export, Handler
+from state_mirror.classifier import Classifier, Export, Handler, RetirementError
 from state_mirror.handlers.base import MirrorResult, PublishedFile
 from state_mirror.store import Store
 
@@ -81,6 +81,10 @@ _MAX_ATTEMPTS = 10
 
 class PublisherError(wire.WireError):
     """A control object is malformed or belongs to someone else."""
+
+
+class PublisherRetirementError(PublisherError, RetirementError):
+    """A stored publication would be removed without authorization."""
 
 
 def _dumps(payload: dict[str, Any]) -> bytes:
@@ -666,11 +670,7 @@ class Publisher:
             )
             return
         # A smaller or older classifier cannot declare missing exports empty.
-        self._require_retirement(
-            name
-            for name, (_state, manifest) in left.items()
-            if not manifest.provisional and (manifest.files or not manifest.complete)
-        )
+        self._validate_left(left)
         # The manifest of a removed export counts too: it is written once more,
         # and its epoch must not go down.
         highest = max(
@@ -711,13 +711,43 @@ class Publisher:
             len(self._exports),
         )
 
+    def _validate_left(self, left) -> None:
+        self._require_retirement(
+            name
+            for name, (_state, manifest) in left.items()
+            if not manifest.provisional and (manifest.files or not manifest.complete)
+        )
+
+    def _validate_holder(self, holder, left=None) -> None:
+        self._require_retirement(set(holder.exports or ()) - set(self._exports))
+        if holder.exports is None:
+            # A legacy writer has no activation barrier. Its prepared
+            # exports cannot be assumed abandoned while it can publish.
+            self._require_retirement(
+                name
+                for name, (_state, manifest) in (
+                    self._find_left() if left is None else left
+                ).items()
+                if manifest.provisional
+            )
+
+    def validate_retirement(self) -> None:
+        """Read-only preflight. Startup repeats these checks during takeover."""
+        left = self._find_left()
+        self._validate_left(left)
+        stored = self._store.get(self._record_key)
+        if stored is not None:
+            wire.verify_identity(stored[1], self._record_key, self.identity)
+            holder = PublisherRecord.from_body(stored[0], self._record_key)
+            self._validate_holder(holder, left)
+
     def _require_retirement(self, names, classifier=None) -> None:
         allowed = set(
             classifier.retired_exports if classifier is not None else self._retired_exports
         )
         missing = sorted(set(names) - allowed - self._rejected)
         if missing:
-            raise PublisherError(
+            raise PublisherRetirementError(
                 "export(s) "
                 + ", ".join(missing)
                 + " are absent from this classifier; preserve them or explicitly name them "
@@ -846,15 +876,7 @@ class Publisher:
                 # Activation and takeover CAS the same record. If the live pod
                 # activated an export after our manifest reads, refuse before
                 # fencing it; if takeover wins, activation must fail instead.
-                self._require_retirement(set(holder.exports or ()) - set(self._exports))
-                if holder.exports is None:
-                    # A legacy writer has no activation barrier. Its prepared
-                    # exports cannot be assumed abandoned while it can publish.
-                    self._require_retirement(
-                        name
-                        for name, (_state, manifest) in self._find_left().items()
-                        if manifest.provisional
-                    )
+                self._validate_holder(holder)
             now = wire.utcnow_iso()
             record = PublisherRecord(
                 epoch=max(previous, at_least) + 1,

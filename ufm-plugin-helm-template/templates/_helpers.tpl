@@ -418,7 +418,7 @@ name, k8sName, plugin.
          published yet. With a required import the startup probe checks only
          that the sidecar runs, so its liveness probe guards it from then on,
          and the wait for /ready is the state-mirror-wait init container's,
-         which has no time limit. */}}
+         which defaults to unlimited unless waitTimeoutSeconds is set. */}}
   {{- $requiredImport := false -}}
   {{- range .plugin.subscribers -}}
   {{- if .required -}}{{- $requiredImport = true -}}{{- end -}}
@@ -464,7 +464,7 @@ name, k8sName, plugin.
   command: ["python", "-m", "state_mirror.wait_ready"]
   env:
     - name: STATE_MIRROR_WAIT_TIMEOUT_SECONDS
-      value: {{ $sm.waitTimeoutSeconds | default 0 | quote }}
+      value: {{ $sm.waitTimeoutSeconds | default 0 | int64 | quote }}
     - name: STATE_MIRROR_METRICS_PORT
       value: {{ $sm.metricsPort | quote }}
   securityContext:

@@ -10,7 +10,7 @@ Both isolated branches are named `issue-5539233/verification-bugs`.
 | Redmine | SDK changes | UFM changes |
 | --- | --- | --- |
 | 5539233 | Name the stale handoff in preflight errors; retain fail-closed authority checks; guarded lifecycle cleanup | Post-delete handoff cleanup; supported recovery for older leftovers |
-| 5539235 | Per-path error suppression with failure accounting; incomplete import metric, `/ready` details, waiter/subscriber diagnostics | Existing non-root sidecar policy retained |
+| 5539235 | Per-path error suppression with failure accounting; incomplete import metric, `/ready` details, waiter/subscriber diagnostics. Wait timeout is opt-in (1–86400 seconds), zero waits indefinitely | Existing non-root sidecar policy retained |
 | 5539237 | Shared lifecycle CLI; plugin pre-delete stop/wait hooks | UFM pre-delete stop/wait hook; enough default grace for app and final save |
 | 5539239 | Named handoff reads for Redis; adapter exposes labels; report bootstrap command | Named runtime Redis ConfigMap permissions and report bootstrap; bounded hook-only create privilege |
 | 5539240 | Coherent transactional Redis body/metadata reads with pre-fetch format guard | Consume matching SDK image |

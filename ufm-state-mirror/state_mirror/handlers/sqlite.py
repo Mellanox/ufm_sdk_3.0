@@ -201,7 +201,7 @@ class SqliteHandler(BaseHandler):
             with open(tmp, "rb") as f:
                 return f.read()
         except sqlite3.Error as exc:
-            log.error("sqlite snapshot of %s failed: %s", self.entry.path, exc)
+            log.debug("sqlite snapshot of %s failed: %s", self.entry.path, exc)
             raise
         finally:
             for suffix in ("", "-wal", "-shm"):

@@ -1466,12 +1466,15 @@ class TestExplicitRetirementGuard:
         assert plugin.files("pdr") == ["a.conf"]
 
 
-def test_retirement_refusal_before_handoff_and_on_start(any_store, tree, caplog):
+@pytest.mark.parametrize("release_claims", [False, True])
+def test_retirement_refusal_before_handoff_and_on_start(any_store, tree, caplog, release_claims):
     from state_mirror.classifier import RetirementError
     from state_mirror.upgrade import _check_sharing
 
     original = _ufm(tree, any_store, exports=[_export(tree, "other", SHARED)])
     assert original.start()
+    if release_claims:
+        any_store.delete(INDEX_KEY)
     target = _ufm(tree, any_store)
     before = any_store.get(INDEX_KEY)
     with pytest.raises(RetirementError, match="other"):
@@ -1502,13 +1505,16 @@ def test_rejected_export_removal_requires_retirement_on_reload_and_restart(any_s
     assert plugin.reload(dict(_doc(PDR, exports[1:]), retiredExports=["pdr"]))
 
 
-def test_lost_reload_claim_reply_restores_original_ownership(any_store, tree, monkeypatch):
+@pytest.mark.parametrize("restart", ["immediate", "shutdown", "kill"])
+def test_lost_reload_claim_reply_restores_original_ownership(any_store, tree, monkeypatch, restart):
     original = _plugin(tree, any_store)
     assert original.start()
     put = any_store.put_if_unchanged
     lost = []
 
     def lose_reply(key, *args, **kwargs):
+        if lost and key == INDEX_KEY and restart != "immediate":
+            raise ConnectionError("rollback unavailable")
         saved = put(key, *args, **kwargs)
         if saved and key == INDEX_KEY and not lost:
             lost.append(key)
@@ -1522,5 +1528,12 @@ def test_lost_reload_claim_reply_restores_original_ownership(any_store, tree, mo
     ]
     assert not original.reload(_doc(PDR, attempted))
     assert lost
-    assert sorted(_index(any_store).exports) == ["plugin:pdr/pdr"]
+    monkeypatch.setattr(any_store, "put_if_unchanged", put)
+    if restart != "immediate":
+        assert "plugin:pdr/other" in _index(any_store).exports
+    if restart == "shutdown":
+        assert original.mirror._final_scan()
+    if restart != "kill":
+        assert sorted(_index(any_store).exports) == ["plugin:pdr/pdr"]
     assert _plugin(tree, any_store).start()
+    assert sorted(_index(any_store).exports) == ["plugin:pdr/pdr"]

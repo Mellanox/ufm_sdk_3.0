@@ -98,10 +98,9 @@ class MirrorResult:
     @staticmethod
     def failure_affects_backend(exc: BaseException) -> bool:
         """Return whether ``exc`` invalidates backend health."""
-        return (
-            not isinstance(exc, (OSError, sqlite3.Error))
-            and getattr(exc, "reason", None) != LOCAL_IO_REASON
-        )
+        return not isinstance(exc, (OSError, sqlite3.Error)) and getattr(
+            exc, "reason", None
+        ) not in (LOCAL_IO_REASON, "toolarge")
 
     @property
     def backend_failures(self) -> tuple[BaseException, ...]:
@@ -580,7 +579,7 @@ class BaseHandler:
                 status = os.fstat(f.fileno())
                 return f.read(), status
         except OSError as exc:
-            log.error("read of %s failed: %s", path, exc)
+            log.debug("read of %s failed: %s", path, exc)
             raise
 
     @staticmethod

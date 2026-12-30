@@ -305,6 +305,7 @@
         },
         "waitTimeoutSeconds": {
           "type": "integer",
+          "maximum": 86400,
           "minimum": 0
         },
         "lifecycleTimeoutSeconds": {

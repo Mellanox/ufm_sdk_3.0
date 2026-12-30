@@ -178,7 +178,8 @@ plugins:
 ```
 
 A `required` import holds the start of the plugin container until the import is
-in sync, with no time limit: the owner may not have published yet. The wait is
+in sync. By default it waits indefinitely. Set `stateMirror.waitTimeoutSeconds`
+to limit each attempt to 1–86400 seconds. The wait is
 an init container, `state-mirror-wait`, that runs after the sidecar. The
 sidecar's startup probe then checks only that it runs (`/healthz`), so its
 liveness probe restarts a sidecar that gets stuck while the plugin waits.
@@ -615,6 +616,18 @@ existing export. To intentionally retire it, remove the publisher and list its
 export name in `plugins.entries.<plugin>.stateMirror.retiredExports`. Retirement
 empties subscriber views; coordinate it with the consumers first. With a custom
 classifier ConfigMap, put `retiredExports` in that classifier instead.
+
+On upgrade Helm checks the previous chart-managed classifier when it is
+available through `lookup`. Offline rendering, external classifiers and
+reinstalls without that ConfigMap rely on the SDK startup checks. A missing
+retirement can leave the replacement pod unready after Helm reports success.
+Correct the classifier or supply the explicit retirement and retry.
+
+After a failed upgrade, retry it or use `helm rollback` before uninstall.
+A removed plugin may still be running. The pre-delete hook checks for
+remaining StateMirror pods before releasing claims. A failed hook can leave
+its credentials until the next hook replaces them. Each phase uses the
+same credential names with its own permissions.
 
 ## Validation and CI
 

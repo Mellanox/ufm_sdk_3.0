@@ -16,6 +16,7 @@ import fnmatch
 import sqlite3
 import threading
 
+import pytest
 from conftest import redis_match
 
 from state_mirror import mirror as mirror_mod
@@ -559,6 +560,12 @@ class TestReadinessAndHealth:
         assert m.poll_sqlite(now=0.0) == 0
         assert state.backend_reachable is True
         assert state.backend_errors["local_io"] == 1
+        for tick in range(1, 60):
+            m.poll_sqlite(now=tick / 2)
+        assert 1 < state.backend_errors["local_io"] <= 5
+        m._handlers[0].mirror = lambda: MirrorResult(writes=1)
+        assert m.poll_sqlite(now=90) == 1
+        assert not m._local_retry
 
     def test_zero_backend_op_startup_uses_probe(self, tmp_path):
         client = FlakyRedis()
@@ -698,14 +705,17 @@ class TestSqliteDeletePolicy:
         assert m.state.unexpected_deletes_total == 1
 
 
-def test_local_event_failure_backs_off_until_new_event(fake_redis, tmp_path, caplog):
+@pytest.mark.parametrize(
+    "failure", [PermissionError("unreadable"), wire.WireError("oversize", reason="toolarge")]
+)
+def test_local_event_failure_backs_off_until_new_event(fake_redis, tmp_path, caplog, failure):
     m = _mirror(_dir_classifier(tmp_path), fake_redis)
     handler = m._handlers[0]
     calls = []
 
     def fail():
         calls.append(1)
-        return MirrorResult(failures=(PermissionError("unreadable"),))
+        raise failure
 
     handler.mirror = fail
     caplog.set_level("INFO")
@@ -713,6 +723,7 @@ def test_local_event_failure_backs_off_until_new_event(fake_redis, tmp_path, cap
     for tick in range(60):
         m.drain_once(now=tick / 2)
     assert len(calls) == 5
+    assert caplog.text.count("mirror failed for") == 2
     assert caplog.text.count("event mirror failed") == 1
     handler.mirror = lambda: MirrorResult(writes=1)
     m._mark_dirty(handler.entry)

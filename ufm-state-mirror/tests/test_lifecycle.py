@@ -433,12 +433,22 @@ def test_failed_pod_still_waits_for_sidecar_but_not_evicted_object():
             spec=NS(init_containers=[NS(name="state-mirror")], containers=[NS(name="app")]),
             status=NS(
                 phase="Failed",
-                init_container_statuses=[NS(name="state-mirror", state=NS(terminated=done))],
+                init_container_statuses=[
+                    NS(name="state-mirror", state=NS(terminated=done, running=not done))
+                ],
                 container_statuses=[NS(name="app", state=NS(terminated=True))],
             ),
         )
 
-    core = Core([pod(True), pod(False)], [pod(True)])
+    evicted = NS(status=NS(phase="Failed", reason="Evicted"))
+    waiting = NS(status=NS(phase="Failed", container_statuses=[NS(state=NS(waiting=True))]))
+    core = Core([pod(True), pod(False)], [pod(True), evicted, waiting])
     waits = []
     stop_workloads(Apps(deployment("old")), core, "ns", deployments=("old",), sleep=waits.append)
     assert len(waits) == 1
+
+
+def test_uninstall_refuses_live_sidecar_absent_from_failed_revision():
+    pod = NS(status=NS(phase="Running"), spec=deployment("removed").spec.template.spec)
+    with pytest.raises(LifecycleError, match="roll it back"):
+        stop_workloads(Apps(), Core([pod]), "ns", verify_stopped_selector="instance=release")

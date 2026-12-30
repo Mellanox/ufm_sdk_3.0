@@ -549,7 +549,10 @@ class TestListener:
 
         assert calls.count(("yield", None)) == 1
 
-    def test_connection_that_failed_is_not_reported_as_connected_while_waiting(self):
+    def test_connection_that_failed_is_not_reported_as_connected_while_waiting(self, monkeypatch):
+        monkeypatch.setattr(events, "RETRY_MIN_S", 1.0)
+        monkeypatch.setattr(events, "RETRY_MAX_S", 1.0)
+
         class Failing(events.EventSource):
             name = "failing"
 

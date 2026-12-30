@@ -683,6 +683,11 @@ def _check_sharing(
             claimant=claimant or default_claimant(classifier),
         )
         claims.claim(classifier, dry_run=True)
+        from state_mirror.publisher import Publisher
+
+        Publisher(
+            classifier, store, ufm_version="preflight", written_by="preflight"
+        ).validate_retirement()
     inventory.run(
         classifier,
         store,

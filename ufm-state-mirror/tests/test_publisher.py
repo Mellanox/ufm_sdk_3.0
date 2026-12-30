@@ -1674,6 +1674,45 @@ class TestUncertainActivation:
         monkeypatch.setattr(store, "get", uncertain_get)
         return outage
 
+    @pytest.mark.parametrize(
+        "operation", ["commit", "heartbeat", "can_flush", "reconfigure", "_activate_exports"]
+    )
+    def test_pending_activation_blocks_writes(self, any_store, activation, monkeypatch, operation):
+        original, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        writes = []
+        monkeypatch.setattr(
+            any_store, "put_if_unchanged", lambda *args, **kwargs: writes.append(args)
+        )
+        call = getattr(publisher, operation)
+        if operation in ("commit", "heartbeat"):
+            assert isinstance(call().failures[0], ConnectionError)
+        else:
+            args = {"reconfigure": (original,), "_activate_exports": ({"other"},)}
+            with pytest.raises(ConnectionError):
+                call(*args.get(operation, ()))
+        assert outage["unreadable"]
+        assert publisher._pending_activation_restore
+        assert not writes
+
+    def test_unexpected_same_epoch_fences(self, any_store, activation, monkeypatch):
+        _, expanded, publisher = activation
+        outage = self.lose_activation_reply(any_store, monkeypatch, unreadable=True)
+        with pytest.raises(ConnectionError):
+            publisher.reconfigure(expanded)
+        outage["unreadable"] = False
+        stored = any_store.get(RECORD_KEY)
+        changed = replace(PublisherRecord.from_body(stored[0], RECORD_KEY), pod_uid="other")
+        assert publisher._put_control(RECORD_KEY, stored, changed.to_body(), stored[1].handler)
+        fenced = []
+        publisher._on_fenced = lambda epoch, uid: fenced.append((epoch, uid))
+        with pytest.raises(PublisherError, match="unexpectedly"):
+            publisher.reconcile_activation()
+        assert publisher.fenced
+        assert fenced == [(changed.epoch, "other")]
+
     def test_saved_registration_with_lost_reply_completes(self, any_store, activation, monkeypatch):
         _original, expanded, publisher = activation
         self.lose_activation_reply(any_store, monkeypatch)

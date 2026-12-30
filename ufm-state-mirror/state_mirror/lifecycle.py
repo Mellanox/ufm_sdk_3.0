@@ -108,13 +108,11 @@ def _finished(pod) -> bool:
     if getattr(status, "phase", None) not in ("Failed", "Succeeded"):
         return False
     for group in ("init_container", "container", "ephemeral_container"):
-        expected = getattr(pod.spec, group + "s", None) or []
+        # Evicted pods may never have started any containers.
         statuses = getattr(status, group + "_statuses", None) or []
-        if {c.name for c in statuses} != {c.name for c in expected}:
+        if any(getattr(c.state, "running", None) for c in statuses):
             return False
-        if any(not c.state or not c.state.terminated for c in statuses):
-            return False
-    return bool(pod.spec.containers)
+    return True
 
 
 def _has_state_mirror(deployment, core, namespace: str, deadline: Deadline) -> bool:
@@ -171,6 +169,7 @@ def stop_workloads(
     namespace: str,
     *,
     selector: str | None = None,
+    verify_stopped_selector: str | None = None,
     deployments: tuple[str, ...] = (),
     keep: tuple[str, ...] = (),
     target_image: str | None = None,
@@ -247,6 +246,16 @@ def stop_workloads(
                 del pending[name]
         if pending:
             sleep(min(1.0, deadline.remaining()))
+    # A failed upgrade can leave a running workload absent from the
+    # revision Helm uses for uninstall. Never release its claims.
+    if verify_stopped_selector and any(
+        not _finished(pod) and _spec_has_state_mirror(pod.spec)
+        for pod in _pods(core, namespace, verify_stopped_selector, deadline)
+    ):
+        raise LifecycleError(
+            "StateMirror pods remain outside the stopped workloads. "
+            "Retry the upgrade or roll it back before uninstall"
+        )
     log.info("all selected pods ended; Helm may remove StateMirror access")
 
 
@@ -312,6 +321,7 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     stop = sub.add_parser("stop")
     stop.add_argument("--selector")
+    stop.add_argument("--verify-stopped-selector")
     stop.add_argument("--deployment", action="append", default=[])
     stop.add_argument("--target-image")
     stop.add_argument("--keep-workload", action="append", default=[])
@@ -323,7 +333,9 @@ def main(argv=None) -> int:
     for command in sub.choices.values():
         command.add_argument("--namespace", default=detect_namespace())
     args = parser.parse_args(argv)
-    if args.command == "stop" and not (args.selector or args.deployment):
+    if args.command == "stop" and not (
+        args.selector or args.deployment or args.verify_stopped_selector
+    ):
         parser.error("stop requires --selector or --deployment")
     setup_logging("state_mirror.lifecycle")
     from kubernetes import client, config
@@ -340,6 +352,7 @@ def main(argv=None) -> int:
                     core,
                     args.namespace,
                     selector=args.selector,
+                    verify_stopped_selector=args.verify_stopped_selector,
                     deployments=tuple(args.deployment),
                     keep=tuple(args.keep_workload),
                     target_image=args.target_image,

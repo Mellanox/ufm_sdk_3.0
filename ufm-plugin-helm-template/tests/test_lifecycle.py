@@ -62,11 +62,13 @@ def test_stop_happens_before_regular_release_resources_are_removed():
     assert "--keep-workload" not in stop["args"]
     assert "--deployment" in stop["args"]
     assert "--selector" not in stop["args"]
+    assert "--verify-stopped-selector" in stop["args"]
     assert hook["spec"]["backoffLimit"] == 0
     sa = next(
         doc
         for doc in docs
         if doc["kind"] == "ServiceAccount" and doc["metadata"]["name"] == spec["serviceAccountName"]
+        and doc["metadata"]["annotations"]["helm.sh/hook"] == "pre-delete"
     )
     assert "pre-delete" in sa["metadata"]["annotations"]["helm.sh/hook"]
     assert int(sa["metadata"]["annotations"]["helm.sh/hook-weight"]) < 0
@@ -112,6 +114,7 @@ def test_post_delete_keeps_data_and_uses_independent_credentials():
         doc
         for doc in docs
         if doc["kind"] == "Role" and doc["metadata"]["name"] == spec["serviceAccountName"]
+        and doc["metadata"]["annotations"]["helm.sh/hook"] == "post-delete"
     )
     assert "post-delete" in role["metadata"]["annotations"]["helm.sh/hook"]
     assert all("delete" not in rule["verbs"] for rule in role["rules"])
@@ -327,3 +330,56 @@ def test_phase_permissions_and_wait_timeout():
     assert waits
     for wait in waits:
         assert {"name": "STATE_MIRROR_WAIT_TIMEOUT_SECONDS", "value": "42"} in wait["env"]
+
+
+def test_hooks_replace_access_from_failed_phase():
+    docs = render()
+    for kind in ("ServiceAccount", "Role", "RoleBinding"):
+        hooks = [
+            d["metadata"]
+            for d in docs
+            if d["kind"] == kind
+            and "helm.sh/hook" in d["metadata"].get("annotations", {})
+        ]
+        assert len(hooks) == 3
+        assert len({h["name"] for h in hooks}) == 1
+        assert all(
+            "before-hook-creation" in h["annotations"]["helm.sh/hook-delete-policy"]
+            for h in hooks
+        )
+
+
+def test_timeout_schema_rejects_scientific_notation(tmp_path):
+    values = tmp_path / "values.yaml"
+    values.write_text("stateMirror: {waitTimeoutSeconds: 1000000}")
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        render("-f", str(values))
+    assert "waitTimeoutSeconds" in exc.value.stderr
+
+
+@pytest.mark.parametrize("backend", ["configmap", "redis"])
+def test_upgrade_checks_live_exports(tmp_path, monkeypatch, backend):
+    chart = shutil.copytree(CHART, tmp_path / "chart")
+    monkeypatch.setitem(render.__globals__, "CHART", chart)
+    args = [
+        "--is-upgrade",
+        "--set",
+        f"stateMirror.backend={backend}",
+        "--set",
+        "redis.external.host=valkey",
+    ]
+    assert render(*args)  # offline lookup
+    template = chart / "templates/plugin-state-mirror-classifier.yaml"
+    template.write_text(
+        template.read_text().replace(
+            'lookup "v1" "ConfigMap" $namespace $cmName',
+            'ternary (dict "data" (dict "state_mirror.yaml" '
+            '"exports: [{name: config}, {name: old}]")) dict (eq $name "plugin_both")',
+        )
+    )
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        render(*args)
+    assert "keep export old" in exc.value.stderr
+    assert render(
+        *args, "--set", "plugins.entries.plugin_both.stateMirror.retiredExports[0]=old"
+    )
