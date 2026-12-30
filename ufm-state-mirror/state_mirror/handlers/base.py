@@ -188,9 +188,6 @@ class BaseHandler:
         # Set by a full scan: also compare with what the backend holds, where a
         # handler would otherwise skip the entry as unchanged.
         self.verify_stored = False
-        # Directory event passes compare local descriptors with the last
-        # successful ConfigMap publication. Never cache bodies or write tokens.
-        self._verified_children: dict[str, PublishedFile] = {}
         # The entry whose export root is checked. It is this entry, except for the
         # handler that reads the old key of a member: that one has no export, and
         # takes the boundary of the member it stands in for.
@@ -364,15 +361,15 @@ class BaseHandler:
         fs_path: str,
         child: Optional[str] = None,
         status: Optional[os.stat_result] = None,
-    ) -> Optional[bool]:
+    ) -> bool:
         """Write ``body`` if it changed and report the file to the publisher.
 
         ``child`` is the path below a directory entry. ``status`` is the
         ``fstat`` of the descriptor ``body`` was read from, so the mode and
         owner describe the same file as the body even when the path is
-        removed or replaced after the read. Returns True for a write,
-        False for a backend comparison and None for a local match.
-        Report every file so the publisher can reconcile member changes.
+        removed or replaced after the read. Returns whether a body was
+        written. The file is reported whether or not it changed, so the export
+        manifest lists every file that is in the backend.
         """
         if self.publication is None:
             return self._push_if_changed(key, body)
@@ -397,24 +394,9 @@ class BaseHandler:
             gid=status.st_gid,
             dirs=self._dirs_above(child),
         )
-        remember = child is not None and isinstance(self.store, ConfigMapStore)
-        if remember:
-            # Forget the old result before a write that might fail after
-            # reaching the server. Retrying must resolve an ambiguous result.
-            previous = self._verified_children.pop(key, None)
-            if not self.verify_stored and previous == file:
-                self.publication.published(file)
-                self._verified_children[key] = file
-                return None
         sent = self._push_if_changed(key, body, file)
         self.publication.published(file)
-        if remember and len(self._verified_children) < 1024:
-            self._verified_children[key] = file
         return sent
-
-    def invalidate_children(self) -> None:
-        """A directory delete can remove a subtree from the manifest."""
-        self._verified_children.clear()
 
     def _dirs_above(self, child: Optional[str]) -> tuple[tuple[str, int, int, int], ...]:
         """Mode and owner of the directories between the member root and ``child``."""

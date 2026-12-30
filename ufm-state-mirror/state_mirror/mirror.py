@@ -457,8 +457,6 @@ class Mirror:
             # subscribers act on. The manifest is written at the end of this
             # cycle; the body is deleted after that, when a grace period is over.
             child = os.path.relpath(fs_path, entry_path) if handler.entry.is_directory else None
-            if child is not None:
-                handler.invalidate_children()
             self._publisher.removed(handler.entry.export, handler.export_path_of(child))
             return False
         if handler.entry.is_directory:

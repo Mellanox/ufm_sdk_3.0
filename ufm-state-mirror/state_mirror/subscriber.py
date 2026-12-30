@@ -74,7 +74,6 @@ import hashlib
 import logging
 import os
 import stat
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, suppress
 from dataclasses import dataclass
 from typing import Callable, Iterator, Optional
@@ -82,7 +81,7 @@ from typing import Callable, Iterator, Optional
 from state_mirror import keys, wire
 from state_mirror.classifier import VIEW_PRIVATE_DIR, Classifier, Import, view_layout_problem
 from state_mirror.publisher import Manifest, ManifestFile, read_manifest
-from state_mirror.store import ConfigMapStore, Store
+from state_mirror.store import Store
 
 log = logging.getLogger(__name__)
 
@@ -90,7 +89,6 @@ log = logging.getLogger(__name__)
 # itself. It is not readable by other users.
 PRIVATE_DIR = VIEW_PRIVATE_DIR
 STAGING_DIR = "staging"
-CONFIGMAP_FETCH_WORKERS = 4
 PRIVATE_DIR_MODE = 0o700
 VIEW_DIR_MODE = 0o755
 
@@ -362,9 +360,12 @@ class _Pass:
                 if local[1] != self._mode(entry):
                     remode.append(path)
                 continue
+            body = self._fetch(manifest, path, entry)
+            try:
+                self._stage(staging_fd, path, body, self._mode(entry))
+            except OSError as exc:
+                raise self._fail(REASON_LOCAL, f"cannot stage {path}: {exc}") from exc
             (created if local is None else updated).append(path)
-
-        self._stage_changes(manifest, files, staging_fd, created + updated)
 
         # Every file is verified. Put the new and changed files in place, then
         # remove what the manifest no longer lists.
@@ -409,30 +410,6 @@ class _Pass:
                 "" if manifest.complete else "; the manifest is incomplete, nothing was removed",
             )
         return result
-
-    def _stage_changes(
-        self, manifest: Manifest, files: dict[str, ManifestFile], staging_fd: int, paths: list[str]
-    ) -> None:
-        def fetch(path: str) -> bytes:
-            return self._fetch(manifest, path, files[path])
-
-        def stage(path: str, body: bytes) -> None:
-            try:
-                self._stage(staging_fd, path, body, self._mode(files[path]))
-            except OSError as exc:
-                raise self._fail(REASON_LOCAL, f"cannot stage {path}: {exc}") from exc
-
-        if len(paths) < 2 or not isinstance(self.store, ConfigMapStore):
-            for path in paths:
-                stage(path, fetch(path))
-            return
-        # Limit both in-flight requests and retained bodies. Only the pass
-        # thread touches staging, and all readers finish before cleanup.
-        with ThreadPoolExecutor(max_workers=CONFIGMAP_FETCH_WORKERS) as pool:
-            for start in range(0, len(paths), CONFIGMAP_FETCH_WORKERS):
-                batch = paths[start : start + CONFIGMAP_FETCH_WORKERS]
-                for path, body in zip(batch, pool.map(fetch, batch)):
-                    stage(path, body)
 
     # --- configuration ---------------------------------------------------
 
