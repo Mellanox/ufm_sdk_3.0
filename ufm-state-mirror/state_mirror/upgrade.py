@@ -56,6 +56,7 @@ HELM_OWNED_PATHS = (
 
 MANIFEST_KEY = keys.LEGACY_UPGRADE_KEY
 DEPLOYMENT_ENV = "STATE_MIRROR_DEPLOYMENT_ID"
+CONFIRM_LEGACY_ENV = "STATE_MIRROR_CONFIRM_LEGACY_UPGRADE"
 MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_HANDLER = "upgrade_manifest"
 HANDOFF_LABEL = "state-mirror.nvidia.com/upgrade-handoff"
@@ -379,7 +380,9 @@ def resolve_legacy_source_version(
     optional classifier objects are valid.  Any object which is present must
     have a valid body/metadata pair.  No objects means this is genuinely fresh
     durable state.  Once a transaction commits, the manifest is authoritative
-    and this legacy resolution path is no longer used.
+    and this legacy resolution path is no longer used. When checking a
+    committed version, validate all files but resolve the version only
+    from keys owned by this deployment.
     """
     candidates: list[tuple[str, str]] = []
     raw_keys = set(store.list_keys(""))
@@ -395,6 +398,13 @@ def resolve_legacy_source_version(
                 if meta.written_at is None
                 else _validated_timestamp(meta.written_at, f"persisted object {key!r}")
             )
+            if committed_version:
+                if compare_versions(version, committed_version) > 0:
+                    raise UpgradeError("stored files are newer than the committed upgrade handoff")
+                # A legacyKey can be shared. Only this deployment's own
+                # files can independently corroborate an unscoped handoff.
+                if keys.scope_of(key) is None:
+                    continue
             candidates.append((stamp, version))
     if not candidates:
         return None
@@ -407,10 +417,6 @@ def resolve_legacy_source_version(
             "legacy upgrade record and stored files found without a release handoff. "
             "Recover the matching handoff before upgrading"
         )
-    if committed_version and any(
-        compare_versions(version, committed_version) > 0 for _, version in candidates
-    ):
-        raise UpgradeError("stored files are newer than the committed upgrade handoff")
     newest = max(stamp for stamp, _version in candidates)
     resolved = ""
     for stamp, version in candidates:
@@ -569,16 +575,19 @@ def _operation_for_preflight(
     """Reuse an identical retry and reject active conflicts in the same deployment."""
     named_handoff = None
     for existing in _handoffs(api, handoff_name):
+        scope = _handoff_scope(existing)
         if existing.get("name") == handoff_name:
             named_handoff = existing
+        elif scope != deployment_id:
+            continue
         values = _validate_handoff_payload(existing.get("data"))
         live_mode = values["STATE_MIRROR_UPGRADE_MODE"]
-        if _handoff_scope(existing) != deployment_id:
-            if existing.get("name") == handoff_name:
-                if live_mode != "committed":
-                    raise UpgradeError("finish the pending upgrade before changing deployment")
-                if compare_versions(values["STATE_MIRROR_TARGET_VERSION"], target_version) > 0:
-                    raise UpgradeError("downgrade refused across deployments")
+        if scope != deployment_id:
+            # Only the named handoff may cross scopes during an ID change.
+            if live_mode != "committed":
+                raise UpgradeError("finish the pending upgrade before changing deployment")
+            if compare_versions(values["STATE_MIRROR_TARGET_VERSION"], target_version) > 0:
+                raise UpgradeError("downgrade refused across deployments")
             continue
         if live_mode == "committed":
             if existing.get("name") != handoff_name:
@@ -725,6 +734,19 @@ def _preflight_source(
         # Retry before commit, after preflight replaced the legacy handoff.
         baseline = values["STATE_MIRROR_SOURCE_VERSION"]
     files = resolve_legacy_source_version(store, classifier, committed_version=baseline)
+    if deployment_id and previous is None and files != baseline:
+        # Old preflight could copy both the operation and target from
+        # another release. Unchanged files may also legitimately be older.
+        operation = values["STATE_MIRROR_OPERATION_ID"]
+        confirmation = f"{deployment_id}:{baseline}:{operation}"
+        if os.environ.get(CONFIRM_LEGACY_ENV) != confirmation:
+            raise UpgradeError(
+                f"cannot verify legacy upgrade {handoff_name!r} for {deployment_id!r} "
+                f"(deployment file version {files!r}, legacy target {baseline!r}). "
+                "Check this release's migration history independently. Only if verified, "
+                f"retry with stateMirror.upgrade.confirmLegacyUpgrade={confirmation} "
+                f"({CONFIRM_LEGACY_ENV}). Otherwise recover the matching backup."
+            )
     return None, baseline or files
 
 
@@ -899,10 +921,18 @@ def _read_handoff_dir(path: str) -> tuple[dict[str, str], dict[str, str]]:
 
 def _find_handoff(api: ConfigMapApi, operation_id: str) -> dict:
     matches: list[dict] = []
+    expected = os.environ.get(DEPLOYMENT_ENV)
+    scan_by_scope = expected is not None and not os.environ.get(HANDOFF_NAME_ENV)
     for cm in _handoffs(api):
+        if scan_by_scope and _handoff_scope(cm) != expected:
+            continue
         values = _validate_handoff_payload(cm.get("data"))
         if values.get("STATE_MIRROR_OPERATION_ID") == operation_id:
             matches.append(cm)
+    if not matches and scan_by_scope:
+        raise UpgradeError(
+            f"no live handoff for deployment {expected!r} and operation {operation_id}"
+        )
     if len(matches) != 1:
         raise UpgradeError(
             "mounted transaction conflicts with live state: "
