@@ -38,6 +38,8 @@ CONTROL_SEGMENT = "state-mirror"
 KIND_MANIFEST = "manifest"
 KIND_PUBLISHER = "publisher"
 KIND_INDEX = "index"
+KIND_UPGRADE = "upgrade-manifest"
+LEGACY_UPGRADE_KEY = "state-mirror:upgrade-manifest"
 
 _NAME = r"[a-z0-9][a-z0-9-]*"
 # Both are used with ``fullmatch``. The rest of an owned key is a file path and
@@ -76,6 +78,13 @@ def events_channel(deployment_id: str, owner: str) -> str:
     return f"{owner_prefix(deployment_id, owner)}{CONTROL_SEGMENT}:events"
 
 
+def upgrade_key(deployment_id: Optional[str]) -> str:
+    if deployment_id is None:
+        return LEGACY_UPGRADE_KEY
+    # Older inventories skip every owner key, including unknown controls.
+    return f"{owner_prefix(deployment_id, 'ufm')}{CONTROL_SEGMENT}:{KIND_UPGRADE}"
+
+
 def index_key(deployment_id: str) -> str:
     return f"ufm:{deployment_id}:{CONTROL_SEGMENT}:index"
 
@@ -85,7 +94,7 @@ class KeyScope:
     """What a key (or a listing prefix) says about where it belongs."""
 
     deployment_id: str
-    owner: Optional[str] = None  # None for the index
+    owner: Optional[str] = None  # None for deployment-wide controls
     kind: Optional[str] = None  # None for a file body
 
 
@@ -105,6 +114,11 @@ def scope_of(key: str) -> Optional[KeyScope]:
     kind = None
     if rest == f"{CONTROL_SEGMENT}:publisher":
         kind = KIND_PUBLISHER
+    elif match.group("owner") == "ufm" and rest in (
+        f"{CONTROL_SEGMENT}:{KIND_UPGRADE}",
+        f"{CONTROL_SEGMENT}:{KIND_UPGRADE}:meta",
+    ):
+        kind = KIND_UPGRADE
     elif rest.startswith(f"{CONTROL_SEGMENT}:manifest:"):
         kind = KIND_MANIFEST
     return KeyScope(match.group("deployment"), match.group("owner"), kind)

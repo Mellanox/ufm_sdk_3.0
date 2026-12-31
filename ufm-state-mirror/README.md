@@ -931,6 +931,55 @@ Allow enough pod termination time for both the application and the sidecar.
 Only writes visible before the final scan and successfully published are
 expected to survive replacement.
 
+## Upgrade records for shared backends
+
+Preflight stores the deployment ID in the release handoff ConfigMap's
+`state-mirror.nvidia.com/deployment` label. Older sidecars can still parse
+`upgrade.env`. Commit verifies the mounted transaction against the live
+handoff. The UFM chart passes its name in `STATE_MIRROR_HANDOFF_CONFIGMAP`
+and, with sharing enabled, the expected `STATE_MIRROR_DEPLOYMENT_ID`.
+
+For Redis or Valkey, the UFM owner permission `~ufm:fabric-a:owner:ufm:*`
+covers `ufm:fabric-a:owner:ufm:state-mirror:upgrade-manifest` and its `:meta`
+companion. Older inventory readers recognize both as owner keys.
+The entries classifier still needs a dedicated backend and read
+and write access to `state-mirror:upgrade-manifest` and its `:meta`.
+
+### Migrating an existing release
+
+On a clean UFM install the chart passes `STATE_MIRROR_INITIAL_INSTALL=true`
+to restore. When no files or export manifests were restored, it records the
+initial version under the deployment ID before publication. A restart keeps
+the existing record. An unrelated legacy record cannot set this version.
+
+Back up the backend and release handoff together. Finish pending upgrades
+before changing the deployment ID or switching sharing on or off. The first
+upgrade from an unlabelled committed handoff needs temporary read access to
+both legacy keys. Preflight checks the operation and version against the
+legacy record and refuses newer file versions. Older engines could copy a
+different release's operation and target into this handoff. Preflight
+therefore checks the most recently written files under this deployment's
+own keys. When their resolved UFM version matches the target, migration
+proceeds automatically. Shared legacy keys cannot confirm the version.
+
+If those files are absent or older, verify the last successful migration
+from this release's own upgrade logs or a verified backup. If it matches
+the legacy target, retry once with
+`stateMirror.upgrade.confirmLegacyUpgrade=<deployment-id>:<legacy-target>:<operation-id>`
+in the UFM chart. This sets `STATE_MIRROR_CONFIRM_LEGACY_UPGRADE` for
+preflight only. Clear the value after use. Never confirm based on the
+handoff alone. If the target is wrong or cannot be verified, recover the
+matching backend and handoff from backup. The check cannot override a
+newer stored version or a transaction mismatch. The upgrade leaves the
+legacy record intact. Remove temporary permissions after migration.
+
+If stored files and a legacy record survive but the release handoff is lost,
+or another release has overwritten the legacy record, recover the matching
+handoff and backend from a verified backup before retrying. A fresh release
+without stored files can start independently. Changing IDs after an identity
+reset or disabling sharing selects the destination's own state. Neither
+operation copies files between deployments.
+
 ## Stale handoff recovery
 
 When a committed handoff has no matching upgrade manifest, use the read-only
@@ -1031,7 +1080,7 @@ subscribers; it is not treated as an authorized retirement.
 
 ### Release lifecycle and recovery
 
-The matching UFM and plugin charts require StateMirror image `2.0.0-2` or later.
+Lifecycle support requires StateMirror `2.0.0-2` or later. Deployment-scoped upgrades require an image built with SDK #431. The published `2.0.0-3` predates that change.
 Build and publish that image before using their new lifecycle hooks. An older
 image does not contain `state_mirror.lifecycle` or the explicit-retirement policy.
 

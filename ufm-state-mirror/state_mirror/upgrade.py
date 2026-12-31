@@ -39,11 +39,11 @@ from typing import Optional, Protocol
 
 from state_mirror import identity, inventory, keys, wire
 from state_mirror.backends import Backend, backend_from_env, build_store
-from state_mirror.classifier import Classifier, Entry
+from state_mirror.classifier import NAME_RE, Classifier, Entry
 from state_mirror.index import Claims, default_claimant
 from state_mirror.k8s_client import configmap_api_from_env, detect_namespace
 from state_mirror.logconfig import setup_logging
-from state_mirror.store import Store
+from state_mirror.store import DEPLOYMENT_LABEL, Store
 
 log = logging.getLogger(__name__)
 
@@ -54,7 +54,9 @@ HELM_OWNED_PATHS = (
     f"{FILES_ROOT}/.helm_config_checksum",
 )
 
-MANIFEST_KEY = "state-mirror:upgrade-manifest"
+MANIFEST_KEY = keys.LEGACY_UPGRADE_KEY
+DEPLOYMENT_ENV = "STATE_MIRROR_DEPLOYMENT_ID"
+CONFIRM_LEGACY_ENV = "STATE_MIRROR_CONFIRM_LEGACY_UPGRADE"
 MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_HANDLER = "upgrade_manifest"
 HANDOFF_LABEL = "state-mirror.nvidia.com/upgrade-handoff"
@@ -246,22 +248,29 @@ def preserve_paths(classifier: Classifier) -> list[str]:
 def validate_path_ownership(classifier: Classifier) -> None:
     """Reject classifier entries that can own files controlled by Helm/UFM."""
     conflicts: list[str] = []
+    reserved = {MANIFEST_KEY, keys.upgrade_key(classifier.deployment_id)}
+    reserved.update(wire.meta_key(key) for key in tuple(reserved))
     for entry in classifier.entries:
         for owned in HELM_OWNED_PATHS:
             if _entry_owns_path(entry, owned):
                 conflicts.append(f"{entry.path} overlaps Helm-owned {owned}")
         key = entry.redis_key_prefix if entry.is_directory else entry.redis_key
         assert key is not None
-        reserved = (MANIFEST_KEY, wire.meta_key(MANIFEST_KEY))
         for candidate in (key, entry.legacy_key):
             if candidate is None:
                 continue
+            scope = keys.scope_of(candidate)
             if (
-                entry.is_directory
-                and any(
-                    candidate.startswith(item) or item.startswith(candidate) for item in reserved
+                (scope and scope.kind == keys.KIND_UPGRADE)
+                or (
+                    entry.is_directory
+                    and any(
+                        candidate.startswith(item) or item.startswith(candidate)
+                        for item in reserved
+                    )
                 )
-            ) or (not entry.is_directory and candidate in reserved):
+                or (not entry.is_directory and candidate in reserved)
+            ):
                 conflicts.append(f"backend key {candidate!r} overlaps the durable upgrade manifest")
     if conflicts:
         raise UpgradeError("classifier/Helm path ownership conflict: " + "; ".join(conflicts))
@@ -285,11 +294,12 @@ def _entry_owns_path(entry: Entry, candidate: str) -> bool:
 
 def _load_manifest_record(
     store: Store,
+    key: str,
 ) -> tuple[Optional[UpgradeManifest], Optional[tuple[bytes, wire.Meta]]]:
-    result = store.get(MANIFEST_KEY)
+    result = store.get(key)
     if result is None:
-        keys = set(store.list_keys(MANIFEST_KEY))
-        if MANIFEST_KEY in keys or wire.meta_key(MANIFEST_KEY) in keys:
+        listed = set(store.list_keys(key))
+        if key in listed or wire.meta_key(key) in listed:
             raise UpgradeError("durable upgrade manifest is missing body or metadata")
         return None, None
     body, meta = result
@@ -301,8 +311,20 @@ def _load_manifest_record(
     return manifest, (body, meta)
 
 
-def load_manifest(store: Store) -> Optional[UpgradeManifest]:
-    return _load_manifest_record(store)[0]
+def load_manifest(store: Store, deployment_id: Optional[str] = None) -> Optional[UpgradeManifest]:
+    return _load_manifest_record(store, keys.upgrade_key(deployment_id))[0]
+
+
+def initialize_manifest(
+    store: Store, deployment_id: Optional[str], version: str, operation_id: Optional[str] = None
+) -> None:
+    """Record a baseline when no migration is needed. Never replace an existing record."""
+    version = _validated_version(version, "initial")
+    manifest = UpgradeManifest(version, version, operation_id or uuid.uuid4().hex, _utcnow_iso())
+    body = manifest.to_bytes()
+    meta = wire.build_meta(body, MANIFEST_HANDLER, version, "state-mirror:upgrade")
+    if not store.put_if_unchanged(keys.upgrade_key(deployment_id), None, body, meta):
+        raise UpgradeError("durable upgrade manifest changed during initialization")
 
 
 def _entry_store_keys(raw_keys: set[str], entry: Entry) -> set[str]:
@@ -341,7 +363,13 @@ def _stored_keys(raw_keys: set[str], key: str, is_directory: bool) -> set[str]:
     return set()
 
 
-def resolve_legacy_source_version(store: Store, classifier: Classifier) -> Optional[str]:
+def resolve_legacy_source_version(
+    store: Store,
+    classifier: Classifier,
+    *,
+    missing_handoff: bool = False,
+    committed_version: Optional[str] = None,
+) -> Optional[str]:
     """Resolve the source version from verified legacy classifier objects.
 
     Each object records the UFM version that last wrote it, and the sidecar only
@@ -352,7 +380,9 @@ def resolve_legacy_source_version(store: Store, classifier: Classifier) -> Optio
     optional classifier objects are valid.  Any object which is present must
     have a valid body/metadata pair.  No objects means this is genuinely fresh
     durable state.  Once a transaction commits, the manifest is authoritative
-    and this legacy resolution path is no longer used.
+    and this legacy resolution path is no longer used. When checking a
+    committed version, validate all files but resolve the version only
+    from keys owned by this deployment.
     """
     candidates: list[tuple[str, str]] = []
     raw_keys = set(store.list_keys(""))
@@ -368,9 +398,25 @@ def resolve_legacy_source_version(store: Store, classifier: Classifier) -> Optio
                 if meta.written_at is None
                 else _validated_timestamp(meta.written_at, f"persisted object {key!r}")
             )
+            if committed_version:
+                if compare_versions(version, committed_version) > 0:
+                    raise UpgradeError("stored files are newer than the committed upgrade handoff")
+                # A legacyKey can be shared. Only this deployment's own
+                # files can independently corroborate an unscoped handoff.
+                if keys.scope_of(key) is None:
+                    continue
             candidates.append((stamp, version))
     if not candidates:
         return None
+    if (
+        missing_handoff
+        and classifier.deployment_id
+        and (MANIFEST_KEY in raw_keys or wire.meta_key(MANIFEST_KEY) in raw_keys)
+    ):
+        raise UpgradeError(
+            "legacy upgrade record and stored files found without a release handoff. "
+            "Recover the matching handoff before upgrading"
+        )
     newest = max(stamp for stamp, _version in candidates)
     resolved = ""
     for stamp, version in candidates:
@@ -445,14 +491,6 @@ def _upgrade_env(transaction: UpgradeTransaction, mode: str = "upgrade") -> str:
     return "\n".join(lines) + "\n"
 
 
-def _fresh_env(target_version: str, operation_id: str) -> str:
-    return (
-        "STATE_MIRROR_UPGRADE_MODE=fresh\n"
-        f"STATE_MIRROR_TARGET_VERSION={target_version}\n"
-        f"STATE_MIRROR_OPERATION_ID={operation_id}\n"
-    )
-
-
 def _handoff_data(
     mode: str,
     transaction: UpgradeTransaction,
@@ -460,10 +498,8 @@ def _handoff_data(
     source_gv: Optional[str] = None,
     paths: Optional[list[str]] = None,
 ) -> dict[str, str]:
-    if mode == "fresh":
-        return {"upgrade.env": _fresh_env(transaction.target_version, transaction.operation_id)}
-    if mode == "committed":
-        return {"upgrade.env": _upgrade_env(transaction, mode="committed")}
+    if mode in ("fresh", "committed"):
+        return {"upgrade.env": _upgrade_env(transaction, mode=mode)}
     assert source_gv is not None
     assert paths is not None
     return {
@@ -489,6 +525,21 @@ def _read_source_gv(api: ConfigMapApi, name: str, key: str) -> str:
                 f"source ConfigMap {name!r} key {key!r} is not decodable UTF-8 text: {exc}"
             ) from exc
     raise UpgradeError(f"source ConfigMap {name!r} is missing text key {key!r}")
+
+
+def _handoff_labels(deployment_id: Optional[str]) -> dict[str, str]:
+    # Older images validate the exact upgrade.env keys of every handoff.
+    labels = {HANDOFF_LABEL: HANDOFF_LABEL_VALUE}
+    if deployment_id is not None:
+        labels[DEPLOYMENT_LABEL] = deployment_id
+    return labels
+
+
+def _handoff_scope(cm: dict) -> Optional[str]:
+    deployment = (cm.get("labels") or {}).get(DEPLOYMENT_LABEL)
+    if deployment is not None and not NAME_RE.fullmatch(deployment):
+        raise UpgradeError("invalid handoff deployment ID")
+    return deployment
 
 
 def _handoffs(api: ConfigMapApi, expected_name: Optional[str] = None) -> list[dict]:
@@ -517,17 +568,30 @@ def _operation_for_preflight(
     source_version: str,
     target_version: str,
     requested_operation_id: Optional[str],
+    deployment_id: Optional[str],
     source_gv: Optional[str] = None,
     paths: Optional[list[str]] = None,
 ) -> tuple[str, Optional[str]]:
-    """Reuse an identical retry and reject any globally active conflict."""
+    """Reuse an identical retry and reject active conflicts in the same deployment."""
     named_handoff = None
     for existing in _handoffs(api, handoff_name):
+        scope = _handoff_scope(existing)
         if existing.get("name") == handoff_name:
             named_handoff = existing
+        elif scope != deployment_id:
+            continue
         values = _validate_handoff_payload(existing.get("data"))
         live_mode = values["STATE_MIRROR_UPGRADE_MODE"]
+        if scope != deployment_id:
+            # Only the named handoff may cross scopes during an ID change.
+            if live_mode != "committed":
+                raise UpgradeError("finish the pending upgrade before changing deployment")
+            if compare_versions(values["STATE_MIRROR_TARGET_VERSION"], target_version) > 0:
+                raise UpgradeError("downgrade refused across deployments")
+            continue
         if live_mode == "committed":
+            if existing.get("name") != handoff_name:
+                continue
             live_operation = values["STATE_MIRROR_OPERATION_ID"]
             live_target = values["STATE_MIRROR_TARGET_VERSION"]
             if mode == "committed":
@@ -572,14 +636,6 @@ def _operation_for_preflight(
             raise UpgradeError("existing handoff payload conflicts with requested transaction")
         return operation_id, _resource_version(existing)
     resource_version = _resource_version(named_handoff) if named_handoff is not None else None
-    if named_handoff is not None:
-        values = _parse_env((named_handoff.get("data") or {}).get("upgrade.env", ""))
-        if (
-            mode != "committed"
-            and values.get("STATE_MIRROR_UPGRADE_MODE") == "committed"
-            and values.get("STATE_MIRROR_TARGET_VERSION") == target_version
-        ):
-            raise UpgradeError("handoff transaction was already committed")
     return _validated_operation_id(requested_operation_id or uuid.uuid4().hex), resource_version
 
 
@@ -598,6 +654,7 @@ def _write_preflight_handoff(
     source_version: str,
     target_version: str,
     requested_operation_id: Optional[str],
+    deployment_id: Optional[str],
     source_gv: Optional[str] = None,
     paths: Optional[list[str]] = None,
 ) -> UpgradeTransaction:
@@ -610,6 +667,7 @@ def _write_preflight_handoff(
             source_version,
             target_version,
             operation_id,
+            deployment_id,
             source_gv,
             paths,
         )
@@ -618,7 +676,7 @@ def _write_preflight_handoff(
         if api.write_cm_cas(
             handoff_name,
             expected_resource_version=resource_version,
-            labels={HANDOFF_LABEL: HANDOFF_LABEL_VALUE},
+            labels=_handoff_labels(deployment_id),
             annotations={},
             data=data,
             binary_data={},
@@ -637,27 +695,67 @@ def _missing_manifest(name: Optional[str]) -> UpgradeError:
     )
 
 
-def _validate_committed_authority(
-    api: ConfigMapApi,
-    handoff_name: str,
-    manifest: Optional[UpgradeManifest],
-) -> None:
-    for handoff in _handoffs(api, handoff_name):
-        if handoff.get("name") != handoff_name:
-            continue
-        values = _validate_handoff_payload(handoff.get("data"))
-        if values.get("STATE_MIRROR_UPGRADE_MODE") != "committed":
-            return
+def _preflight_source(
+    store: Store, api: ConfigMapApi, handoff_name: str, classifier: Classifier
+) -> tuple[Optional[UpgradeManifest], Optional[str]]:
+    """Check the release handoff before trusting a version from another key layout."""
+    deployment_id = classifier.deployment_id
+    manifest = load_manifest(store, deployment_id)
+    handoff = next(
+        (cm for cm in _handoffs(api, handoff_name) if cm.get("name") == handoff_name), None
+    )
+    if handoff is None:
+        return manifest, manifest.target_version if manifest else resolve_legacy_source_version(
+            store, classifier, missing_handoff=True
+        )
+
+    values = _validate_handoff_payload(handoff.get("data"))
+    previous = _handoff_scope(handoff)
+    mode = values["STATE_MIRROR_UPGRADE_MODE"]
+    if mode != "committed" and previous != deployment_id:
+        raise UpgradeError("finish the pending upgrade before changing deployment")
+    if mode == "committed" and previous == deployment_id:
         if manifest is None:
             raise _missing_manifest(handoff_name)
-        transaction = UpgradeTransaction(
-            manifest.source_version,
-            manifest.target_version,
-            manifest.operation_id,
-        )
-        if (handoff.get("data") or {}) != _handoff_data("committed", transaction):
-            raise UpgradeError("committed handoff conflicts with durable upgrade manifest")
-        return
+        _check_committed(handoff, manifest)
+    if manifest:
+        return manifest, manifest.target_version
+
+    # A switch to another ID or back to entries uses the destination files.
+    # Only an old unlabelled transaction can supply a migration baseline.
+    baseline = None
+    if deployment_id and previous is None:
+        legacy = load_manifest(store)
+        if legacy is None:
+            raise _missing_manifest(handoff_name)
+        _check_committed(handoff, legacy)
+        baseline = legacy.target_version
+    elif deployment_id and mode == "upgrade":
+        # Retry before commit, after preflight replaced the legacy handoff.
+        baseline = values["STATE_MIRROR_SOURCE_VERSION"]
+    files = resolve_legacy_source_version(store, classifier, committed_version=baseline)
+    if deployment_id and previous is None and files != baseline:
+        # Old preflight could copy both the operation and target from
+        # another release. Unchanged files may also legitimately be older.
+        operation = values["STATE_MIRROR_OPERATION_ID"]
+        confirmation = f"{deployment_id}:{baseline}:{operation}"
+        if os.environ.get(CONFIRM_LEGACY_ENV) != confirmation:
+            raise UpgradeError(
+                f"cannot verify legacy upgrade {handoff_name!r} for {deployment_id!r} "
+                f"(deployment file version {files!r}, legacy target {baseline!r}). "
+                "Check this release's migration history independently. Only if verified, "
+                f"retry with stateMirror.upgrade.confirmLegacyUpgrade={confirmation} "
+                f"({CONFIRM_LEGACY_ENV}). Otherwise recover the matching backup."
+            )
+    return None, baseline or files
+
+
+def _check_committed(handoff: dict, manifest: UpgradeManifest) -> None:
+    transaction = UpgradeTransaction(
+        manifest.source_version, manifest.target_version, manifest.operation_id
+    )
+    if handoff["data"] != _handoff_data("committed", transaction):
+        raise UpgradeError("committed handoff conflicts with durable upgrade manifest")
 
 
 def _check_sharing(
@@ -724,17 +822,13 @@ def preflight(
     paths = preserve_paths(classifier)
     _check_sharing(classifier, store, configmaps, report_configmap, fail_on_uncovered, claimant)
 
-    manifest = load_manifest(store)
-    _validate_committed_authority(configmaps, handoff_configmap, manifest)
-    source_version = (
-        manifest.target_version
-        if manifest is not None
-        else resolve_legacy_source_version(store, classifier)
-    )
+    deployment_id = classifier.deployment_id
+    manifest, source_version = _preflight_source(store, configmaps, handoff_configmap, classifier)
     if source_version is None:
         _write_preflight_handoff(
             configmaps,
             handoff_name=handoff_configmap,
+            deployment_id=deployment_id,
             mode="fresh",
             source_version="",
             target_version=target_version,
@@ -763,24 +857,17 @@ def preflight(
             source_version,
             target_version,
             requested_operation,
+            deployment_id,
         )
         if manifest is None:
             # A same-version Helm change needs no UFM migration, but it still
             # needs durable authority so the committed handoff remains valid
             # across pod restarts.
-            manifest = UpgradeManifest(
-                source_version=source_version,
-                target_version=target_version,
-                operation_id=operation,
-                committed_at=_utcnow_iso(),
-            )
-            body = manifest.to_bytes()
-            meta = wire.build_meta(body, MANIFEST_HANDLER, target_version, "state-mirror:upgrade")
-            if not store.put_if_unchanged(MANIFEST_KEY, None, body, meta):
-                raise UpgradeError("durable upgrade manifest changed during preflight")
+            initialize_manifest(store, deployment_id, target_version, operation)
         _write_preflight_handoff(
             configmaps,
             handoff_name=handoff_configmap,
+            deployment_id=deployment_id,
             mode="committed",
             source_version=source_version,
             target_version=target_version,
@@ -795,6 +882,7 @@ def preflight(
     transaction = _write_preflight_handoff(
         configmaps,
         handoff_name=handoff_configmap,
+        deployment_id=deployment_id,
         mode="upgrade",
         source_version=source_version,
         target_version=target_version,
@@ -833,12 +921,21 @@ def _read_handoff_dir(path: str) -> tuple[dict[str, str], dict[str, str]]:
 
 def _find_handoff(api: ConfigMapApi, operation_id: str) -> dict:
     matches: list[dict] = []
+    expected = os.environ.get(DEPLOYMENT_ENV)
+    scan_by_scope = expected is not None and not os.environ.get(HANDOFF_NAME_ENV)
     for cm in _handoffs(api):
+        if scan_by_scope and _handoff_scope(cm) != expected:
+            continue
         values = _validate_handoff_payload(cm.get("data"))
         if values.get("STATE_MIRROR_OPERATION_ID") == operation_id:
             matches.append(cm)
+    if not matches and scan_by_scope:
+        raise UpgradeError(
+            f"no live handoff for deployment {expected!r} and operation {operation_id}"
+        )
     if len(matches) != 1:
         raise UpgradeError(
+            "mounted transaction conflicts with live state: "
             f"expected one handoff ConfigMap for operation {operation_id}, found {len(matches)}"
         )
     return matches[0]
@@ -910,7 +1007,12 @@ def commit(
         raise UpgradeError(f"handoff is not an upgrade transaction (mode={mode!r})")
 
     store.probe()
-    existing, existing_record = _load_manifest_record(store)
+    handoff = _find_handoff(configmaps, operation_id)
+    deployment_id = _handoff_scope(handoff)
+    expected = os.environ.get(DEPLOYMENT_ENV)
+    if expected is not None and expected != deployment_id:
+        raise UpgradeError("live handoff deployment ID differs from the expected deployment")
+    existing, existing_record = _load_manifest_record(store, keys.upgrade_key(deployment_id))
     write_manifest = False
     if mode == "committed":
         if existing is None:
@@ -958,7 +1060,6 @@ def commit(
     # Validate the authoritative live object before changing durable state.
     # The mounted ConfigMap can lag an earlier successful API update, so a live
     # committed mode is accepted only when the durable manifest already agrees.
-    handoff = _find_handoff(configmaps, operation_id)
     _validate_live_handoff(
         handoff,
         mounted_mode=mode,
@@ -972,14 +1073,14 @@ def commit(
     if write_manifest:
         body = manifest.to_bytes()
         meta = wire.build_meta(body, MANIFEST_HANDLER, target_version, "state-mirror:upgrade")
-        if not store.put_if_unchanged(MANIFEST_KEY, existing_record, body, meta):
+        if not store.put_if_unchanged(keys.upgrade_key(deployment_id), existing_record, body, meta):
             raise UpgradeError("durable upgrade manifest changed during commit")
 
     transaction = UpgradeTransaction(source_version, target_version, operation_id)
     if not configmaps.write_cm_cas(
         handoff["name"],
         expected_resource_version=_resource_version(handoff),
-        labels={HANDOFF_LABEL: HANDOFF_LABEL_VALUE},
+        labels=_handoff_labels(deployment_id),
         annotations={},
         data={"upgrade.env": _upgrade_env(transaction, mode="committed")},
         binary_data={},

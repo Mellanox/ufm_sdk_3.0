@@ -17,9 +17,9 @@ import copy
 
 import pytest
 
-from state_mirror import wire
+from state_mirror import identity, restore, wire
 from state_mirror.classifier import Classifier
-from state_mirror.store import ConfigMapStore, RedisStore
+from state_mirror.store import DEPLOYMENT_LABEL, ConfigMapStore, RedisStore
 from state_mirror.upgrade import (
     HANDOFF_LABEL,
     HANDOFF_LABEL_VALUE,
@@ -90,11 +90,11 @@ class FakeConfigMaps:
         self.objs.pop(name, None)
 
     def list_cms(self, label_selector, *, metadata_only=False):
-        key, value = label_selector.split("=", 1)
+        labels = dict(item.split("=", 1) for item in label_selector.split(","))
         return [
             copy.deepcopy(obj)
             for obj in self.objs.values()
-            if obj.get("labels", {}).get(key) == value
+            if all(obj.get("labels", {}).get(k) == v for k, v in labels.items())
         ]
 
     def source_gv(self, value="old-gv\n", binary=False):
@@ -396,17 +396,22 @@ class TestPreflight:
         with pytest.raises(wire.WireError, match="content hash mismatch"):
             _preflight(store, api, classifier)
 
-    def test_partial_manifest_fails_closed(self, backend, classifier):
+    @pytest.mark.parametrize("deployment", [None, "fabric-a"])
+    def test_partial_manifest_fails_closed(self, backend, classifier, deployment):
+        key = MANIFEST_KEY
+        if deployment:
+            key = "ufm:fabric-a:owner:ufm:state-mirror:upgrade-manifest"
+            classifier = _sharing(deployment)
         store, api = backend
         body = b"{}"
         if isinstance(store, RedisStore):
-            store._client.store[MANIFEST_KEY] = body
+            store._client.store[key] = body
         else:
-            _put(store, MANIFEST_KEY, "7.0.0", body)
+            _put(store, key, "7.0.0", body)
             name = next(
                 name
                 for name, cm in api.objs.items()
-                if cm.get("annotations", {}).get("state-mirror.nvidia.com/key") == MANIFEST_KEY
+                if cm.get("annotations", {}).get("state-mirror.nvidia.com/key") == key
             )
             api.objs[name]["data"].clear()
         with pytest.raises(UpgradeError, match="missing body or metadata"):
@@ -832,3 +837,329 @@ class TestNamedHandoff:
         monkeypatch.setenv("STATE_MIRROR_HANDOFF_CONFIGMAP", "ufm-upgrade")
         with pytest.raises(UpgradeError, match="not a StateMirror upgrade handoff"):
             _preflight(RedisStore(fake_redis), api, classifier)
+
+
+def _sharing(deployment, root="/opt/ufm/files/conf", *, legacy_key=None):
+    member = {"path": "a.conf", "handler": "blob"}
+    if legacy_key:
+        member["legacyKey"] = legacy_key
+    return Classifier.from_dict(
+        {
+            "schemaVersion": 2,
+            "deploymentId": deployment,
+            "owner": "ufm",
+            "exports": [
+                {
+                    "name": "conf",
+                    "root": str(root),
+                    "sharedRoot": "/opt/ufm/files/conf",
+                    "members": [member],
+                }
+            ],
+        }
+    )
+
+
+def _prepare(store, api, deployment, target):
+    api.source_gv()
+    return preflight(
+        classifier=_sharing(deployment),
+        target_version=target,
+        handoff_configmap=deployment,
+        source_gv_configmap="ufm-gv-cfg",
+        source_gv_key="gv.cfg",
+        store=store,
+        configmaps=api,
+    )
+
+
+def _finish(store, api, deployment, path, target):
+    path.mkdir()
+    for name, value in api.objs[deployment]["data"].items():
+        (path / name).write_text(value)
+    return commit(handoff_dir=str(path), target_version=target, store=store, configmaps=api)
+
+
+def test_independent_deployments_on_one_backend(backend, tmp_path):
+    store, api = backend
+    for name in ("fabric-a", "fabric-b"):
+        _put(store, _sharing(name).entries[0].redis_key, "7.0", b"customized")
+    for name in ("fabric-a", "fabric-b"):
+        txn = _prepare(store, api, name, "7.1")
+        assert txn.source_version == "7.0"
+        _finish(store, api, name, tmp_path / name, "7.1")
+    assert store.get(MANIFEST_KEY) is None
+    assert _prepare(store, api, "fabric-b", "7.2").source_version == "7.1"
+    _finish(store, api, "fabric-b", tmp_path / "next", "7.2")
+    a = _finish(store, api, "fabric-a", tmp_path / "restart", "7.1")
+    assert _prepare(store, api, "fabric-a", "7.1") is None
+    assert load_manifest(store, "fabric-a") == a
+    assert load_manifest(store, "fabric-b").target_version == "7.2"
+    assert store.get(_sharing("fabric-a").entries[0].redis_key)[0] == b"customized"
+    with pytest.raises(UpgradeError, match="downgrade"):
+        _prepare(store, api, "fabric-b", "7.1")
+
+
+def test_concurrent_fresh_and_same_version_handoffs(backend, tmp_path):
+    store, api = backend
+    _put(store, _sharing("a").entries[0].redis_key, "7.0")
+    _prepare(store, api, "b", "7.0")
+    _prepare(store, api, "a", "7.0")
+    for name in ("a", "b"):
+        assert api.objs[name]["labels"][DEPLOYMENT_LABEL] == name
+        assert "STATE_MIRROR_DEPLOYMENT_ID" not in api.objs[name]["data"]["upgrade.env"]
+        _finish(store, api, name, tmp_path / name, "7.0")
+        assert load_manifest(store, name).target_version == "7.0"
+        assert api.objs[name]["labels"][DEPLOYMENT_LABEL] == name
+
+
+@pytest.mark.parametrize("target", ["7.1.0", "7.2.0"])
+def test_borrowed_legacy_handoff_cannot_seed_or_skip_migration(
+    backend, classifier, tmp_path, monkeypatch, target
+):
+    store, api = backend
+    _preflight(store, api, classifier)
+    old = _finish(store, api, "ufm-upgrade", tmp_path / "legacy", "7.1.0")
+    # Older same-version preflight could copy both fields from the global
+    # record into a different release's own, otherwise valid handoff.
+    api.objs["b"] = copy.deepcopy(api.objs["ufm-upgrade"])
+    api.objs["b"]["name"] = "b"
+    api.delete_cm("ufm-upgrade")
+    original = api.read_cm("b")
+    key = _sharing("b").entries[0].redis_key
+    _put(store, key, "7.0.0", b"customized")
+    for confirmation in ("", f"a:7.1.0:{OPERATION_ID}", f"b:7.0.0:{OPERATION_ID}", "b:7.1.0:old"):
+        monkeypatch.setenv("STATE_MIRROR_CONFIRM_LEGACY_UPGRADE", confirmation)
+        with pytest.raises(UpgradeError, match="confirmLegacyUpgrade"):
+            _prepare(store, api, "b", target)
+        assert api.read_cm("b") == original
+        assert load_manifest(store, "b") is None
+        assert load_manifest(store) == old
+        assert store.get(key)[0] == b"customized"
+
+
+def test_legacy_key_alone_cannot_confirm_a_deployment(backend, classifier, tmp_path):
+    store, api = backend
+    _preflight(store, api, classifier)
+    _finish(store, api, "ufm-upgrade", tmp_path / "legacy", "7.1.0")
+    current = _sharing("a", legacy_key="ufm:state:a")
+    _put(store, "ufm:state:a", "7.1.0")
+    with pytest.raises(UpgradeError, match="confirmLegacyUpgrade"):
+        _preflight(store, api, current, "7.2")
+    assert load_manifest(store, "a") is None
+
+
+def test_matching_deployment_file_allows_automatic_migration(backend, classifier, tmp_path):
+    store, api = backend
+    _preflight(store, api, classifier)
+    _finish(store, api, "ufm-upgrade", tmp_path / "legacy", "7.1.0")
+    current = _sharing("a")
+    _put(store, current.entries[0].redis_key, "7.1.0")
+    assert _preflight(store, api, current, "7.2").source_version == "7.1.0"
+
+
+def test_malformed_handoff_only_blocks_its_own_deployment(backend, tmp_path, monkeypatch):
+    store, api = backend
+    _prepare(store, api, "a", "7.0")
+    api.objs["a"]["data"]["upgrade.env"] = "broken"
+    with pytest.raises(UpgradeError, match="upgrade.env"):
+        _prepare(store, api, "a", "7.0")
+    with pytest.raises(UpgradeError, match="upgrade.env"):
+        _preflight(store, api, _sharing("a"))
+    _put(store, _sharing("b").entries[0].redis_key, "7.0")
+    assert _prepare(store, api, "b", "7.1").source_version == "7.0"
+    monkeypatch.setenv("STATE_MIRROR_DEPLOYMENT_ID", "b")
+    _finish(store, api, "b", tmp_path / "commit", "7.1")
+    assert load_manifest(store, "b").target_version == "7.1"
+    assert api.objs["a"]["data"]["upgrade.env"] == "broken"
+
+
+def test_upgrade_sharing_on_off_and_back(backend, classifier, tmp_path, monkeypatch):
+    store, api = backend
+    _preflight(store, api, classifier)
+    old = _finish(store, api, "ufm-upgrade", tmp_path / "legacy", "7.1.0")
+    with pytest.raises(UpgradeError, match="confirmLegacyUpgrade"):
+        _preflight(store, api, _sharing("a"))
+    monkeypatch.setenv("STATE_MIRROR_CONFIRM_LEGACY_UPGRADE", f"a:7.1.0:{old.operation_id}")
+    for i, current in enumerate((_sharing("a"), classifier, _sharing("a"))):
+        assert _preflight(store, api, current) is None
+        monkeypatch.delenv("STATE_MIRROR_CONFIRM_LEGACY_UPGRADE", raising=False)
+        _finish(store, api, "ufm-upgrade", tmp_path / str(i), "7.1.0")
+        assert api.objs["ufm-upgrade"]["labels"].get(DEPLOYMENT_LABEL) == current.deployment_id
+        assert load_manifest(store) == old
+    assert load_manifest(store, "a").target_version == "7.1.0"
+
+
+def test_migration_uses_verified_legacy_version_and_keeps_old_key(
+    backend, classifier, tmp_path, monkeypatch
+):
+    store, api = backend
+    current = _sharing("a")
+    _put(store, current.entries[0].redis_key, "7.0")
+    _preflight(store, api, classifier)
+    old = _finish(store, api, "ufm-upgrade", tmp_path / "legacy", "7.1.0")
+    monkeypatch.setenv("STATE_MIRROR_CONFIRM_LEGACY_UPGRADE", f"a:7.1.0:{old.operation_id}")
+    assert _preflight(store, api, current, "7.2").source_version == "7.1.0"
+    monkeypatch.delenv("STATE_MIRROR_CONFIRM_LEGACY_UPGRADE")
+    assert _preflight(store, api, current, "7.2").source_version == "7.1.0"
+    _finish(store, api, "ufm-upgrade", tmp_path / "new", "7.2")
+    assert load_manifest(store) == old
+    assert load_manifest(store, "a").target_version == "7.2"
+
+
+def test_change_after_identity_reset(backend, tmp_path):
+    store, api = backend
+    claimant = "ns/release/ufm"
+    first = _sharing("a")
+    _preflight(store, api, first)
+    _finish(store, api, "ufm-upgrade", tmp_path / "first", "7.1.0")
+    identity.write(store, claimant, first.identity, ufm_version="7.1.0", written_by="test")
+    args = dict(
+        classifier=_sharing("b"),
+        target_version="7.1.0",
+        handoff_configmap="ufm-upgrade",
+        source_gv_configmap="ufm-gv-cfg",
+        source_gv_key="gv.cfg",
+        store=store,
+        configmaps=api,
+        claimant=claimant,
+    )
+    with pytest.raises(identity.IdentityMismatch):
+        preflight(**args)
+    assert identity.reset(store, claimant)
+    preflight(**args)
+    _finish(store, api, "ufm-upgrade", tmp_path / "second", "7.1.0")
+    assert load_manifest(store, "a") != load_manifest(store, "b")
+
+
+def test_lost_handoff_cannot_hide_legacy_downgrade(backend, classifier, tmp_path):
+    store, api = backend
+    current = _sharing("a")
+    _put(store, current.entries[0].redis_key, "7.0")
+    _preflight(store, api, classifier)
+    _finish(store, api, "ufm-upgrade", tmp_path / "old", "7.1.0")
+    api.delete_cm("ufm-upgrade")
+    with pytest.raises(UpgradeError, match="handoff"):
+        _preflight(store, api, current, "7.0.5")
+    assert "ufm-upgrade" not in api.objs
+    assert load_manifest(store, "a") is None
+
+
+def test_pending_upgrade_blocks_scope_change(backend, classifier):
+    store, api = backend
+    _preflight(store, api, classifier)
+    with pytest.raises(UpgradeError, match="pending upgrade"):
+        _preflight(store, api, _sharing("a"))
+
+
+def test_old_reader_accepts_every_handoff(backend, classifier, tmp_path):
+    store, api = backend
+    _preflight(store, api, classifier)
+    _finish(store, api, "ufm-upgrade", tmp_path / "legacy", "7.1.0")
+    _prepare(store, api, "a", "7.2")
+    _finish(store, api, "a", tmp_path / "new", "7.2")
+    for name in ("a", "ufm-upgrade"):
+        assert {
+            line.split("=")[0] for line in api.objs[name]["data"]["upgrade.env"].splitlines()
+        } == {
+            "STATE_MIRROR_UPGRADE_MODE",
+            "STATE_MIRROR_OPERATION_ID",
+            "STATE_MIRROR_TARGET_VERSION",
+        }
+    _finish(store, api, "ufm-upgrade", tmp_path / "restart", "7.1.0")
+
+
+@pytest.mark.parametrize("changed", [None, "b"])
+def test_commit_checks_expected_deployment(backend, tmp_path, monkeypatch, changed):
+    store, api = backend
+    _preflight(store, api, _sharing("a"))
+    monkeypatch.setenv("STATE_MIRROR_DEPLOYMENT_ID", "a")
+    labels = api.objs["ufm-upgrade"]["labels"]
+    if changed:
+        labels[DEPLOYMENT_LABEL] = changed
+    else:
+        del labels[DEPLOYMENT_LABEL]
+    with pytest.raises(UpgradeError, match="deployment"):
+        _finish(store, api, "ufm-upgrade", tmp_path / "changed", "7.1.0")
+    assert load_manifest(store, changed) is None
+
+
+def test_scoped_preflight_does_not_read_unrelated_legacy_manifest(backend, tmp_path):
+    store, api = backend
+    _put(store, MANIFEST_KEY, "8.0", b"not a manifest")
+    _prepare(store, api, "b", "7.0")
+    _finish(store, api, "b", tmp_path / "b", "7.0")
+    assert store.get(MANIFEST_KEY)[0] == b"not a manifest"
+    assert load_manifest(store, "b").target_version == "7.0"
+
+
+@pytest.mark.parametrize("invalid", ["", "a:b", "bad/name", "UPPERCASE", "x" * 49])
+def test_commit_rejects_invalid_deployment_label(backend, tmp_path, invalid):
+    store, api = backend
+    _preflight(store, api, _sharing("a"))
+    api.objs["ufm-upgrade"]["labels"][DEPLOYMENT_LABEL] = invalid
+    with pytest.raises(UpgradeError, match="invalid handoff deployment"):
+        commit(
+            handoff_dir=_mount_handoff(tmp_path, api),
+            target_version="7.1.0",
+            store=store,
+            configmaps=api,
+        )
+    assert store.get(MANIFEST_KEY) is None
+    assert load_manifest(store, "a") is None
+
+
+def test_migration_refuses_newer_file(backend, classifier, tmp_path, monkeypatch):
+    store, api = backend
+    _preflight(store, api, classifier)
+    _finish(store, api, "ufm-upgrade", tmp_path / "old", "7.1.0")
+    current = _sharing("a")
+    _put(store, current.entries[0].redis_key, "7.2")
+    monkeypatch.setenv("STATE_MIRROR_CONFIRM_LEGACY_UPGRADE", f"a:7.1.0:{OPERATION_ID}")
+    with pytest.raises(UpgradeError, match="newer than the committed"):
+        _preflight(store, api, current, "7.3")
+    assert load_manifest(store, "a") is None
+
+
+def test_scope_change_cannot_downgrade(backend, classifier, tmp_path):
+    store, api = backend
+    _preflight(store, api, _sharing("a"))
+    _finish(store, api, "ufm-upgrade", tmp_path / "old", "7.1.0")
+    with pytest.raises(UpgradeError, match="downgrade"):
+        _preflight(store, api, classifier, "7.0")
+    assert load_manifest(store) is None
+
+
+def test_clean_install_first_upgrade_with_unrelated_global_manifest(backend, classifier, tmp_path):
+    store, api = backend
+    _preflight(store, api, classifier, "9.0")
+    old = _finish(store, api, "ufm-upgrade", tmp_path / "legacy", "9.0")
+    current = _sharing("a", tmp_path)
+    assert restore.run(current, store, "7.0", initial_install=True) == 0
+    initial = load_manifest(store, "a")
+    assert initial.target_version == "7.0"
+    assert restore.run(current, store, "7.0", initial_install=True) == 0
+    assert load_manifest(store, "a") == initial
+    _put(store, current.entries[0].redis_key, "7.0")
+    assert _prepare(store, api, "a", "7.1").source_version == "7.0"
+    _finish(store, api, "a", tmp_path / "new", "7.1")
+    assert load_manifest(store) == old
+
+
+def test_reinstall_with_retained_files_does_not_seed_record(backend, tmp_path):
+    store, api = backend
+    current = _sharing("a", tmp_path)
+    meta = wire.build_meta(
+        b"custom",
+        "blob",
+        "7.1",
+        "test",
+        identity=current.identity,
+        export="conf",
+        path="a.conf",
+        epoch=1,
+        revision=1,
+    )
+    store.put(current.entries[0].redis_key, b"custom", meta)
+    assert restore.run(current, store, "7.0", initial_install=True) == 0
+    assert load_manifest(store, "a") is None
